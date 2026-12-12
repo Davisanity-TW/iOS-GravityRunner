@@ -1,0 +1,307 @@
+import Foundation
+import CoreGraphics
+
+struct RunSimulation {
+    enum Status { case running, dead, won }
+    static let radius: CGFloat = 14
+    static let baseSpeed: CGFloat = 180
+    static let worldSpeed: CGFloat = 170
+    static let rightEdgeFraction: CGFloat = 2.0 / 3.0
+    static let boostIncrement: CGFloat = 60
+    static let maximumSpeed: CGFloat = 300
+    static let gravityAcceleration: CGFloat = 1000
+    static let speedHalfLife: CGFloat = 0.5
+    static let tick: TimeInterval = 1.0 / 120
+    let level: LevelDocument
+    private(set) var position: CGPoint
+    private(set) var worldProgress: CGFloat
+    private(set) var status: Status = .running
+    private(set) var gravity: CGFloat
+    private(set) var grounded = true
+    private(set) var isBlocked = false
+    private(set) var viewportWidth: CGFloat = 850
+    private var verticalSpeed: CGFloat = 0
+    private var checkpoint: CGPoint
+    private var checkpointGravity: CGFloat
+    private var checkpointSpeed: CGFloat = 0
+    private var checkpointGrounded = true
+    private var visited = Set<UUID>()
+    private var onSpeedSurface = false
+    private var bonusSpeed: CGFloat = 0
+    private var accumulatedTime: TimeInterval = 0
+    private var hasAdvanced = false
+
+    // 分析只前進、不重生、不調整視窗；checkpoint 等紀錄不影響後續物理。
+    struct ForwardState: Equatable {
+        let position: CGPoint
+        let worldProgress: CGFloat
+        let gravity: CGFloat
+        let verticalSpeed: CGFloat
+        let bonusSpeed: CGFloat
+        let grounded: Bool
+        let isBlocked: Bool
+        let onSpeedSurface: Bool
+    }
+
+    var forwardState: ForwardState {
+        ForwardState(position: position, worldProgress: worldProgress, gravity: gravity,
+                     verticalSpeed: verticalSpeed, bonusSpeed: bonusSpeed, grounded: grounded,
+                     isBlocked: isBlocked, onSpeedSurface: onSpeedSurface)
+    }
+
+    var speed: CGFloat { Self.baseSpeed + bonusSpeed }
+    private var followsPlayerSpeed: Bool {
+        !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
+    }
+
+    var effectiveWorldSpeed: CGFloat { followsPlayerSpeed ? speed : Self.worldSpeed }
+    var cameraCenterX: CGFloat {
+        // 不在關卡右緣停住攝影機，避免末段被卡的玩家永遠不會離開畫面。
+        worldProgress + viewportWidth / 2
+    }
+    var visibleLeft: CGFloat { worldProgress }
+
+    init(level: LevelDocument, isCancelled: () -> Bool = { false }) throws {
+        let start = try level.validatedStartConfiguration(isCancelled: isCancelled)
+        self.level = level
+        position = start.position
+        gravity = start.gravity
+        worldProgress = 0
+        checkpoint = position
+        checkpointGravity = gravity
+        setViewportWidth(viewportWidth)
+        let onSpeed = try initialSpeedSupport {
+            if isCancelled() { throw CancellationError() }
+        }
+        updateSpeedSupport(onSpeed)
+    }
+
+    mutating func setViewportWidth(_ width: CGFloat) {
+        guard width.isFinite, width > 0 else { return }
+        viewportWidth = width
+        // 開跑前使用實際視窗定位；開跑後resize只守住右界，不重設追趕進度。
+        if !hasAdvanced { worldProgress = max(0, position.x - width * 0.3) }
+        // 縮窄視窗只重框攝影機，不傳送玩家穿過地圖實體。
+        worldProgress = max(worldProgress, position.x + Self.radius - width * Self.rightEdgeFraction)
+    }
+
+    mutating func flip() {
+        guard status == .running, grounded else { return }
+        gravity *= -1
+        verticalSpeed = gravity * 180
+        grounded = false
+        onSpeedSurface = false
+    }
+
+    mutating func restart() {
+        position = checkpoint
+        hasAdvanced = false
+        setViewportWidth(viewportWidth)
+        gravity = checkpointGravity
+        verticalSpeed = checkpointSpeed
+        grounded = checkpointGrounded
+        status = .running
+        isBlocked = false
+        bonusSpeed = 0
+        onSpeedSurface = false
+        accumulatedTime = 0
+        if grounded { updateSpeedSupport(initialSpeedSupport {}) }
+    }
+
+    private var playerBounds: CGRect {
+        CGRect(x: position.x - Self.radius, y: position.y - Self.radius,
+               width: Self.radius * 2, height: Self.radius * 2)
+    }
+
+    static func overlapsSupport(from left: CGFloat, to right: CGFloat, bounds: CGRect) -> Bool {
+        min(right, bounds.maxX) > max(left, bounds.minX)
+    }
+
+    private func initialSpeedSupport(checkCancellation: () throws -> Void) rethrows -> Bool {
+        let player = playerBounds
+        return try level.objects.contains {
+            try checkCancellation()
+            guard $0.kind == .speed else { return false }
+            let bounds = $0.bounds
+            guard Self.overlapsSupport(from: player.minX, to: player.maxX, bounds: bounds) else { return false }
+            return gravity > 0 ? abs(player.maxY - bounds.minY) < 0.001
+                : abs(player.minY - bounds.maxY) < 0.001
+        }
+    }
+
+    private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false) {
+        if (supported || touchedDuringStep) && !onSpeedSurface {
+            bonusSpeed = min(Self.maximumSpeed - Self.baseSpeed, bonusSpeed + Self.boostIncrement)
+        }
+        onSpeedSurface = supported
+    }
+
+    mutating func step(_ delta: TimeInterval) {
+        guard status == .running, delta.isFinite, delta > 0 else { return }
+        // 固定物理步長讓接觸次數不受渲染幀率影響；回前景最多補跑0.1秒。
+        accumulatedTime += min(delta, 0.1)
+        while accumulatedTime + 1e-12 >= Self.tick {
+            accumulatedTime = max(0, accumulatedTime - Self.tick)
+            advance(CGFloat(Self.tick))
+            if status != .running { break }
+        }
+    }
+
+    private func supportRightEdge(from old: CGRect, distance: CGFloat, solids: [EditorObject],
+                                  onPlane: (CGRect) -> Bool) -> CGFloat? {
+        let supports = solids.lazy.map(\.bounds).filter(onPlane)
+        guard let edge = supports.filter({ Self.overlapsSupport(from: old.minX, to: old.maxX, bounds: $0) })
+            .map(\.maxX).max() else { return nil }
+        if edge > old.minX + distance { return edge }
+        // 一步的水平位移小於玩家寬度；在離面前接上的共平面支撐會延續到步末。
+        return supports.filter { $0.minX <= edge + old.width && $0.minX <= old.maxX + distance }
+            .map(\.maxX).max() ?? edge
+    }
+
+    private mutating func advance(_ dt: CGFloat) {
+        hasAdvanced = true
+        let old = playerBounds
+        let desiredDistance: CGFloat
+        if onSpeedSurface {
+            desiredDistance = speed * dt
+        } else {
+            let rate = log(2) / Self.speedHalfLife
+            desiredDistance = Self.baseSpeed * dt + bonusSpeed * -expm1(-rate * dt) / rate
+            bonusSpeed *= exp(-rate * dt)
+        }
+        // 貼右界時共用這一固定步的位移，避免加速衰減時攝影機比玩家先走。
+        worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
+        let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
+        let distance = min(desiredDistance, max(0, rightLimit - position.x))
+        position.x += distance
+        isBlocked = false
+        verticalSpeed += gravity * Self.gravityAcceleration * dt
+        let verticalDistance = verticalSpeed * dt
+        let solids = level.objects.filter { $0.kind.isSolid }
+        let downward = gravity > 0
+        let supportPlane = downward ? old.maxY : old.minY
+        func samePlane(_ first: CGFloat, _ second: CGFloat) -> Bool {
+            abs(first - second) <= max(first.ulp, second.ulp) * 2
+        }
+        let onSupportPlane: (CGRect) -> Bool = { bounds in
+            let face = downward ? bounds.minY : bounds.maxY
+            return samePlane(face, supportPlane)
+        }
+        let supportEdge = grounded
+            ? supportRightEdge(from: old, distance: distance, solids: solids, onPlane: onSupportPlane) : nil
+        let supportedTime = supportEdge.map { distance > 0 ? min(1, ($0 - old.minX) / distance) : 1 } ?? 0
+        let movingDown = verticalDistance >= 0
+        let verticalEdge = movingDown ? old.maxY : old.minY
+        let remainingY = verticalDistance * (1 - supportedTime)
+        let proposed = CGRect(x: old.minX, y: position.y + remainingY - Self.radius,
+                              width: old.width, height: old.height)
+
+        func face(of bounds: CGRect) -> CGFloat {
+            movingDown ? bounds.minY : bounds.maxY
+        }
+        func verticalContactTime(at surface: CGFloat) -> CGFloat {
+            verticalDistance == 0 ? 1 : supportedTime + max(0, (surface - verticalEdge) / verticalDistance)
+        }
+        func landing(stoppingAt wall: CGFloat?) -> (surface: CGFloat, speedSupport: Bool)? {
+            let travelLimit = wall.map { ($0 - Self.radius) - old.midX } ?? distance
+            let horizontalContacts = solids.filter {
+                let bounds = $0.bounds
+                if supportEdge != nil && onSupportPlane(bounds) { return false }
+                let travel = distance * min(1, verticalContactTime(at: face(of: bounds)))
+                let left = old.minX + min(travel, travelLimit)
+                let right = min(old.maxX + travel, wall ?? .infinity)
+                return Self.overlapsSupport(from: left, to: right, bounds: bounds)
+            }
+            guard let surface = horizontalContacts.lazy.map({ face(of: $0.bounds) }).filter({
+                movingDown ? old.maxY <= $0 + 0.01 && proposed.maxY >= $0
+                    : old.minY >= $0 - 0.01 && proposed.minY <= $0
+            }).min(by: { movingDown ? $0 < $1 : $0 > $1 }) else { return nil }
+            let speedSupport = horizontalContacts.contains {
+                $0.kind == .speed && samePlane(face(of: $0.bounds), surface)
+            }
+            return (surface, speedSupport)
+        }
+
+        // 先阻擋水平穿透；攝影機進度與速度不因玩家被卡住而歸零。
+        let proposedRight = playerBounds.maxX
+        let wallCandidates = solids.lazy.map(\.bounds).filter {
+            old.maxX <= $0.minX + 0.001 && proposedRight >= $0.minX
+        }
+        func arrivalTime(at wall: CGRect) -> CGFloat {
+            distance > 0 ? max(0, (wall.minX - old.maxX) / distance) : 0
+        }
+        // 首道牆之前仍是原水平軌跡；只須找一次這條軌跡上最早的落點。
+        let checksOpenLanding = supportedTime < 1 && wallCandidates.contains { arrivalTime(at: $0) > supportedTime }
+        let openLanding = checksOpenLanding ? landing(stoppingAt: nil) : nil
+        let wall = wallCandidates.filter { bounds in
+            // 以抵達側面時的高度判碰撞，避免角落擦入被誤判成上下附著。
+            let time = arrivalTime(at: bounds)
+            if supportEdge != nil && time <= supportedTime {
+                return !onSupportPlane(bounds) && old.maxY > bounds.minY && old.minY < bounds.maxY
+            }
+            if let surface = openLanding?.surface, verticalContactTime(at: surface) < time {
+                // 落地後沿支撐面移動；相切的共平面接縫不是側牆。
+                let minY = movingDown ? surface - old.height : surface
+                let maxY = movingDown ? surface : surface + old.height
+                return maxY > bounds.minY && minY < bounds.maxY
+            }
+            let movedY = verticalDistance * max(0, time - supportedTime)
+            return old.maxY + movedY >= bounds.minY - 0.001
+                && old.minY + movedY <= bounds.maxY + 0.001
+        }.map(\.minX).min()
+        if let wall {
+            position.x = wall - Self.radius
+            isBlocked = true
+        }
+
+        var endSupportPlane: CGFloat?
+        var touchedSpeed = false
+        if let supportEdge, playerBounds.minX < supportEdge {
+            verticalSpeed = 0
+            endSupportPlane = supportPlane
+        } else {
+            position.y += remainingY
+            verticalSpeed *= 1 - supportedTime
+            let contact = checksOpenLanding && wall == nil ? openLanding : landing(stoppingAt: wall)
+            if let contact {
+                position.y = contact.surface + (movingDown ? -Self.radius : Self.radius)
+                verticalSpeed = 0
+                if movingDown == downward {
+                    endSupportPlane = contact.surface
+                    touchedSpeed = contact.speedSupport
+                }
+            }
+        }
+        // 途中踩中加速面仍增速；步末必須與同一高度的支撐真重疊，才能維持附著。
+        grounded = false
+        var speedSupport = false
+        if let endSupportPlane {
+            let player = playerBounds
+            for solid in solids {
+                let bounds = solid.bounds
+                guard samePlane(face(of: bounds), endSupportPlane),
+                      Self.overlapsSupport(from: player.minX, to: wall ?? player.maxX, bounds: bounds) else { continue }
+                grounded = true
+                if solid.kind == .speed {
+                    speedSupport = true
+                    break
+                }
+            }
+        }
+        updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed)
+        guard playerBounds.maxX > visibleLeft,
+              playerBounds.minX >= 0, playerBounds.maxX <= level.dimensions.width,
+              playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
+            status = .dead; return
+        }
+        let contacts = level.objects.filter { $0.bounds.intersects(playerBounds) }
+        for object in contacts where object.kind == .checkpoint && !visited.contains(object.id) {
+            visited.insert(object.id)
+            checkpoint = position
+            checkpointGravity = gravity
+            checkpointSpeed = verticalSpeed
+            checkpointGrounded = grounded
+        }
+        if contacts.contains(where: { $0.kind == .finish }) { status = .won }
+    }
+}

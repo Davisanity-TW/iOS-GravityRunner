@@ -1,10 +1,11 @@
-"""Run with python3 ios/GravityRunforge/checks/check_map_height.py (requires Swift)."""
+"""以正式共用模型檢查地圖高度；所有產物寫入指定暫存路徑。"""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+from contextlib import nullcontext
 
-source = (Path(__file__).resolve().parents[1] / 'GravityRunforge/ContentView.swift').read_text()
-models = source[source.index('private enum MapSizeOption:'):source.index('private enum LocalMapStore {')]
+root = Path(__file__).resolve().parents[1]
 checks = r'''
 for height: CGFloat in [240, 300, 402, 440, 650, 834, 900, 1024] {
     for (option, length) in zip(MapSizeOption.allCases, [2000, 8000, 10000, 12000]) {
@@ -39,7 +40,13 @@ private let tiny = large.fittingMapHeight(from: 650, to: 100)[0]
 assert(tiny.size == 100 && tiny.position.y == 50)
 print("PASS: adaptive map sizes, edge placement, resize, save/load, legacy migration")
 '''
-with tempfile.TemporaryDirectory(prefix='gravity-map-check-') as directory:
-    path = Path(directory) / 'main.swift'
-    path.write_text('import Foundation\nimport CoreGraphics\nprivate enum EditorObjectKind: String, Codable { case platform }\n' + models + checks)
-    subprocess.run(['swift', '-module-cache-path', '/tmp/gravity-map-swift-cache', str(path)], check=True)
+with (tempfile.TemporaryDirectory(prefix="gravity-map-check-") if len(sys.argv) == 1 else nullcontext(sys.argv[1])) as directory:
+    scratch = Path(directory).resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    main = scratch / "main.swift"
+    main.write_text("import Foundation\nimport CoreGraphics\n" + checks)
+    swift = Path("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc")
+    subprocess.run([str(swift), "-sdk", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+        "-module-cache-path", str(scratch / "cache"), str(root / "GravityRunforge/LevelDocument.swift"),
+        str(root / "GravityRunforge/RunSimulation.swift"), str(main), "-o", str(scratch / "height-checks")], check=True)
+    subprocess.run([str(scratch / "height-checks")], check=True)

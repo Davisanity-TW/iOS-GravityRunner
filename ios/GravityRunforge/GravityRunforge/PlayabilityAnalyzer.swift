@@ -1,0 +1,852 @@
+import Foundation
+import CoreGraphics
+
+struct PlayabilityAnalyzer {
+    enum Verdict: Sendable { case playable, unplayable, inconclusive }
+
+    struct Witness: Sendable {
+        // 0 表示第一步之前翻轉；finishTick 是抵達終點時已執行的步數。
+        let flipTicks: [Int]
+        let finishTick: Int
+    }
+
+    struct Report: Sendable {
+        let verdict: Verdict
+        let reason: String
+        let witnesses: [Witness]
+        let transitions: Int
+        // 剪枝前單層的精確狀態峰值；只用捷徑完成時為 0。
+        let peakFrontier: Int
+
+        fileprivate init(_ verdict: Verdict, _ reason: String, witnesses: [Witness] = [],
+                         transitions: Int = 0, peakFrontier: Int = 0) {
+            self.verdict = verdict
+            self.reason = reason
+            self.witnesses = witnesses
+            self.transitions = transitions
+            self.peakFrontier = peakFrontier
+        }
+    }
+
+    struct Limits: Sendable {
+        var maxTicks: Int? = nil
+        var maxTransitions = 2_000_000
+        var maxFrontier = 256
+        var timeLimit: TimeInterval = 30
+    }
+
+    // 同步、可取消的核心；由呼叫端在背景 Task 執行。
+    static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
+                        isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+        guard viewportWidth.isFinite, viewportWidth > 0 else {
+            return Report(.inconclusive, "視窗寬度必須為有限正數。")
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        var transitions = 0
+        var peakFrontier = 0
+        var stoppedReport: Report?
+        var winners = [(witness: Witness, route: Route)]()
+        func report(_ verdict: Verdict, _ reason: String, witnesses: [Witness] = []) -> Report {
+            Report(verdict, reason, witnesses: verdict == .inconclusive && witnesses.isEmpty ? Array(winners.prefix(1).map(\.witness)) : witnesses, transitions: transitions, peakFrontier: peakFrontier)
+        }
+        func interruption() -> Report? {
+            if let stoppedReport { return stoppedReport }
+            if isCancelled() {
+                stoppedReport = report(.inconclusive, "分析已取消。")
+            } else if ProcessInfo.processInfo.systemUptime - started >= limits.timeLimit {
+                stoppedReport = report(.inconclusive, "分析已達時間上限，尚未證明是否有兩條路線。")
+            }
+            return stoppedReport
+        }
+        func takeStep() -> Bool {
+            guard interruption() == nil else { return false }
+            guard transitions < limits.maxTransitions else {
+                stoppedReport = report(.inconclusive, "已達模擬步數預算，尚未證明是否有兩條路線。")
+                return false
+            }
+            transitions += 1
+            return true
+        }
+
+        if let stopped = interruption() { return stopped }
+        guard limits.timeLimit.isFinite, limits.maxTransitions > 0, limits.maxFrontier > 0,
+              (limits.maxTicks ?? 1) > 0 else {
+            return Report(.inconclusive, "分析沒有可用的搜尋預算。")
+        }
+
+        var initial: RunSimulation
+        do {
+            initial = try RunSimulation(level: level, isCancelled: { interruption() != nil })
+        } catch {
+            if let stopped = interruption() { return stopped }
+            return Report(.unplayable, error.localizedDescription)
+        }
+        initial.setViewportWidth(viewportWidth)
+
+        guard let fatalGap = provesFatalEmptyGap(level: level, initial: initial,
+                                                shouldStop: { interruption() != nil }) else {
+            return stoppedReport ?? Report(.inconclusive, "未能完成空帶必要條件檢查。")
+        }
+        if let stopped = interruption() { return stopped }
+        if fatalGap {
+            return report(.unplayable, "存在超過保守滯空位移上界的全高空帶，沒有路線能抵達終點。")
+        }
+
+        let singleFloor = hasSingleFloor(level, shouldStop: { interruption() != nil })
+        guard let slices = singleFloor ? [] : splitSlices(of: level, shouldStop: { interruption() != nil }) else {
+            return stoppedReport ?? Report(.inconclusive, "未能完成地形切片分析。")
+        }
+        guard let supports = SupportMap(level: level, shouldStop: { interruption() != nil }) else {
+            return stoppedReport ?? Report(.inconclusive, "未能完成支撐面分析。")
+        }
+
+        // 存活時玩家右緣不超過地圖寬；每步左界至少前進世界基速 × tick。
+        let completeTicks = Int(ceil(level.dimensions.width / (RunSimulation.worldSpeed * RunSimulation.tick))) + 2
+        let tickLimit = min(limits.maxTicks ?? completeTicks, completeTicks)
+        let initialContact = supports.contact(initial, fromX: initial.position.x)
+        var initialRoute = Route()
+        initialRoute.record(initialContact)
+        var sawWin = false
+
+        func accept(_ witness: Witness, route: Route? = nil) -> Report? {
+            sawWin = true
+            if let route, winners.contains(where: { $0.route == route }) { return nil }
+            guard let replayed = replay(witness, initial: initial, slices: slices, supports: supports,
+                                        takeStep: takeStep), interruption() == nil else { return nil }
+            if singleFloor {
+                return report(.unplayable, "只有一條實際地形路線：連續貼底地板，且已重播確認可通關。",
+                              witnesses: [witness])
+            }
+            // 分路距離不具傳遞性，必須與所有不同地形見證比較。
+            for earlier in winners {
+                if distinct(earlier.route, replayed, supports: supports, shouldStop: { interruption() != nil }) {
+                    guard interruption() == nil else { return nil }
+                    return report(.playable, "已重播驗證兩條通關路線經過不同的地形支撐或通道。",
+                                  witnesses: [earlier.witness, witness])
+                }
+            }
+            guard interruption() == nil else { return nil }
+            if !winners.contains(where: { $0.route == replayed }) {
+                guard winners.count < 64 else {
+                    return report(.inconclusive, "已達通關地形見證上限，尚未確認兩條分路。")
+                }
+                winners.append((witness, replayed))
+            }
+            return nil
+        }
+
+        // 策略詞彙只決定合法翻轉時機；失敗後仍以完整的物理分支為起點。
+        let quickSteps = min(tickLimit, limits.maxTransitions / (QuickStrategy.allCases.count * 2))
+        for strategy in QuickStrategy.allCases where quickSteps > 0 {
+            var simulation = initial
+            var route = initialRoute
+            var flips = [Int]()
+            var contact = initialContact
+            for tick in 0..<quickSteps {
+                guard takeStep() else { return stoppedReport! }
+                if simulation.grounded && strategy.shouldFlip(simulation, contact: contact, supports: supports,
+                                                               hasFlipped: !flips.isEmpty) {
+                    simulation.flip()
+                    flips.append(tick)
+                }
+                let start = simulation.position
+                simulation.step(RunSimulation.tick)
+                guard simulation.status != .dead else { break }
+                contact = supports.contact(simulation, fromX: start.x)
+                route.record(contact)
+                recordChannels(from: start, to: simulation.position, slices: slices) { route.record($0) }
+                if simulation.status == .won {
+                    if let result = accept(Witness(flipTicks: flips, finishTick: tick + 1), route: route) { return result }
+                    if let stopped = interruption() { return stopped }
+                    break
+                }
+            }
+        }
+
+        // 零路證明只需目前與下一層。若沒證完，把時間留給可重播的路線搜尋。
+        if !sawWin && limits.maxTransitions >= 10_000 && limits.maxFrontier >= 256 {
+            let proofDeadline = started + limits.timeLimit * 0.4
+            let proofStepLimit = transitions + (limits.maxTransitions - transitions) / 2
+            var proofPeak = 0
+            let impossible = provesNoFinish(initial, ticks: tickLimit, completeTicks: completeTicks,
+                                             peak: &proofPeak) {
+                ProcessInfo.processInfo.systemUptime < proofDeadline &&
+                    transitions < proofStepLimit && takeStep()
+            }
+            if let stopped = interruption() { return stopped }
+            if impossible {
+                peakFrontier = proofPeak
+                return report(.unplayable, "已完整枚舉可達狀態，沒有路線能抵達終點。")
+            }
+        }
+
+        var graph = SearchGraph(transitionLimit: limits.maxTransitions)
+        var frontier = [SearchState(simulation: initial, node: 0)]
+        peakFrontier = 1
+        var pruned = false
+        var inspectedWins = 0
+        var nextInspection = 0
+
+        func inspectWins(force: Bool = false) -> Report? {
+            guard !winners.isEmpty, inspectedWins != graph.winCount,
+                  force || graph.edges.count >= nextInspection else { return nil }
+            inspectedWins = graph.winCount
+            nextInspection = graph.edges.count + max(64, graph.edges.count / 2)
+            func shouldStop() -> Bool { interruption() != nil }
+            var reference = 0
+            var inspected = Set<RouteTarget>()
+            while reference < winners.count && !shouldStop() {
+                let targets = graph.targets(relativeTo: winners[reference].route, initialContact: initialContact,
+                                            supports: supports, shouldStop: shouldStop)
+                reference += 1
+                for target in targets where inspected.insert(target).inserted {
+                    if shouldStop() { break }
+                    if let witness = graph.witness(for: target, initialContact: initialContact, supports: supports,
+                                                   shouldStop: shouldStop),
+                       let result = accept(witness) { return result }
+                }
+            }
+            return nil
+        }
+
+        for tick in 0..<tickLimit {
+            var next = [SearchState]()
+            var slots = [PhysicsKey: Int]()
+            for parent in frontier {
+                for action in 0..<(parent.simulation.grounded ? 2 : 1) {
+                    guard takeStep() else { return stoppedReport! }
+                    var child = parent.simulation
+                    if action == 1 { child.flip() }
+                    child.step(RunSimulation.tick)
+                    guard child.status != .dead else { continue }
+                    let start = parent.simulation.position
+                    let contact = supports.contact(child, fromX: start.x)
+                    var channels = [ChannelContact]()
+                    recordChannels(from: start, to: child.position, slices: slices) { channels.append($0) }
+                    guard graph.canAppend(channels: channels.count) else {
+                        if let result = inspectWins(force: true) { return result }
+                        if let stopped = interruption() { return stopped }
+                        return report(.inconclusive, "已達搜尋圖記憶體上限，尚未證明是否有兩條路線。")
+                    }
+                    let key = PhysicsKey(child.forwardState)
+                    let won = child.status == .won
+                    let existing = slots[key]
+                    let destination = won ? SearchGraph.win : existing.map { next[$0].node } ?? graph.nodes.count
+                    let edge = graph.append(source: parent.node, destination: destination, flipped: action == 1,
+                                            support: contact, channels: channels)
+                    if won {
+                        sawWin = true
+                        if winners.isEmpty, let result = accept(graph.representative(endingWith: edge)) { return result }
+                        if let stopped = interruption() { return stopped }
+                    } else if let existing {
+                        graph.prefer(edge: edge, for: next[existing].node)
+                    } else {
+                        graph.addNode(tick: tick + 1, predecessor: edge)
+                        slots[key] = next.count
+                        next.append(SearchState(simulation: child, node: destination,
+                                                support: contact, channel: channels.last))
+                    }
+                }
+            }
+            peakFrontier = max(peakFrontier, next.count)
+            if let result = inspectWins() { return result }
+            if let stopped = interruption() { return stopped }
+            if next.count > limits.maxFrontier {
+                pruned = true
+                next = diverseFrontier(next, nodes: graph.nodes, limit: limits.maxFrontier)
+            }
+            frontier = next
+            if frontier.isEmpty { break }
+        }
+
+        if let result = inspectWins(force: true) { return result }
+        if let stopped = interruption() { return stopped }
+        // 分類只提供分路的充分證據；即使探索完整，也不能用它證明唯一性。
+        if !sawWin && !pruned && (frontier.isEmpty || tickLimit == completeTicks) {
+            return report(.unplayable, "已完整枚舉可達狀態，沒有路線能抵達終點。")
+        }
+        if pruned {
+            return report(.inconclusive, "搜尋已剪枝，尚未證明有兩條不同地形路線可通關。")
+        }
+        return report(.inconclusive, "尚未證明有兩條不同地形路線可通關，也無法排除其他路線。")
+    }
+    private static func provesNoFinish(_ initial: RunSimulation, ticks: Int, completeTicks: Int,
+                                       peak: inout Int, takeStep: () -> Bool) -> Bool {
+        var layer = [initial]
+        for _ in 0..<ticks {
+            var next = [RunSimulation]()
+            var keys = Set<PhysicsKey>()
+            for state in layer {
+                for action in 0..<(state.grounded ? 2 : 1) {
+                    guard takeStep() else { return false }
+                    var child = state
+                    if action == 1 { child.flip() }
+                    child.step(RunSimulation.tick)
+                    if child.status == .won { return false }
+                    if child.status == .running && keys.insert(PhysicsKey(child.forwardState)).inserted {
+                        next.append(child)
+                        // shortcut: 只在能完整保存此層時證明無路；日後量測實機再調整。
+                        if next.count > 4096 { return false }
+                    }
+                }
+            }
+            peak = max(peak, next.count)
+            if next.isEmpty { return true }
+            layer = next
+        }
+        return ticks == completeTicks
+    }
+
+    // 呼叫前須通過正式驗證與初始化；false 僅表示本定理無法證明必死。
+    // 不按高度或寬度篩選 solid，精確掃描其 X 投影聯集的補集。
+    static func provesFatalEmptyGap(level: LevelDocument, initial: RunSimulation,
+                                    shouldStop: () -> Bool) -> Bool? {
+        if shouldStop() { return nil }
+        let radius = RunSimulation.radius
+        let height = level.dimensions.height
+        let gravity = RunSimulation.gravityAcceleration
+        let dt = CGFloat(RunSimulation.tick)
+        let speed = RunSimulation.maximumSpeed
+        let startRight = initial.position.x + radius
+        guard radius.isFinite, radius > 0, height.isFinite, height > 2 * radius,
+              gravity.isFinite, gravity > 0, dt.isFinite, dt > 0,
+              speed.isFinite, speed > 0, startRight.isFinite else { return false }
+        let airTicks = ceil(sqrt(2 * (height - 2 * radius) / gravity) / dt)
+        let safeWidth = 2 * radius + (airTicks + 3) * speed * dt
+        guard airTicks.isFinite, safeWidth.isFinite else { return false }
+
+        var finishLeft: CGFloat?
+        var solids = [(left: CGFloat, right: CGFloat)]()
+        for object in level.objects {
+            if shouldStop() { return nil }
+            guard object.kind.isSolid || object.kind == .finish else { continue }
+            let bounds = object.bounds
+            guard bounds.minX.isFinite, bounds.maxX.isFinite else { return false }
+            if object.kind == .finish {
+                finishLeft = min(finishLeft ?? bounds.minX, bounds.minX)
+            } else {
+                solids.append((bounds.minX, bounds.maxX))
+            }
+        }
+        guard let finishLeft, finishLeft > startRight else { return false }
+        do {
+            try solids.sort {
+                if shouldStop() { throw CancellationError() }
+                return $0.left == $1.left ? $0.right < $1.right : $0.left < $1.left
+            }
+        } catch {
+            return nil
+        }
+
+        // right 是已覆蓋聯集的右緣；相接或重疊區間以 max 精確合併。
+        // 搜尋只限完整初始 body 右側、所有 finish 左側，亦包含尾端空隙。
+        var right = startRight
+        for solid in solids {
+            if shouldStop() { return nil }
+            let gapEnd = min(solid.left, finishLeft)
+            if gapEnd - right > safeWidth { return true }
+            if solid.left >= finishLeft { break }
+            right = max(right, solid.right)
+            if right >= finishLeft { break }
+        }
+        if shouldStop() { return nil }
+        return finishLeft - right > safeWidth
+    }
+}
+
+private extension PlayabilityAnalyzer {
+    struct Slice {
+        let left: CGFloat
+        let right: CGFloat
+        let channels: [ClosedRange<CGFloat>]
+    }
+
+    struct ChannelContact: Hashable {
+        let slice: Int
+        let channel: Int
+    }
+
+    enum SupportContact: Hashable {
+        case none, ambiguous, surface(Int)
+    }
+
+    struct Route: Equatable {
+        var channels = [Int: Set<Int>]()
+        var groups = Set<Int>()
+        var complete = true
+
+        mutating func record(_ support: SupportContact) {
+            switch support {
+            case .none: break
+            case .ambiguous: complete = false
+            case .surface(let id): groups.insert(id)
+            }
+        }
+
+        mutating func record(_ channel: ChannelContact) {
+            channels[channel.slice, default: []].insert(channel.channel)
+        }
+    }
+
+    struct SearchState {
+        let simulation: RunSimulation
+        let node: Int
+        var support: SupportContact = .none
+        var channel: ChannelContact? = nil
+    }
+
+    struct PhysicsKey: Hashable {
+        let x: CGFloat
+        let y: CGFloat
+        let worldProgress: CGFloat
+        let gravity: CGFloat
+        let verticalSpeed: CGFloat
+        let bonusSpeed: CGFloat
+        let grounded: Bool
+        let blocked: Bool
+        let boosted: Bool
+
+        init(_ state: RunSimulation.ForwardState) {
+            x = state.position.x
+            y = state.position.y
+            worldProgress = state.worldProgress
+            gravity = state.gravity
+            verticalSpeed = state.verticalSpeed
+            bonusSpeed = state.bonusSpeed
+            grounded = state.grounded
+            blocked = state.isBlocked
+            boosted = state.onSpeedSurface
+        }
+    }
+
+    enum QuickStrategy: CaseIterable {
+        case noFlip, firstSupport, blocked, supportEdge
+
+        func shouldFlip(_ simulation: RunSimulation, contact: SupportContact, supports: SupportMap,
+                        hasFlipped: Bool) -> Bool {
+            switch self {
+            case .noFlip: return false
+            case .firstSupport: return !hasFlipped
+            case .blocked: return simulation.isBlocked
+            case .supportEdge:
+                guard case .surface(let id) = contact else { return false }
+                return supports.rightEdge(id) - simulation.position.x <= simulation.speed * RunSimulation.tick
+            }
+        }
+    }
+
+    struct BeamGroup: Hashable {
+        let gravity: CGFloat
+        let support: SupportContact
+        let channel: ChannelContact?
+        let motion: FloatingPointSign?
+    }
+
+    static func diverseFrontier(_ states: [SearchState], nodes: [SearchGraph.Node], limit: Int) -> [SearchState] {
+        let ranked = states.sorted {
+            let lhs = $0.simulation.position.x
+            let rhs = $1.simulation.position.x
+            if lhs != rhs { return lhs > rhs }
+            let lhsFlips = nodes[$0.node].flips
+            let rhsFlips = nodes[$1.node].flips
+            return lhsFlips == rhsFlips ? $0.node < $1.node : lhsFlips < rhsFlips
+        }
+        var groups = Set<BeamGroup>()
+        var selected = [SearchState]()
+        var other = [SearchState]()
+        for state in ranked {
+            let physics = state.simulation.forwardState
+            let motion = physics.verticalSpeed == 0 ? nil : physics.verticalSpeed.sign
+            let group = BeamGroup(gravity: physics.gravity, support: state.support, channel: state.channel,
+                                  motion: motion)
+            if groups.insert(group).inserted {
+                selected.append(state)
+                if selected.count == limit { return selected }
+            } else {
+                other.append(state)
+            }
+        }
+        selected.append(contentsOf: other.prefix(limit - selected.count))
+        return selected
+    }
+
+    static func hasSingleFloor(_ level: LevelDocument, shouldStop: () -> Bool) -> Bool {
+        let solids = level.objects.filter { $0.kind.isSolid }.map(\.bounds).sorted { $0.minX < $1.minX }
+        guard let first = solids.first else { return false }
+        var right = first.minX
+        for solid in solids {
+            if shouldStop() { return false }
+            guard solid.maxY == level.dimensions.height, solid.minY == first.minY, solid.minX <= right else {
+                return false
+            }
+            right = max(right, solid.maxX)
+        }
+        return true
+    }
+
+    enum RouteTarget: Hashable {
+        case channel(ChannelContact, excluding: ChannelContact?)
+        case newSupport(Int)
+        case avoidSupport(Int)
+    }
+
+    // 物理僅留目前及下一層；整數節點與稀疏事件保留每條未剪掉的前驅邊。
+    struct SearchGraph {
+        static let win = -1
+        static let noEdge = -1
+        private static let edgeLimit = 400_000
+        private static let channelEventLimit = 600_000
+        private static let targetLimit = 16  // 每種分路目標的嘗試上限，只影響找見證。
+
+        struct Node {
+            let tick: Int
+            var predecessor: Int
+            var flips: Int
+        }
+
+        struct Edge {
+            let source: Int
+            let destination: Int
+            let flipped: Bool
+            let support: SupportContact
+            let channels: [ChannelContact]
+        }
+
+        private(set) var nodes = [Node(tick: 0, predecessor: noEdge, flips: 0)]
+        private(set) var edges = [Edge]()
+        private(set) var winCount = 0
+        private var channelCount = 0
+        let maxEdges: Int
+
+        init(transitionLimit: Int) {
+            maxEdges = min(transitionLimit, Self.edgeLimit)
+        }
+
+        func canAppend(channels: Int) -> Bool {
+            edges.count < maxEdges && channels <= Self.channelEventLimit - channelCount
+        }
+
+        mutating func append(source: Int, destination: Int, flipped: Bool, support: SupportContact,
+                             channels: [ChannelContact]) -> Int {
+            if destination == Self.win { winCount += 1 }
+            channelCount += channels.count
+            edges.append(Edge(source: source, destination: destination, flipped: flipped,
+                              support: support, channels: channels))
+            return edges.count - 1
+        }
+
+        mutating func addNode(tick: Int, predecessor: Int) {
+            nodes.append(Node(tick: tick, predecessor: predecessor, flips: flips(through: edges[predecessor])))
+        }
+
+        mutating func prefer(edge: Int, for node: Int) {
+            let flips = flips(through: edges[edge])
+            if flips < nodes[node].flips {
+                nodes[node].predecessor = edge
+                nodes[node].flips = flips
+            }
+        }
+
+        private func flips(through edge: Edge) -> Int {
+            nodes[edge.source].flips + (edge.flipped ? 1 : 0)
+        }
+
+        func representative(endingWith end: Int) -> Witness {
+            var flips = [Int]()
+            var current = end
+            while current != Self.noEdge {
+                let edge = edges[current]
+                let parent = nodes[edge.source]
+                if edge.flipped { flips.append(parent.tick) }
+                current = parent.predecessor
+            }
+            return Witness(flipTicks: flips.reversed(), finishTick: nodes[edges[end].source].tick + 1)
+        }
+
+        func targets(relativeTo first: Route, initialContact: SupportContact, supports: SupportMap,
+                     shouldStop: () -> Bool) -> [RouteTarget] {
+            // 反向掃描：僅從有勝利後綴的邊挑分路目標。兩條合流前的邊都仍可參與。
+            var reachesWin = Array(repeating: false, count: nodes.count)
+            var newChannels = [RouteTarget]()
+            var differentSupports = [RouteTarget]()
+            var seen = Set<RouteTarget>()
+            for edge in edges.reversed() {
+                if shouldStop() { return [] }
+                guard edge.destination == Self.win || reachesWin[edge.destination] else { continue }
+                reachesWin[edge.source] = true
+                for channel in edge.channels where newChannels.count < Self.targetLimit {
+                    guard let known = first.channels[channel.slice] else { continue }
+                    if !known.contains(channel.channel), seen.insert(.channel(channel, excluding: nil)).inserted {
+                        newChannels.append(.channel(channel, excluding: nil))
+                    } else if known.contains(channel.channel), known.count > 1 {
+                        for other in known.sorted() where other != channel.channel && newChannels.count < Self.targetLimit {
+                            let excluded = ChannelContact(slice: channel.slice, channel: other)
+                            let target = RouteTarget.channel(channel, excluding: excluded)
+                            if seen.insert(target).inserted { newChannels.append(target) }
+                        }
+                    }
+                }
+                if first.complete, differentSupports.count < Self.targetLimit, case .surface(let id) = edge.support,
+                   !first.groups.contains(id), seen.insert(.newSupport(id)).inserted {
+                    differentSupports.append(.newSupport(id))
+                }
+            }
+            var avoided = [RouteTarget]()
+            if first.complete, case .surface(let start) = initialContact {
+                for id in first.groups.sorted() where id != start {
+                    avoided.append(.avoidSupport(id))
+                    if avoided.count == Self.targetLimit { break }
+                }
+            }
+            return newChannels + differentSupports + avoided
+        }
+
+        func witness(for target: RouteTarget, initialContact: SupportContact, supports: SupportMap,
+                     shouldStop: () -> Bool) -> Witness? {
+            let excludedChannel: ChannelContact?
+            let excludedSupports: Set<Int>
+            let requireMatch: Bool
+            let requireComplete: Bool
+            switch target {
+            case .channel(_, let excluded):
+                excludedChannel = excluded
+                excludedSupports = []
+                requireMatch = true
+                requireComplete = false
+            case .newSupport:
+                excludedChannel = nil
+                excludedSupports = []
+                requireMatch = true
+                requireComplete = true
+            case .avoidSupport(let id):
+                excludedChannel = nil
+                excludedSupports = [id]
+                requireMatch = false
+                requireComplete = true
+            }
+            func allows(_ contact: SupportContact) -> Bool {
+                switch contact {
+                case .none: return true
+                case .ambiguous: return !requireComplete
+                case .surface(let id): return !excludedSupports.contains(id)
+                }
+            }
+            func matches(_ edge: Edge) -> Bool {
+                switch target {
+                case .channel(let channel, _): return edge.channels.contains(channel)
+                case .newSupport(let id): return edge.support == .surface(id)
+                case .avoidSupport: return false
+                }
+            }
+            guard allows(initialContact) else { return nil }
+            // allowed 不要求新事件；matched 保證後綴有指定事件。兩者均遵守排除條件。
+            var allowed = Array(repeating: Self.noEdge, count: nodes.count)
+            var matched = allowed
+            for index in edges.indices.reversed() {
+                if shouldStop() { return nil }
+                let edge = edges[index]
+                guard allows(edge.support),
+                      excludedChannel.map({ !edge.channels.contains($0) }) ?? true else { continue }
+                let wins = edge.destination == Self.win
+                guard wins || allowed[edge.destination] != Self.noEdge else { continue }
+                allowed[edge.source] = index
+                if requireMatch && (matches(edge) || (!wins && matched[edge.destination] != Self.noEdge)) {
+                    matched[edge.source] = index
+                }
+            }
+            var node = 0
+            var needsEvent = requireMatch
+            var flips = [Int]()
+            while !shouldStop() {
+                let index = needsEvent ? matched[node] : allowed[node]
+                guard index != Self.noEdge else { return nil }
+                let edge = edges[index]
+                let tick = nodes[node].tick
+                if edge.flipped { flips.append(tick) }
+                if edge.destination == Self.win { return Witness(flipTicks: flips, finishTick: tick + 1) }
+                if needsEvent && matches(edge) { needsEvent = false }
+                node = edge.destination
+            }
+            return nil
+        }
+    }
+
+    struct SupportMap {
+        private struct Height: Hashable {
+            let centerY: CGFloat
+            let downward: Bool
+        }
+
+        private struct Surface {
+            let height: Height
+            let playerX: ClosedRange<CGFloat>
+        }
+
+        private var surfaces = [Surface]()
+        private var surfacesByHeight = [Height: [Int]]()
+
+        init?(level: LevelDocument, shouldStop: () -> Bool) {
+            let solids = level.objects.filter { $0.kind.isSolid }.map(\.bounds)
+            let radius = RunSimulation.radius
+            for downward in [true, false] {
+                var faces: [(y: CGFloat, left: CGFloat, right: CGFloat)] = solids.map {
+                    (downward ? $0.minY : $0.maxY, $0.minX, $0.maxX)
+                }
+                faces.sort { $0.y == $1.y ? $0.left < $1.left : $0.y < $1.y }
+                var merged = [(y: CGFloat, left: CGFloat, right: CGFloat)]()
+                for face in faces {
+                    if shouldStop() { return nil }
+                    if let last = merged.last, last.y == face.y && face.left <= last.right {
+                        merged[merged.count - 1].right = max(last.right, face.right)
+                    } else {
+                        merged.append(face)
+                    }
+                }
+                for face in merged {
+                    let height = Height(centerY: face.y + (downward ? -radius : radius), downward: downward)
+                    let playerX = (face.left - radius)...(face.right + radius)
+                    surfacesByHeight[height, default: []].append(surfaces.count)
+                    surfaces.append(Surface(height: height, playerX: playerX))
+                }
+            }
+        }
+
+        func rightEdge(_ id: Int) -> CGFloat {
+            surfaces[id].playerX.upperBound
+        }
+
+        func contact(_ simulation: RunSimulation, fromX: CGFloat) -> SupportContact {
+            guard simulation.grounded else { return .none }
+            let end = simulation.position
+            let height = Height(centerY: end.y, downward: simulation.gravity > 0)
+            // 碰撞可能發生在 tick 中途；掃過兩個不相連的同高面時，不猜是哪一面。
+            let sweptX = min(fromX, end.x)...max(fromX, end.x)
+            var contact: Int?
+            for id in surfacesByHeight[height] ?? [] where surfaces[id].playerX.overlaps(sweptX) {
+                guard contact == nil else { return .ambiguous }
+                contact = id
+            }
+            return contact.map(SupportContact.surface) ?? .ambiguous
+        }
+
+        func areClose(_ id: Int, _ other: Int) -> Bool {
+            // 夾縫兩面雖不同，玩家中心仍可能幾乎重合。
+            let diameter = RunSimulation.radius * 2
+            let lhs = surfaces[id]
+            let rhs = surfaces[other]
+            let dx = max(0, lhs.playerX.lowerBound - rhs.playerX.upperBound,
+                         rhs.playerX.lowerBound - lhs.playerX.upperBound)
+            let dy = lhs.height.centerY - rhs.height.centerY
+            return dx * dx + dy * dy < diameter * diameter
+        }
+
+        func nearbySurfaces(to id: Int, shouldStop: () -> Bool) -> Set<Int>? {
+            var result = Set<Int>()
+            for other in surfaces.indices {
+                if shouldStop() { return nil }
+                if areClose(id, other) { result.insert(other) }
+            }
+            return result
+        }
+
+        func isSeparated(_ id: Int, from other: Set<Int>, shouldStop: () -> Bool) -> Bool {
+            guard !other.isEmpty else { return false }
+            for reference in other {
+                if shouldStop() || areClose(id, reference) { return false }
+            }
+            return true
+        }
+
+        func separates(_ lhs: Set<Int>, _ rhs: Set<Int>, shouldStop: () -> Bool) -> Bool {
+            lhs.contains { !rhs.contains($0) && isSeparated($0, from: rhs, shouldStop: shouldStop) } ||
+                rhs.contains { !lhs.contains($0) && isSeparated($0, from: lhs, shouldStop: shouldStop) }
+        }
+    }
+
+    static func splitSlices(of level: LevelDocument, shouldStop: () -> Bool) -> [Slice]? {
+        let radius = RunSimulation.radius
+        let right = level.dimensions.width - radius
+        let bottom = level.dimensions.height - radius
+        // 玩家碰撞盒沿兩軸各膨脹 radius；上下邊界則內縮 radius。
+        let solids = level.objects.filter { $0.kind.isSolid }
+            .map { $0.bounds.insetBy(dx: -radius, dy: -radius) }
+            .sorted { $0.minY < $1.minY }
+        let edges = Set([radius, right] + solids.flatMap { [$0.minX, $0.maxX] }
+            .filter { radius < $0 && $0 < right }).sorted()
+        var slices = [Slice]()
+        for (left, right) in zip(edges, edges.dropFirst()) {
+            if shouldStop() { return nil }
+            let x = left + (right - left) / 2
+            guard left < x, x < right else { return nil }
+            var channels = [ClosedRange<CGFloat>]()
+            var freeStart = radius
+            for solid in solids where solid.minX < x && x < solid.maxX {
+                guard solid.maxY > freeStart else { continue }
+                if solid.minY > bottom { break }
+                if solid.minY >= freeStart { channels.append(freeStart...solid.minY) }
+                freeStart = solid.maxY
+                if freeStart > bottom { break }
+            }
+            if freeStart <= bottom { channels.append(freeStart...bottom) }
+            if channels.count >= 2 {
+                slices.append(Slice(left: left, right: right, channels: channels))
+            }
+        }
+        return slices
+    }
+
+    static func recordChannels(from start: CGPoint, to end: CGPoint, slices: [Slice],
+                               record: (ChannelContact) -> Void) {
+        guard start.x <= end.x else { return }
+        var low = 0
+        var high = slices.count
+        while low < high {
+            let mid = (low + high) / 2
+            if slices[mid].right <= start.x { low = mid + 1 } else { high = mid }
+        }
+        while low < slices.count && slices[low].left < end.x {
+            let slice = slices[low]
+            // 在整個切片區間記錄，終點位於中點之前也不會漏掉分岔。
+            let y: CGFloat?
+            if slice.left < end.x && end.x < slice.right { y = end.y }
+            else if slice.left < start.x && start.x < slice.right { y = start.y }
+            else { y = nil }
+            if let channel = slice.channels.firstIndex(where: {
+                if let y { return $0.contains(y) }
+                return $0.contains(start.y) && $0.contains(end.y)
+            }) {
+                record(ChannelContact(slice: low, channel: channel))
+            }
+            low += 1
+        }
+    }
+
+    static func replay(_ witness: Witness, initial: RunSimulation, slices: [Slice], supports: SupportMap,
+                       takeStep: () -> Bool) -> Route? {
+        var simulation = initial
+        var inputs = witness.flipTicks[...]
+        var route = Route()
+        route.record(supports.contact(initial, fromX: initial.position.x))
+        for tick in 0..<witness.finishTick {
+            guard simulation.status == .running, takeStep() else { return nil }
+            if inputs.first == tick {
+                guard simulation.grounded else { return nil }
+                simulation.flip()
+                inputs.removeFirst()
+            }
+            let start = simulation.position
+            simulation.step(RunSimulation.tick)
+            route.record(supports.contact(simulation, fromX: start.x))
+            recordChannels(from: start, to: simulation.position, slices: slices) { route.record($0) }
+        }
+        guard inputs.isEmpty, simulation.status == .won else { return nil }
+        return route
+    }
+
+    static func distinct(_ first: Route, _ second: Route, supports: SupportMap, shouldStop: () -> Bool) -> Bool {
+        if first.channels.contains(where: { slice, channels in
+            second.channels[slice].map { $0 != channels } ?? false
+        }) { return true }
+        return first.complete && second.complete && supports.separates(first.groups, second.groups, shouldStop: shouldStop)
+    }
+}

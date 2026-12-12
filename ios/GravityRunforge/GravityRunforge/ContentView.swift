@@ -4,6 +4,43 @@ import UIKit
 import UniformTypeIdentifiers
 import Foundation
 
+// 只裁編輯器連續方塊的透明留白，不改素材或已存地圖的座標／尺寸。
+func editorConnectedTile(_ image: CGImage) -> CGImage {
+    let width = image.width, height = image.height
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    let bounds: CGRect? = pixels.withUnsafeMutableBytes { bytes in
+        guard let context = CGContext(
+            data: bytes.baseAddress, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        for y in 0..<height {
+            for x in 0..<width where bytes[(y * width + x) * 4 + 3] > 16 {
+                // 忽略極淡陰影，讓實體邊緣貼齊相鄰格。
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+    }
+    guard let bounds else { return image }
+    return image.cropping(to: bounds) ?? image
+}
+
+// 每張素材只處理一次，避免拖曳、縮放時重複掃描像素。
+let connectedEditorTiles: [String: UIImage] = {
+    var tiles: [String: UIImage] = [:]
+    for name in ["GroundBlockV3", "SpeedBlockV3", "HazardBlockV3"] {
+        guard let image = UIImage(named: name), let cgImage = image.cgImage else { continue }
+        tiles[name] = UIImage(cgImage: editorConnectedTile(cgImage), scale: image.scale, orientation: image.imageOrientation)
+    }
+    return tiles
+}()
+
 struct ContentView: View {
     var body: some View {
         NavigationStack {
@@ -181,18 +218,30 @@ private struct ScreenImage<Overlay: View>: View {
 
 private struct GameView: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var scene: GameScene
+
+    init(level: LevelDocument? = nil) {
+        _scene = State(initialValue: GameScene(level: level))
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             GeometryReader { proxy in
-                SpriteView(scene: GameScene(size: proxy.size))
+                SpriteView(scene: scene)
+                    .onAppear { scene.resizeViewport(proxy.size) }
+                    .onChange(of: proxy.size) { _, size in scene.resizeViewport(size) }
                     .background(.black)
             }
             .ignoresSafeArea()
 
-            BackButton {
-                dismiss()
+            HStack {
+                BackButton { dismiss() }
+                Spacer()
+                Button("重新開始") { scene.restartFromBeginning() }
+                Button("翻轉／重試") { scene.activate() }
             }
+            .buttonStyle(.borderedProminent)
+            .padding(.trailing, 16)
             .padding(.top, 12)
             .padding(.leading, 16)
         }
@@ -204,7 +253,15 @@ private struct EditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var objects: [EditorObject] = []
     @State private var undoStack: [[EditorObject]] = []
-    @State private var savedMaps = LocalMapStore.load()
+    @State private var savedMaps: [SavedMap] = []
+    @State private var storageReady = false
+    @State private var editorError: String?
+    @State private var playtestMap: SavedMap?
+    @State private var analysisTask: Task<PlayabilityAnalyzer.Report, Never>?
+    @State private var analysisMessage: String?
+    @State private var displayedStart: CGPoint?
+    @State private var startTask: Task<CGPoint?, Never>?
+    @State private var gameViewportSize: CGSize = .zero
     @State private var currentMapID: UUID?
     @State private var mapName = "未命名地圖"
     @State private var selectedObjectID: UUID?
@@ -268,6 +325,26 @@ private struct EditorView: View {
                     .buttonStyle(PressFeedbackStyle(showGlow: false))
                     .disabled(undoStack.isEmpty)
                     Button {
+                        let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
+                        analyzeMap(viewportWidth: width * mapHeight / screenHeight)
+                    } label: {
+                        Label(analysisTask == nil ? "檢查可玩性" : "分析中", systemImage: analysisTask == nil ? "checkmark.shield" : "hourglass")
+                            .labelStyle(.iconOnly)
+                    }
+                    .disabled(analysisTask != nil)
+                    .accessibilityLabel(analysisTask == nil ? "檢查可玩性" : "正在分析地圖")
+                    Button {
+                        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+                        do {
+                            try map.validateForPlay()
+                            playtestMap = map
+                        } catch { editorError = error.localizedDescription }
+                    } label: {
+                        Label("試玩", systemImage: "play.fill")
+                            .font(.caption.bold())
+                    }
+                    .buttonStyle(PressFeedbackStyle(showGlow: false))
+                    Button {
                         saveMap()
                     } label: {
                         Label("儲存", systemImage: "square.and.arrow.down")
@@ -316,7 +393,7 @@ private struct EditorView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(EditorObjectKind.allCases) { kind in
+                        ForEach(EditorObjectKind.paletteKinds) { kind in
                             PaletteItem(kind: kind)
                                 .onTapGesture {
                                     paintKind = kind
@@ -355,13 +432,15 @@ private struct EditorView: View {
                                 selectedObjectID: $selectedObjectID,
                                 zoom: zoom * fitScale * pinchZoom,
                                 mapSize: mapSizeOption.canvasSize(height: mapHeight),
+                                startPosition: displayedStart,
                                 contentOffset: offset,
                                 paintKind: paintKind,
                                 isErasing: isEraseMode,
                                 onEditStart: { undoStack.append(objects) },
                                 onPaintStart: { undoStack.append(objects) },
                                 onPaint: { kind, points in
-                                    for point in points.map({ $0.clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), objectSize: 40) })
+                                    let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
+                                    for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
                                     where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
                                         objects.append(EditorObject(kind: kind, position: point))
                                     }
@@ -413,13 +492,14 @@ private struct EditorView: View {
                                     isErasing: isEraseMode,
                                     onPaintStart: { undoStack.append(objects) },
                                     onPaint: { kind, points in
-                                        for point in points.map({ $0.clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), objectSize: 40) })
+                                        let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
+                                        for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
                                         where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
                                             objects.append(EditorObject(kind: kind, position: point))
                                         }
                                     },
                                     onErase: { points in
-                                        objects.removeAll { points.contains($0.position) }
+                                        objects.removeAll { object in points.contains(where: object.bounds.contains) }
                                         selectedObjectID = nil
                                     },
                                     onBlankTap: {
@@ -479,9 +559,42 @@ private struct EditorView: View {
                     }
                 }
             }
+            .onChange(of: CGSize(width: screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing,
+                                 height: screenHeight), initial: true) { _, size in
+                gameViewportSize = size
+                analysisTask?.cancel()
+                analysisTask = nil
+                analysisMessage = nil
+            }
         }
         .background(Color.black)
         .foregroundStyle(.white)
+        .onChange(of: objects, initial: true) { _, _ in updateDisplayedStart() }
+        .onChange(of: mapHeight) { _, _ in updateDisplayedStart() }
+        .onChange(of: mapSizeOption) { _, _ in updateDisplayedStart() }
+        .onAppear {
+            updateDisplayedStart()
+            guard !storageReady else { return }
+            do {
+                savedMaps = try LocalMapStore.shared.load()
+                storageReady = true
+                editorError = LocalMapStore.shared.recoveryNotice
+            }
+            catch { editorError = error.localizedDescription }
+        }
+        .fullScreenCover(item: $playtestMap) { map in GameView(level: map) }
+        .onDisappear { analysisTask?.cancel(); analysisTask = nil; startTask?.cancel(); startTask = nil }
+        .alert("可玩性檢查", isPresented: Binding(
+            get: { analysisMessage != nil }, set: { if !$0 { analysisMessage = nil } }
+        )) {
+            Button("知道了", role: .cancel) { analysisMessage = nil }
+        } message: { Text(analysisMessage ?? "") }
+
+        .alert("地圖操作未完成", isPresented: Binding(
+            get: { editorError != nil }, set: { if !$0 { editorError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { editorError = nil }
+        } message: { Text(editorError ?? "") }
         .sheet(isPresented: $showMapLibrary) {
             MapLibraryView(
                 maps: $savedMaps,
@@ -520,15 +633,75 @@ private struct EditorView: View {
         )
     }
 
+    @discardableResult
+    private func persist(_ maps: [SavedMap]) -> Bool {
+        guard storageReady else {
+            editorError = "存檔尚未成功載入，為保護資料已停止寫入。請返回後重新開啟編輯器。"
+            return false
+        }
+        do {
+            try LocalMapStore.shared.save(maps)
+            savedMaps = maps
+            return true
+        } catch { editorError = error.localizedDescription; return false }
+    }
+
+    private func updateDisplayedStart() {
+        analysisTask?.cancel()
+        analysisTask = nil
+        analysisMessage = nil
+        startTask?.cancel()
+        displayedStart = nil
+        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let task = Task.detached(priority: .utility) {
+            try? map.startPosition(isCancelled: { Task.isCancelled })
+        }
+        startTask = task
+        Task { @MainActor in
+            let position = await task.value
+            guard !task.isCancelled else { return }
+            displayedStart = position
+            startTask = nil
+        }
+    }
+
+    private func analyzeMap(viewportWidth: CGFloat) {
+        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
+        let task = Task.detached(priority: .userInitiated) {
+            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth) { Task.isCancelled }
+        }
+        analysisTask = task
+        Task { @MainActor in
+            let report = await task.value
+            guard !task.isCancelled else { return }
+            analysisTask = nil
+            guard objects == map.objects, mapHeight == map.canvasHeight, mapSizeOption == map.mapSize,
+                  gameViewportSize.height > 0,
+                  abs(gameViewportSize.width * mapHeight / gameViewportSize.height - viewportWidth) < 0.001 else {
+                analysisMessage = "地圖已更動，請重新檢查。"
+                return
+            }
+            let title: String
+            switch report.verdict {
+            case .playable: title = "可玩：已重播兩條不同地形路線。"
+            case .unplayable: title = "不可玩。"
+            case .inconclusive: title = "尚未確認可玩性；仍可使用試玩自行測試。"
+            }
+            analysisMessage = "\(title)\n\(report.reason)\n檢查視窗寬度：\(Int(viewportWidth)) 點；更換裝置或視窗後需重新檢查。"
+        }
+    }
+
     private func saveMap() {
         if let currentMapID,
            let index = savedMaps.firstIndex(where: { $0.id == currentMapID }) {
-            savedMaps[index].name = mapName
-            savedMaps[index].objects = objects
-            savedMaps[index].mapSize = mapSizeOption
-            savedMaps[index].canvasHeight = mapHeight
-            savedMaps[index].updatedAt = Date()
-            LocalMapStore.save(savedMaps)
+            var maps = savedMaps
+            maps[index].name = mapName
+            maps[index].objects = objects
+            maps[index].mapSize = mapSizeOption
+            maps[index].canvasHeight = mapHeight
+            maps[index].updatedAt = Date()
+            persist(maps)
         } else if savedMaps.count < LocalMapStore.maxMapCount {
             draftMapName = mapName
             showSavePrompt = true
@@ -541,15 +714,16 @@ private struct EditorView: View {
         let name = draftMapName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, savedMaps.count < LocalMapStore.maxMapCount else { return }
         let map = SavedMap(name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
-        savedMaps.append(map)
+        guard persist(savedMaps + [map]) else { return }
         currentMapID = map.id
         mapName = map.name
         mapSizeOption = map.mapSize
-        LocalMapStore.save(savedMaps)
     }
 
     private func loadMap(_ map: SavedMap) {
-        objects = map.objects.fittingMapHeight(from: map.canvasHeight, to: mapHeight)
+        objects = map.objects
+            .fittingMapHeight(from: map.canvasHeight, to: mapHeight)
+            .normalizingTiles(in: map.mapSize.canvasSize(height: mapHeight))
         zoom = 1
         offset = .zero
         currentMapID = map.id
@@ -573,7 +747,7 @@ private struct EditorView: View {
     }
 
     private func deleteMap(_ map: SavedMap) {
-        savedMaps.removeAll { $0.id == map.id }
+        guard persist(savedMaps.filter { $0.id != map.id }) else { return }
         if currentMapID == map.id {
             objects = []
             currentMapID = nil
@@ -584,28 +758,19 @@ private struct EditorView: View {
             selectedObjectID = nil
             undoStack.removeAll()
         }
-        LocalMapStore.save(savedMaps)
     }
 
     private func renameMap(_ map: SavedMap, to name: String) {
         guard let index = savedMaps.firstIndex(where: { $0.id == map.id }) else { return }
-        savedMaps[index].name = name
-        savedMaps[index].updatedAt = Date()
+        var maps = savedMaps
+        maps[index].name = name
+        maps[index].updatedAt = Date()
+        guard persist(maps) else { return }
         if currentMapID == map.id { mapName = name }
-        LocalMapStore.save(savedMaps)
     }
 }
 
-private enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
-    case platform = "平台"
-    case hazard = "危險物"
-    case speed = "加速方塊"
-    case spawn = "出生點"
-    case finish = "終點"
-    case checkpoint = "Checkpoint"
-
-    var id: String { rawValue }
-
+extension EditorObjectKind {
     var color: Color {
         switch self {
         case .platform: .mint
@@ -617,110 +782,22 @@ private enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    var editorImage: Image {
+        if let image = connectedEditorTiles[assetName] { return Image(uiImage: image) }
+        return Image(assetName)
+    }
+
     var assetName: String {
         switch self {
-        case .platform, .spawn, .finish, .checkpoint: "GroundBlockV2"
-        case .hazard: "VerticalBlock"
-        case .speed: "SpeedBlockV2"
-        }
-    }
-}
-
-private enum MapSizeOption: String, CaseIterable, Identifiable, Codable {
-    case xs = "XS"
-    case small = "S"
-    case medium = "M"
-    case large = "L"
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .xs: "XS（2000）"
-        case .small: "S（8000）"
-        case .medium: "M（10000）"
-        case .large: "L（12000）"
+        case .platform: "GroundBlockV3"
+        case .hazard: "HazardBlockV3"
+        case .speed: "SpeedBlockV3"
+        case .spawn: "GroundBlockV2"
+        case .checkpoint: "CheckpointBeamV1"
+        case .finish: "FinishBeamV1"
         }
     }
 
-    func canvasSize(height: CGFloat) -> CGSize {
-        switch self {
-        case .xs: CGSize(width: 2000, height: height)
-        case .small: CGSize(width: 8000, height: height)
-        case .medium: CGSize(width: 10000, height: height)
-        case .large: CGSize(width: 12000, height: height)
-        }
-    }
-}
-
-private struct EditorObject: Identifiable, Codable {
-    let id = UUID()
-    let kind: EditorObjectKind
-    var position: CGPoint
-    var size: CGFloat = 40
-}
-
-private extension Array where Element == EditorObject {
-    func fittingMapHeight(from oldHeight: CGFloat, to newHeight: CGFloat) -> [EditorObject] {
-        guard oldHeight > 0, newHeight > 0, oldHeight != newHeight else { return self }
-        return map { original in
-            var object = original
-            let oldInset = object.size / 2
-            object.size = Swift.min(object.size, newHeight)
-            let inset = object.size / 2
-            // Keep floor/ceiling objects attached while preserving relative vertical placement.
-            let fraction = (object.position.y - oldInset) / Swift.max(oldHeight - original.size, 1)
-            object.position.y = inset + Swift.min(Swift.max(fraction, 0), 1) * (newHeight - object.size)
-            return object
-        }
-    }
-}
-
-private struct SavedMap: Identifiable, Codable {
-    let id: UUID
-    var name: String
-    var objects: [EditorObject]
-    var mapSize: MapSizeOption
-    var canvasHeight: CGFloat
-    var updatedAt: Date
-
-    init(id: UUID = UUID(), name: String, objects: [EditorObject], mapSize: MapSizeOption = .small, canvasHeight: CGFloat, updatedAt: Date = Date()) {
-        self.id = id
-        self.name = name
-        self.objects = objects
-        self.mapSize = mapSize
-        self.canvasHeight = canvasHeight
-        self.updatedAt = updatedAt
-    }
-
-    private enum CodingKeys: String, CodingKey { case id, name, objects, mapSize, canvasHeight, updatedAt }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
-        objects = try container.decode([EditorObject].self, forKey: .objects)
-        mapSize = try container.decodeIfPresent(MapSizeOption.self, forKey: .mapSize) ?? .small
-        // Maps saved before adaptive sizing used a fixed 650-point height.
-        canvasHeight = try container.decodeIfPresent(CGFloat.self, forKey: .canvasHeight) ?? 650
-        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-    }
-}
-
-private enum LocalMapStore {
-    static let maxMapCount = 10
-    private static let key = "gravity-runforge.saved-maps.v1"
-
-    static func load() -> [SavedMap] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let maps = try? JSONDecoder().decode([SavedMap].self, from: data) else { return [] }
-        return Array(maps.sorted { $0.updatedAt > $1.updatedAt }.prefix(maxMapCount))
-    }
-
-    static func save(_ maps: [SavedMap]) {
-        guard let data = try? JSONEncoder().encode(maps) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-    }
 }
 
 private struct MapLibraryView: View {
@@ -810,9 +887,9 @@ private struct PaletteItem: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(kind.assetName)
+            kind.editorImage
                 .resizable()
-                .scaledToFit()
+                .aspectRatio(kind == .hazard ? 1 : nil, contentMode: .fit)
                 .frame(width: 28, height: 28)
             Text(kind.rawValue)
         }
@@ -841,14 +918,14 @@ private struct EditorPaintOverlay: View {
         Color.clear
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: isErasing ? 0 : 12)
                     .onChanged { value in
                         if !isPainting {
                             isPainting = true
                             onPaintStart()
                         }
 
-                        let points = paintPoints(from: lastPoint ?? value.location, to: value.location)
+                        let points = paintPoints(from: lastPoint ?? value.startLocation, to: value.location)
                         if isErasing {
                             onErase(points)
                         } else if let paintKind {
@@ -864,29 +941,26 @@ private struct EditorPaintOverlay: View {
             .simultaneousGesture(
                 TapGesture()
                     .onEnded {
-                        onBlankTap()
+                        if !isErasing { onBlankTap() }
                     }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func paintPoints(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
-        let dx = end.x - start.x
-        let dy = end.y - start.y
+        let scale = max(zoom, 0.01)
+        let dx = (end.x - start.x) / scale
+        let dy = (end.y - start.y) / scale
+        let startInMap = CGPoint(x: (start.x - contentOffset.width) / scale,
+                                 y: (start.y - contentOffset.height) / scale)
         let distance = max(abs(dx), abs(dy))
         let steps = max(Int(distance / (cell / 2)), 1)
         var seen = Set<String>()
 
         return (0...steps).compactMap { index in
             let progress = CGFloat(index) / CGFloat(steps)
-            let touchPoint = CGPoint(
-                x: start.x + dx * progress,
-                y: start.y + dy * progress
-            )
-            let point = CGPoint(
-                x: (touchPoint.x - contentOffset.width) / max(zoom, 0.01),
-                y: (touchPoint.y - contentOffset.height) / max(zoom, 0.01)
-            ).snappedToGrid
+            let touch = CGPoint(x: startInMap.x + dx * progress, y: startInMap.y + dy * progress)
+            let point = isErasing ? touch : touch.snappedToGrid
             let key = "\(point.x):\(point.y)"
             guard seen.insert(key).inserted else { return nil }
             return point
@@ -1024,6 +1098,7 @@ private struct EditorGrid: View {
     @Binding var selectedObjectID: UUID?
     let zoom: CGFloat
     let mapSize: CGSize
+    let startPosition: CGPoint?
     let contentOffset: CGSize
     let paintKind: EditorObjectKind?
     let isErasing: Bool
@@ -1078,6 +1153,16 @@ private struct EditorGrid: View {
                     at: CGPoint(x: 18, y: min(y + 12, mapSize.height - 12))
                 )
             }
+            // 起跑標記共用正式起點規則，不寫入地圖或攔截編輯操作。
+            if let startPosition {
+                let radius = RunSimulation.radius
+                context.stroke(Path(CGRect(x: startPosition.x - radius, y: startPosition.y - radius,
+                                           width: radius * 2, height: radius * 2)),
+                               with: .color(.green), lineWidth: 3)
+                context.draw(Text("起跑 (\(Int(startPosition.x)), \(Int(startPosition.y)))")
+                    .font(.caption.bold()).foregroundStyle(.green),
+                    at: CGPoint(x: max(75, startPosition.x), y: max(14, startPosition.y - 30)))
+            }
 
         }
         .frame(width: mapSize.width, height: mapSize.height)
@@ -1120,8 +1205,8 @@ private struct EditorGrid: View {
                         onDelete: onDelete
                     )
                     .offset(
-                        x: object.position.x - object.size / 2,
-                        y: object.position.y - object.size / 2
+                        x: object.position.x - object.footprint.width / 2,
+                        y: object.position.y - object.footprint.height / 2
                     )
                 }
             }
@@ -1166,9 +1251,9 @@ private struct EditorObjectHandle: View {
 
     var body: some View {
         ZStack {
-            Image(object.kind.assetName)
+            object.kind.editorImage
                 .resizable()
-                .scaledToFit()
+                .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
 
             if isSelected {
                 RoundedRectangle(cornerRadius: 8)
@@ -1183,7 +1268,7 @@ private struct EditorObjectHandle: View {
                     }
             }
         }
-        .frame(width: object.size, height: object.size)
+        .frame(width: object.footprint.width, height: object.footprint.height)
         .contentShape(Rectangle())
         .onTapGesture {
             if isErasing {
@@ -1204,8 +1289,10 @@ private struct EditorObjectHandle: View {
                     guard let dragStart else { return }
                     object.position = CGPoint(
                         x: dragStart.x + value.translation.width / max(zoom, 0.01),
-                        y: dragStart.y + value.translation.height / max(zoom, 0.01)
-                    ).snappedToGrid.clampedToMap(size: mapSize, objectSize: object.size)
+                        y: (dragStart.y + value.translation.height / max(zoom, 0.01)).snappedToGrid
+                    )
+                    object.position = object.kind.snappedPlacement(object.position, tileSize: object.size)
+                        .clampedToMap(size: mapSize, footprint: object.footprint)
                 }
                 .onEnded { _ in
                     dragStart = nil
@@ -1222,31 +1309,13 @@ private struct EditorObjectHandle: View {
                     }
                     guard let sizeStart else { return }
                     object.size = min(max((sizeStart * value).snappedToGrid, 40), 200)
+                    object.position = object.kind.snappedPlacement(object.position, tileSize: object.size)
+                        .clampedToMap(size: mapSize, footprint: object.footprint)
                 }
                 .onEnded { _ in
                     sizeStart = nil
                 }
         )
-    }
-}
-
-private extension CGPoint {
-    var snappedToGrid: CGPoint {
-        CGPoint(x: (x / 40).rounded() * 40, y: (y / 40).rounded() * 40)
-    }
-
-    func clampedToMap(size: CGSize, objectSize: CGFloat) -> CGPoint {
-        let inset = objectSize / 2
-        return CGPoint(
-            x: min(max(x, inset), size.width - inset),
-            y: min(max(y, inset), size.height - inset)
-        )
-    }
-}
-
-private extension CGFloat {
-    var snappedToGrid: CGFloat {
-        (self / 40).rounded() * 40
     }
 }
 

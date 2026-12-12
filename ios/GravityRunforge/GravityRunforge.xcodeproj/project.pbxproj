@@ -12,6 +12,11 @@
 		A00000010000000000000003 /* GameScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000003 /* GameScene.swift */; };
 		A00000010000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000004 /* Assets.xcassets */; };
 		A00000010000000000000005 /* GravityRunforgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000005 /* GravityRunforgeTests.swift */; };
+		A00000010000000000000006 /* LevelDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000008 /* LevelDocument.swift */; };
+		A00000010000000000000007 /* LocalMapStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000009 /* LocalMapStore.swift */; };
+		A00000010000000000000008 /* RunSimulation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000A /* RunSimulation.swift */; };
+		A0000001000000000000000A /* PlayabilityAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000C /* PlayabilityAnalyzer.swift */; };
+		A00000010000000000000009 /* SampleLevel.json in Resources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000B /* SampleLevel.json */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -21,53 +26,372 @@
 		A00000100000000000000004 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000100000000000000005 /* GravityRunforgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GravityRunforgeTests.swift; sourceTree = "<group>"; };
 		A00000100000000000000006 /* GravityRunforge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GravityRunforge.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A00000100000000000000007 /* GravityRunforgeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GravityRunforgeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000100000000000000007 /* .xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = .xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000100000000000000008 /* LevelDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelDocument.swift; sourceTree = "<group>"; };
+		A00000100000000000000009 /* LocalMapStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMapStore.swift; sourceTree = "<group>"; };
+		A0000010000000000000000A /* RunSimulation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunSimulation.swift; sourceTree = "<group>"; };
+		A0000010000000000000000C /* PlayabilityAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayabilityAnalyzer.swift; sourceTree = "<group>"; };
+		A0000010000000000000000B /* SampleLevel.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = SampleLevel.json; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		A00000200000000000000001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A00000200000000000000002 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000200000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000200000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		A00000300000000000000001 = {isa = PBXGroup; children = (A00000300000000000000002, A00000300000000000000003); sourceTree = "<group>"; };
-		A00000300000000000000002 /* GravityRunforge */ = {isa = PBXGroup; children = (A00000100000000000000001, A00000100000000000000002, A00000100000000000000003, A00000100000000000000004); path = GravityRunforge; sourceTree = "<group>"; };
-		A00000300000000000000003 /* GravityRunforgeTests */ = {isa = PBXGroup; children = (A00000100000000000000005); path = GravityRunforgeTests; sourceTree = "<group>"; };
-		A00000300000000000000004 = {isa = PBXGroup; children = (A00000100000000000000006, A00000100000000000000007); name = Products; sourceTree = "<group>"; };
+		A00000300000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A00000300000000000000002 /* GravityRunforge */,
+				A00000300000000000000003 /* GravityRunforgeTests */,
+				A00000300000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A00000300000000000000002 /* GravityRunforge */ = {
+			isa = PBXGroup;
+			children = (
+				A00000100000000000000001 /* GravityRunforgeApp.swift */,
+				A00000100000000000000002 /* ContentView.swift */,
+				A00000100000000000000003 /* GameScene.swift */,
+				A0000010000000000000000B /* SampleLevel.json */,
+				A0000010000000000000000A /* RunSimulation.swift */,
+				A0000010000000000000000C /* PlayabilityAnalyzer.swift */,
+				A00000100000000000000009 /* LocalMapStore.swift */,
+				A00000100000000000000008 /* LevelDocument.swift */,
+				A00000100000000000000004 /* Assets.xcassets */,
+			);
+			path = GravityRunforge;
+			sourceTree = "<group>";
+		};
+		A00000300000000000000003 /* GravityRunforgeTests */ = {
+			isa = PBXGroup;
+			children = (
+				A00000100000000000000005 /* GravityRunforgeTests.swift */,
+			);
+			path = GravityRunforgeTests;
+			sourceTree = "<group>";
+		};
+		A00000300000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A00000100000000000000006 /* GravityRunforge.app */,
+				A00000100000000000000007 /* .xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A00000400000000000000001 /* GravityRunforge */ = {isa = PBXNativeTarget; buildConfigurationList = A00000700000000000000001; buildPhases = (A00000200000000000000003, A00000200000000000000001, A00000200000000000000004); buildRules = (); dependencies = (); name = GravityRunforge; productName = GravityRunforge; productReference = A00000100000000000000006; productType = "com.apple.product-type.application"; };
-		A00000400000000000000002 /* GravityRunforgeTests */ = {isa = PBXNativeTarget; buildConfigurationList = A00000700000000000000002; buildPhases = (A00000200000000000000005, A00000200000000000000002, A00000200000000000000006); buildRules = (); name = GravityRunforgeTests; productName = GravityRunforgeTests; productReference = A00000100000000000000007; productType = "com.apple.product-type.bundle.unit-test"; };
+		A00000400000000000000001 /* GravityRunforge */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000700000000000000001 /* Build configuration list for PBXNativeTarget "GravityRunforge" */;
+			buildPhases = (
+				A00000200000000000000003 /* Sources */,
+				A00000200000000000000001 /* Frameworks */,
+				A00000200000000000000004 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GravityRunforge;
+			productName = GravityRunforge;
+			productReference = A00000100000000000000006 /* GravityRunforge.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A00000400000000000000002 /* GravityRunforgeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000700000000000000002 /* Build configuration list for PBXNativeTarget "GravityRunforgeTests" */;
+			buildPhases = (
+				A00000200000000000000005 /* Sources */,
+				A00000200000000000000002 /* Frameworks */,
+				A00000200000000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GravityRunforgeTests;
+			productName = GravityRunforgeTests;
+			productReference = A00000100000000000000007 /* .xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		A00000500000000000000001 /* Project object */ = {isa = PBXProject; attributes = {LastUpgradeCheck = 1600; TargetAttributes = {A00000400000000000000001 = {CreatedOnToolsVersion = 16.0; }; A00000400000000000000002 = {CreatedOnToolsVersion = 16.0; TestTargetID = A00000400000000000000001; }; }; }; buildConfigurationList = A00000700000000000000003; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A00000300000000000000001; productRefGroup = A00000300000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A00000400000000000000001, A00000400000000000000002); };
+		A00000500000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					A00000400000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					A00000400000000000000002 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = A00000400000000000000001;
+					};
+				};
+			};
+			buildConfigurationList = A00000700000000000000003 /* Build configuration list for PBXProject "GravityRunforge" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A00000300000000000000001;
+			productRefGroup = A00000300000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A00000400000000000000001 /* GravityRunforge */,
+				A00000400000000000000002 /* GravityRunforgeTests */,
+			);
+		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		A00000200000000000000004 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A00000010000000000000004); runOnlyForDeploymentPostprocessing = 0; };
-		A00000200000000000000006 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000200000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000010000000000000004 /* Assets.xcassets in Resources */,
+				A00000010000000000000009 /* SampleLevel.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000200000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		A00000200000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000010000000000000001, A00000010000000000000002, A00000010000000000000003); runOnlyForDeploymentPostprocessing = 0; };
-		A00000200000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000010000000000000005); runOnlyForDeploymentPostprocessing = 0; };
+		A00000200000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000010000000000000001 /* GravityRunforgeApp.swift in Sources */,
+				A00000010000000000000002 /* ContentView.swift in Sources */,
+				A00000010000000000000003 /* GameScene.swift in Sources */,
+				A00000010000000000000008 /* RunSimulation.swift in Sources */,
+				A0000001000000000000000A /* PlayabilityAnalyzer.swift in Sources */,
+				A00000010000000000000007 /* LocalMapStore.swift in Sources */,
+				A00000010000000000000006 /* LevelDocument.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000200000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000010000000000000005 /* GravityRunforgeTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		A00000600000000000000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = GravityRunforge/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
-		A00000600000000000000002 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = GravityRunforge/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
-		A00000600000000000000003 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge.tests; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
-		A00000600000000000000004 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge.tests; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
-		A00000600000000000000005 /* Project Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; }; name = Debug; };
-		A00000600000000000000006 /* Project Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; }; name = Release; };
+		A00000600000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GravityRunforge/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A00000600000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GravityRunforge/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A00000600000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEAD_CODE_STRIPPING = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge.tests;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A00000600000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEAD_CODE_STRIPPING = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.davisanity.gravityrunforge.tests;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A00000600000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 5FER64BW4N;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A00000600000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 5FER64BW4N;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		A00000700000000000000001 = {isa = XCConfigurationList; buildConfigurations = (A00000600000000000000001, A00000600000000000000002); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A00000700000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000600000000000000003, A00000600000000000000004); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A00000700000000000000003 = {isa = XCConfigurationList; buildConfigurations = (A00000600000000000000005, A00000600000000000000006); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A00000700000000000000001 /* Build configuration list for PBXNativeTarget "GravityRunforge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000600000000000000001 /* Debug */,
+				A00000600000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000700000000000000002 /* Build configuration list for PBXNativeTarget "GravityRunforgeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000600000000000000003 /* Debug */,
+				A00000600000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000700000000000000003 /* Build configuration list for PBXProject "GravityRunforge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000600000000000000005 /* Debug */,
+				A00000600000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 	};
 	rootObject = A00000500000000000000001 /* Project object */;
