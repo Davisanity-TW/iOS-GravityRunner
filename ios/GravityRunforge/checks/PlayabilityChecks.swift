@@ -16,6 +16,28 @@ import CoreGraphics
         let report = PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 850)
         precondition(report.verdict == .playable, report.reason)
         try checkFork(report, level: fork)
+        let replayBudget = report.witnesses.reduce(0) { $0 + $1.finishTick }
+        let replay = PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 850,
+                                                 limits: .init(maxTransitions: replayBudget),
+                                                 startingWitnesses: report.witnesses)
+        precondition(replay.verdict == .playable && replay.transitions == replayBudget,
+                     "已知兩路只需在當前物理參數重播")
+        let duplicate = PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 850,
+                                                    limits: .init(maxTransitions: replayBudget),
+                                                    startingWitnesses: Array(repeating: report.witnesses[0], count: 2))
+        precondition(duplicate.verdict != .playable, "同一份已知路線不能算兩條")
+
+        let sampleURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        let sampleLevel = try JSONDecoder().decode(LevelDocument.self, from: Data(contentsOf: sampleURL))
+        let sampleWitnesses = PlayabilityAnalyzer.bundledSampleWitnesses
+        let sampleReplayBudget = sampleWitnesses.reduce(0) { $0 + $1.finishTick }
+        let sampleReplay = PlayabilityAnalyzer.analyze(
+            level: sampleLevel, viewportWidth: 874,
+            limits: .init(maxTransitions: sampleReplayBudget, maxFrontier: 48),
+            startingWitnesses: sampleWitnesses
+        )
+        precondition(sampleReplay.verdict == .playable && sampleReplay.transitions == sampleReplayBudget,
+                     "Practice 隨附的 Success-1 必須在 874 點重播通過兩條不同地形路線")
         try checkDividerWithoutNewSupport()
         try checkFixedOrigin()
 

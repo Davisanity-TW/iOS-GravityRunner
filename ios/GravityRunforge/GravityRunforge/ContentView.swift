@@ -79,7 +79,9 @@ private struct StartScreenView: View {
                 .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.66)
                 .accessibilityLabel("Multi Run")
 
-                Button(action: {}) {
+                NavigationLink {
+                    PracticeView()
+                } label: {
                     Color.clear
                         .contentShape(Rectangle())
                         .frame(width: mainButtonSize.width, height: mainButtonSize.height)
@@ -138,7 +140,7 @@ private struct SettingsView: View {
     }
 }
 
-private struct BackButton: View {
+struct BackButton: View {
     let action: () -> Void
 
     var body: some View {
@@ -216,7 +218,7 @@ private struct ScreenImage<Overlay: View>: View {
     }
 }
 
-private struct GameView: View {
+struct GameView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scene: GameScene
 
@@ -1216,24 +1218,10 @@ private struct EditorScrollBars: View {
     }
 }
 
-private struct EditorGrid: View {
-    @Binding var objects: [EditorObject]
-    @Binding var selectedObjectID: UUID?
-    let zoom: CGFloat
+struct MapGrid: View {
     let mapSize: CGSize
     let startPosition: CGPoint?
-    let contentOffset: CGSize
-    let paintKind: EditorObjectKind?
-    let isErasing: Bool
-    let onEditStart: () -> Void
-    let onPaintStart: () -> Void
-    let onPaint: (EditorObjectKind, [CGPoint]) -> Void
-    let onErase: ([CGPoint]) -> Void
-    let onBlankTap: () -> Void
-    let onDelete: (UUID) -> Void
     private let cell: CGFloat = 40
-    @State private var lastPaintPoint: CGPoint?
-    @State private var isPainting = false
 
     var body: some View {
         Canvas { context, _ in
@@ -1289,6 +1277,30 @@ private struct EditorGrid: View {
 
         }
         .frame(width: mapSize.width, height: mapSize.height)
+    }
+}
+
+private struct EditorGrid: View {
+    @Binding var objects: [EditorObject]
+    @Binding var selectedObjectID: UUID?
+    let zoom: CGFloat
+    let mapSize: CGSize
+    let startPosition: CGPoint?
+    let contentOffset: CGSize
+    let paintKind: EditorObjectKind?
+    let isErasing: Bool
+    let onEditStart: () -> Void
+    let onPaintStart: () -> Void
+    let onPaint: (EditorObjectKind, [CGPoint]) -> Void
+    let onErase: ([CGPoint]) -> Void
+    let onBlankTap: () -> Void
+    let onDelete: (UUID) -> Void
+    private let cell: CGFloat = 40
+    @State private var lastPaintPoint: CGPoint?
+    @State private var isPainting = false
+
+    var body: some View {
+        MapGrid(mapSize: mapSize, startPosition: startPosition)
         .contentShape(Rectangle())
         .onTapGesture {
             onBlankTap()

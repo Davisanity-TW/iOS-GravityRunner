@@ -13,4 +13,4 @@ sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
     "$root/GravityRunforge/PlayabilityAnalyzer.swift" \
     "$root/checks/PlayabilityChecks.swift" \
     -o "$scratch/playability-checks"
-"$scratch/playability-checks"
+"$scratch/playability-checks" "$root/GravityRunforge/SampleLevel.json"

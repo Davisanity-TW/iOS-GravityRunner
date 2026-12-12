@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A00000010000000000000001 /* GravityRunforgeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000001 /* GravityRunforgeApp.swift */; };
 		A00000010000000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000002 /* ContentView.swift */; };
+		A0000001000000000000000B /* PracticeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000D /* PracticeView.swift */; };
 		A00000010000000000000003 /* GameScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000003 /* GameScene.swift */; };
 		A00000010000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000004 /* Assets.xcassets */; };
 		A00000010000000000000005 /* GravityRunforgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000005 /* GravityRunforgeTests.swift */; };
@@ -22,6 +23,7 @@
 /* Begin PBXFileReference section */
 		A00000100000000000000001 /* GravityRunforgeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GravityRunforgeApp.swift; sourceTree = "<group>"; };
 		A00000100000000000000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		A0000010000000000000000D /* PracticeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeView.swift; sourceTree = "<group>"; };
 		A00000100000000000000003 /* GameScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameScene.swift; sourceTree = "<group>"; };
 		A00000100000000000000004 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000100000000000000005 /* GravityRunforgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GravityRunforgeTests.swift; sourceTree = "<group>"; };
@@ -66,6 +68,7 @@
 			children = (
 				A00000100000000000000001 /* GravityRunforgeApp.swift */,
 				A00000100000000000000002 /* ContentView.swift */,
+				A0000010000000000000000D /* PracticeView.swift */,
 				A00000100000000000000003 /* GameScene.swift */,
 				A0000010000000000000000B /* SampleLevel.json */,
 				A0000010000000000000000A /* RunSimulation.swift */,
@@ -194,6 +197,7 @@
 			files = (
 				A00000010000000000000001 /* GravityRunforgeApp.swift in Sources */,
 				A00000010000000000000002 /* ContentView.swift in Sources */,
+				A0000001000000000000000B /* PracticeView.swift in Sources */,
 				A00000010000000000000003 /* GameScene.swift in Sources */,
 				A00000010000000000000008 /* RunSimulation.swift in Sources */,
 				A0000001000000000000000A /* PlayabilityAnalyzer.swift in Sources */,

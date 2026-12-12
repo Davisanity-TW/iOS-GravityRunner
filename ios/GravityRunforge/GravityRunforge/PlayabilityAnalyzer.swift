@@ -10,6 +10,14 @@ struct PlayabilityAnalyzer {
         let finishTick: Int
     }
 
+    // Success-1 在 874 點視窗找到的翻轉輸入。尺寸或物理改動後仍以實際重播結果為準。
+    static let bundledSampleWitnesses: [Witness] = [
+        .init(flipTicks: [353, 478, 638, 792, 1099, 1572, 1847, 2164, 2336, 2919, 3189, 3501, 3785, 4146, 4434],
+              finishTick: 4622),
+        .init(flipTicks: [353, 478, 638, 792, 1099, 1651, 1847, 2164, 2336, 2919, 3189, 3501, 3933, 4174, 4238, 4255, 4434],
+              finishTick: 4622)
+    ]
+
     struct Report: Sendable {
         let verdict: Verdict
         let reason: String
@@ -37,7 +45,7 @@ struct PlayabilityAnalyzer {
 
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
-                        isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+                        startingWitnesses: [Witness] = [], isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -109,10 +117,10 @@ struct PlayabilityAnalyzer {
         var sawWin = false
 
         func accept(_ witness: Witness, route: Route? = nil) -> Report? {
-            sawWin = true
             if let route, winners.contains(where: { $0.route == route }) { return nil }
             guard let replayed = replay(witness, initial: initial, slices: slices, supports: supports,
                                         takeStep: takeStep), interruption() == nil else { return nil }
+            sawWin = true
             if singleFloor {
                 return report(.unplayable, "只有一條實際地形路線：連續貼底地板，且已重播確認可通關。",
                               witnesses: [witness])
@@ -133,6 +141,12 @@ struct PlayabilityAnalyzer {
                 winners.append((witness, replayed))
             }
             return nil
+        }
+
+        // 隨附的路線只是搜尋提示，仍須依當前視窗在正式物理重播並確認分路。
+        for witness in startingWitnesses where witness.finishTick > 0 && witness.finishTick <= tickLimit {
+            if let result = accept(witness) { return result }
+            if let stopped = interruption() { return stopped }
         }
 
         // 策略詞彙只決定合法翻轉時機；失敗後仍以完整的物理分支為起點。
