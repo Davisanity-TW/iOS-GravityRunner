@@ -1,7 +1,6 @@
 ---
 name: ios-gravityrunner-commit-log
-description: >
-  專用於 iOS-Gravity Runforge 原生 SwiftUI／SpriteKit 專案。開始任何新 backlog 前，先檢查 Issue & Expectation Tracker 是否有更高優先級的 Issue／Exception；每當 backlog 項目完成或使用者列出的 bug/issue 修正並驗證後，建立獨立 Git commit、自動 push 到目前 origin 分支、在對話中以 100 字內繁體中文說明改動，並將 SHA、日期與 80 字內、以遊戲玩家易懂角度撰寫的繁體中文摘要追加到指定 Notion commit 表格；Notion 更新成功後原文輸出該摘要。
+description: 驗證、提交、推送並回報 iOS Gravity Runner 的開發成果。開始新待辦前查優先級，完成後更新 Notion，並條列 David 需要在實機驗證的操作與預期結果。
 ---
 
 # iOS Gravity Runforge Commit Log
@@ -9,36 +8,29 @@ description: >
 ## 固定目標
 
 - Git repository：`https://github.com/Davisanity-TW/iOS-GravityRunner.git`
-- Notion page：`https://app.notion.com/p/Repo-commit-3c34461aa44e80dca41fea79f30add40?source=copy_link`
-- Notion page ID：`3c34461aa44e80dca41fea79f30add40`
-- Issue／Exception Tracker：`https://app.notion.com/p/3c34461aa44e8013bf55ffc28c6d93b2?v=5344461aa44e83cfa15908f476a9700a&source=copy_link`
-- 使用 Conventional Commits；Notion「說明」最多 80 個中文字，優先描述玩家能感受到的功能、操作、畫面或遊戲體驗，避免只寫技術實作名詞；對話說明 100 字內繁體中文。
+- Notion project page：`https://app.notion.com/p/Gravity-Runforge-iOS-3be4461aa44e80a395f9c1b7f48698ff`
+- Notion project page ID：`3be4461aa44e80a395f9c1b7f48698ff`
+- Notion subpages／databases：`Repo & commit 紀錄` (`3c34461aa44e80dca41fea79f30add40`)、`Gravity Runforge｜Task Board` (`67a20824a9034fc38e72b3704a5cfe3f`)、`UI/UX` (`3c84461aa44e80feb17fe59a9e62142e`)、`03｜Gravity Switch Runner－Issue & Expectation Tracker` (`3c34461aa44e8013bf55ffc28c6d93b2`)
+- Issue／Exception Tracker：`https://app.notion.com/p/3c34461aa44e8013bf55ffc28c6d93b2?v=5344461aa44e83cfa15908f476a9700a`
+- 使用 Conventional Commits；Notion「說明」50 字內，優先描述玩家能感受到的功能、操作、畫面或遊戲體驗，避免只寫技術實作名詞；對話的成果摘要用 100 字內繁體中文，驗收清單另列。
 
 ## 開始新 backlog 前置檢查
 
-每次準備開始一個新的 backlog 項目時，必須先 fetch 上方的 **Gravity Runner－Issue & Expectation Tracker**，檢查所有尚未完成的 Issue／Exception 及其 Priority、Severity、Blocker 或截止資訊。
+開工先讀 [Notion 優先待辦](https://app.notion.com/p/4344461aa44e80408557fe24e860173b)，自動處理未完成的 H，M 與 L 依 David 指定。開始新 backlog 前，再查上方 Issue／Exception Tracker 中尚未完成項目的優先級與阻塞狀態。
 
 1. 若存在比目前 backlog 更優先、會阻擋開發或影響玩家體驗的 Issue／Exception，立即暫停原 backlog，優先處理該 Issue／Exception。
 2. 若沒有更高優先級項目，才依 Task Board 的順序開始原定 backlog。
 3. 將本次檢查結果簡短記在進度說明；若優先級無法判定，先回報判斷依據，不要自行跳過。
 
-## 收尾流程
+## 完成一段開發工作
 
-只有 backlog／bug／issue 已完成且驗證通過時執行：
+1. 確認 Xcode 正常入口、Git 根目錄、目標分支與 `origin`。比較工作樹、暫存區及遠端，列出屬於本次工作的原始碼、共用工程設定和必要資產。若 David 要求將現有 Xcode 變更入庫，也逐項確認其依賴、範圍與驗證方式。
+2. 依驗收條件跑相關測試及 Xcode 建置，檢查暫存差異。每個可獨立驗證的工作建立一筆 Conventional Commit。共用程式與不可拆的專案依賴一起提交。遇測試失敗先修正並重跑。
+3. 全部必要驗證通過後，將該 commit 正常推送到核准的 `origin` 分支，核對遠端包含該 SHA。遠端前進或憑證失效時保留本地 commit，依公司授權處理後重試，禁止強制推送及重複提交。
+4. 推送成功後更新既有 Notion Repo & commit 表格，登記日期、SHA 與 50 字內的繁體中文摘要，讀回確認每個 SHA 只出現一次。若有關聯的 Notion 待辦，同步記錄進度、SHA 與實際驗收狀態。只有 Notion 失敗時，保留既有 Git 結果並回報待補登項目。
 
-1. 確認 repo 根目錄與 `origin` 指向 `Davisanity-TW/iOS-GravityRunner`。
-2. 只 stage 本次變更，檢查 `git diff --cached`，不得納入 unrelated 變更。
-3. 執行相稱驗證；原生專案優先使用 `xcodebuild -project ios/GravityRunforge/GravityRunforge.xcodeproj -scheme GravityRunforge -sdk iphonesimulator build` 與測試。
-4. 建立一次獨立 Conventional Commits commit，不 amend。
-5. 確認目前分支後執行 `git push origin HEAD`；禁止 force push。
-6. 用 `git log -1 --format='%H%n%h%n%ad%n%s' --date=short` 取得資料。
-7. 先 fetch Notion page；首次使用或不確定語法時讀取 `notion://docs/enhanced-markdown-spec`。在既有表格追加一列；若沒有表格，建立日期、Commit、說明三欄表格。避免同一 SHA 重複記錄。說明應讓遊戲玩家看懂，例如「玩家現在可以拖曳地圖查看關卡，並用雙指縮放尋找細節」，不要只寫「新增 EditorCanvas pan／zoom 狀態」。
-8. 再次 fetch Notion 確認新列存在，取得該列「說明」的原文；僅在 push 成功且 Notion 更新、驗證都成功後，在對話中逐字輸出 `Notion 說明：<原文>`，不可改寫或省略。
-9. 最後回報 commit SHA、push、驗證、Notion 狀態，以及 100 字內繁中改動說明；同時保留上一點的 Notion 說明原文輸出。
+## 回覆 David
 
-## 失敗處理
+先回報各項結果、commit SHA、推送與 Notion 狀態，再區分已通過的測試及仍待實機驗收的項目。Notion 已確認寫入時沿用同一摘要。
 
-- repo、stage 範圍或驗證不明：停止並回報。
-- push 失敗：保留本地 commit，回報 SHA 與待重試的 push，不重複 commit。
-- Notion 寫入失敗：保留 commit，回報待補登 SHA，不捏造成功。
-- 不因純討論或未完成半成品 commit。
+每次交付都附「請你驗證」清單。每一條列出裝置或環境、操作入口、動作和預期結果。例：「iPhone 16 Pro → Single Run → 起跑及翻轉重力。預期看到角色跑姿，翻轉後貼住上方平台。」若沒有需要 David 驗證的項目，明確寫「本次無需你驗證」。必要驗收仍在等待時，保留待驗收狀態。
