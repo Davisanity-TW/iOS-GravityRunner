@@ -223,6 +223,7 @@ private struct EditorView: View {
     @GestureState private var pinchZoom: CGFloat = 1
     private let scrollBarThickness: CGFloat = 9
     private let scrollBarGap: CGFloat = 6
+    private let topScrollBarGap: CGFloat = 16
 
     var body: some View {
         GeometryReader { screen in
@@ -337,118 +338,49 @@ private struct EditorView: View {
                 .background(Color.black.opacity(0.9))
 
                 GeometryReader { proxy in
-                    let editorInset = scrollBarThickness + scrollBarGap
+                    let canvasOrigin = CGPoint(
+                        x: scrollBarThickness + scrollBarGap,
+                        y: scrollBarThickness + topScrollBarGap
+                    )
                     let editorViewport = CGSize(
-                        width: max(proxy.size.width - editorInset, 0),
-                        height: max(proxy.size.height - editorInset, 0)
+                        width: max(proxy.size.width - canvasOrigin.x, 0),
+                        height: max(proxy.size.height - canvasOrigin.y, 0)
                     )
                     ZStack(alignment: .topLeading) {
                         Color.black.opacity(0.92)
 
-                        if paintKind == nil && !isEraseMode {
-                            EditorPanOverlay { delta in
-                                let scale = zoom * fitScale * pinchZoom
-                                if panStartOffset == nil {
-                                    panStartOffset = offset
-                                }
-                                let start = panStartOffset ?? offset
-                                offset = clampedOffset(
-                                    CGSize(
-                                        width: start.width + delta.width,
-                                        height: start.height + delta.height
-                                    ),
-                                    viewport: editorViewport,
-                                    scale: scale
-                                )
-                            } onEnded: {
-                                panStartOffset = nil
-                            }
-                            .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
-                            .offset(x: editorInset, y: editorInset)
-                        }
-
-                        EditorGrid(
-                            objects: $objects,
-                            selectedObjectID: $selectedObjectID,
-                            zoom: zoom * fitScale * pinchZoom,
-                            mapSize: mapSizeOption.canvasSize(height: mapHeight),
-                            contentOffset: CGSize(
-                                width: offset.width + editorInset,
-                                height: offset.height + editorInset
-                            ),
-                            paintKind: paintKind,
-                            isErasing: isEraseMode,
-                            onEditStart: { undoStack.append(objects) },
-                            onPaintStart: { undoStack.append(objects) },
-                            onPaint: { kind, points in
-                                for point in points.map({ $0.clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), objectSize: 40) })
-                                where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
-                                    objects.append(EditorObject(kind: kind, position: point))
-                                }
-                            },
-                            onErase: { points in
-                                objects.removeAll { points.contains($0.position) }
-                                selectedObjectID = nil
-                            },
-                            onBlankTap: {
-                                paintKind = nil
-                                isEraseMode = false
-                                selectedObjectID = nil
-                            },
-                            onPan: { delta in
-                                let scale = zoom * fitScale * pinchZoom
-                                if panStartOffset == nil {
-                                    panStartOffset = offset
-                                }
-                                let start = panStartOffset ?? offset
-                                offset = clampedOffset(
-                                    CGSize(
-                                        width: start.width + delta.width,
-                                        height: start.height + delta.height
-                                    ),
-                                    viewport: editorViewport,
-                                    scale: scale
-                                )
-                            },
-                            onPanEnded: {
-                                panStartOffset = nil
-                            },
-                            onDelete: { id in
-                                guard objects.contains(where: { $0.id == id }) else { return }
-                                undoStack.append(objects)
-                                objects.removeAll { $0.id == id }
-                                selectedObjectID = nil
-                            }
-                        )
-                            .scaleEffect(zoom * fitScale * pinchZoom, anchor: .topLeading)
-                            .offset(
-                                x: offset.width + editorInset,
-                                y: offset.height + editorInset
-                            )
-                            .allowsHitTesting(paintKind == nil && !isEraseMode)
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .updating($pinchZoom) { value, state, _ in
-                                        guard paintKind == nil && !isEraseMode else { return }
-                                        state = value
+                        ZStack(alignment: .topLeading) {
+                            if paintKind == nil && !isEraseMode {
+                                EditorPanOverlay { delta in
+                                    let scale = zoom * fitScale * pinchZoom
+                                    if panStartOffset == nil {
+                                        panStartOffset = offset
                                     }
-                                    .onEnded { value in
-                                        guard paintKind == nil && !isEraseMode else { return }
-                                        zoom = min(max(zoom * value, 0.5), 2.5)
-                                        offset = clampedOffset(
-                                            offset,
-                                            viewport: editorViewport,
-                                            scale: zoom * fitScale
-                                        )
-                                    }
-                            )
+                                    let start = panStartOffset ?? offset
+                                    offset = clampedOffset(
+                                        CGSize(
+                                            width: start.width + delta.width,
+                                            height: start.height + delta.height
+                                        ),
+                                        viewport: editorViewport,
+                                        scale: scale
+                                    )
+                                } onEnded: {
+                                    panStartOffset = nil
+                                }
+                                .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
 
-                        if paintKind != nil || isEraseMode {
-                            EditorPaintOverlay(
+                            }
+
+                            EditorGrid(
+                                objects: $objects,
+                                selectedObjectID: $selectedObjectID,
                                 zoom: zoom * fitScale * pinchZoom,
+                                mapSize: mapSizeOption.canvasSize(height: mapHeight),
                                 contentOffset: offset,
                                 paintKind: paintKind,
                                 isErasing: isEraseMode,
+                                onEditStart: { undoStack.append(objects) },
                                 onPaintStart: { undoStack.append(objects) },
                                 onPaint: { kind, points in
                                     for point in points.map({ $0.clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), objectSize: 40) })
@@ -464,16 +396,90 @@ private struct EditorView: View {
                                     paintKind = nil
                                     isEraseMode = false
                                     selectedObjectID = nil
+                                },
+                                onPan: { delta in
+                                    let scale = zoom * fitScale * pinchZoom
+                                    if panStartOffset == nil {
+                                        panStartOffset = offset
+                                    }
+                                    let start = panStartOffset ?? offset
+                                    offset = clampedOffset(
+                                        CGSize(
+                                            width: start.width + delta.width,
+                                            height: start.height + delta.height
+                                        ),
+                                        viewport: editorViewport,
+                                        scale: scale
+                                    )
+                                },
+                                onPanEnded: {
+                                    panStartOffset = nil
+                                },
+                                onDelete: { id in
+                                    guard objects.contains(where: { $0.id == id }) else { return }
+                                    undoStack.append(objects)
+                                    objects.removeAll { $0.id == id }
+                                    selectedObjectID = nil
                                 }
                             )
-                            .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
-                            .offset(x: editorInset, y: editorInset)
+                                .scaleEffect(zoom * fitScale * pinchZoom, anchor: .topLeading)
+                                .offset(
+                                    x: offset.width,
+                                    y: offset.height
+                                )
+                                .allowsHitTesting(paintKind == nil && !isEraseMode)
+                                .simultaneousGesture(
+                                    MagnificationGesture()
+                                        .updating($pinchZoom) { value, state, _ in
+                                            guard paintKind == nil && !isEraseMode else { return }
+                                            state = value
+                                        }
+                                        .onEnded { value in
+                                            guard paintKind == nil && !isEraseMode else { return }
+                                            zoom = min(max(zoom * value, 0.5), 2.5)
+                                            offset = clampedOffset(
+                                                offset,
+                                                viewport: editorViewport,
+                                                scale: zoom * fitScale
+                                            )
+                                        }
+                                )
+
+                            if paintKind != nil || isEraseMode {
+                                EditorPaintOverlay(
+                                    zoom: zoom * fitScale * pinchZoom,
+                                    contentOffset: offset,
+                                    paintKind: paintKind,
+                                    isErasing: isEraseMode,
+                                    onPaintStart: { undoStack.append(objects) },
+                                    onPaint: { kind, points in
+                                        for point in points.map({ $0.clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), objectSize: 40) })
+                                        where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
+                                            objects.append(EditorObject(kind: kind, position: point))
+                                        }
+                                    },
+                                    onErase: { points in
+                                        objects.removeAll { points.contains($0.position) }
+                                        selectedObjectID = nil
+                                    },
+                                    onBlankTap: {
+                                        paintKind = nil
+                                        isEraseMode = false
+                                        selectedObjectID = nil
+                                    }
+                                )
+                                .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
+
+                            }
                         }
+                        .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .offset(x: canvasOrigin.x, y: canvasOrigin.y)
 
                         EditorScrollBars(
-                            viewportSize: proxy.size,
                             contentViewportSize: editorViewport,
-                            gap: scrollBarGap,
+                            canvasOrigin: canvasOrigin,
                             mapSize: mapSizeOption.canvasSize(height: mapHeight),
                             zoom: zoom * fitScale * pinchZoom,
                             contentOffset: offset,
@@ -501,6 +507,8 @@ private struct EditorView: View {
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.7))
                             .padding(10)
+                            .offset(x: canvasOrigin.x, y: canvasOrigin.y)
+                            .allowsHitTesting(false)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         Text("安全區")
@@ -952,9 +960,8 @@ private struct EditorPanOverlay: View {
 }
 
 private struct EditorScrollBars: View {
-    let viewportSize: CGSize
     let contentViewportSize: CGSize
-    let gap: CGFloat
+    let canvasOrigin: CGPoint
     let mapSize: CGSize
     let zoom: CGFloat
     let contentOffset: CGSize
@@ -965,12 +972,12 @@ private struct EditorScrollBars: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             horizontalBar
-                .frame(width: max(viewportSize.width - barThickness - gap, 0), height: barThickness)
-                .offset(x: barThickness + gap)
+                .frame(width: contentViewportSize.width, height: barThickness)
+                .offset(x: canvasOrigin.x)
 
             verticalBar
-                .frame(width: barThickness, height: max(viewportSize.height - barThickness - gap, 0))
-                .offset(y: barThickness + gap)
+                .frame(width: barThickness, height: contentViewportSize.height)
+                .offset(y: canvasOrigin.y)
 
             Color.black.opacity(0.5)
                 .frame(width: barThickness, height: barThickness)
