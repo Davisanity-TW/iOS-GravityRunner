@@ -253,6 +253,8 @@ private struct EditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var objects: [EditorObject] = []
     @State private var undoStack: [[EditorObject]] = []
+    @State private var redoStack: [[EditorObject]] = []
+    @State private var editBaseline: [EditorObject]?
     @State private var savedMaps: [SavedMap] = []
     @State private var storageReady = false
     @State private var editorError: String?
@@ -312,7 +314,10 @@ private struct EditorView: View {
                     .buttonStyle(PressFeedbackStyle(showGlow: false))
                     .accessibilityLabel(isEraseMode ? "關閉橡皮擦" : "開啟橡皮擦")
                     Button {
+                        recordChangedEdit()
+                        editBaseline = nil
                         guard let previous = undoStack.popLast() else { return }
+                        redoStack.append(objects)
                         objects = previous
                         selectedObjectID = nil
                     } label: {
@@ -324,6 +329,22 @@ private struct EditorView: View {
                     }
                     .buttonStyle(PressFeedbackStyle(showGlow: false))
                     .disabled(undoStack.isEmpty)
+                    Button {
+                        recordChangedEdit()
+                        editBaseline = nil
+                        guard let next = redoStack.popLast() else { return }
+                        undoStack.append(objects)
+                        objects = next
+                        selectedObjectID = nil
+                    } label: {
+                        Label("重做", systemImage: "arrow.uturn.forward")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(PressFeedbackStyle(showGlow: false))
+                    .disabled(redoStack.isEmpty)
                     Button {
                         let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
                         analyzeMap(viewportWidth: width * mapHeight / screenHeight)
@@ -436,8 +457,8 @@ private struct EditorView: View {
                                 contentOffset: offset,
                                 paintKind: paintKind,
                                 isErasing: isEraseMode,
-                                onEditStart: { undoStack.append(objects) },
-                                onPaintStart: { undoStack.append(objects) },
+                                onEditStart: beginEdit,
+                                onPaintStart: beginEdit,
                                 onPaint: { kind, points in
                                     let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
                                     for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
@@ -456,7 +477,7 @@ private struct EditorView: View {
                                 },
                                 onDelete: { id in
                                     guard objects.contains(where: { $0.id == id }) else { return }
-                                    undoStack.append(objects)
+                                    beginEdit()
                                     objects.removeAll { $0.id == id }
                                     selectedObjectID = nil
                                 }
@@ -490,7 +511,7 @@ private struct EditorView: View {
                                     contentOffset: offset,
                                     paintKind: paintKind,
                                     isErasing: isEraseMode,
-                                    onPaintStart: { undoStack.append(objects) },
+                                    onPaintStart: beginEdit,
                                     onPaint: { kind, points in
                                         let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
                                         for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
@@ -537,6 +558,8 @@ private struct EditorView: View {
                         guard editorViewport.height > 0, screenHeight > 0 else { return }
                         objects = objects.fittingMapHeight(from: mapHeight, to: screenHeight)
                         undoStack = undoStack.map { $0.fittingMapHeight(from: mapHeight, to: screenHeight) }
+                        redoStack = redoStack.map { $0.fittingMapHeight(from: mapHeight, to: screenHeight) }
+                        editBaseline = editBaseline?.fittingMapHeight(from: mapHeight, to: screenHeight)
                         mapHeight = screenHeight
                         fitScale = editorViewport.height / screenHeight
                         offset = clampedOffset(offset, viewport: editorViewport, scale: zoom * fitScale)
@@ -569,7 +592,10 @@ private struct EditorView: View {
         }
         .background(Color.black)
         .foregroundStyle(.white)
-        .onChange(of: objects, initial: true) { _, _ in updateDisplayedStart() }
+        .onChange(of: objects, initial: true) { _, _ in
+            recordChangedEdit()
+            updateDisplayedStart()
+        }
         .onChange(of: mapHeight) { _, _ in updateDisplayedStart() }
         .onChange(of: mapSizeOption) { _, _ in updateDisplayedStart() }
         .onAppear {
@@ -618,6 +644,25 @@ private struct EditorView: View {
             Text("請先刪除一張地圖，再建立新的地圖。")
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func beginEdit() {
+        recordChangedEdit()
+        editBaseline = objects
+    }
+
+    private func recordChangedEdit() {
+        // 空白處擦拭或拖曳沒有改變方塊時，保留既有的重做歷史。
+        guard let baseline = editBaseline, baseline != objects else { return }
+        undoStack.append(baseline)
+        redoStack.removeAll()
+        editBaseline = nil
+    }
+
+    private func clearHistory() {
+        undoStack.removeAll()
+        redoStack.removeAll()
+        editBaseline = nil
     }
 
     private func clampedOffset(_ proposed: CGSize, viewport: CGSize, scale: CGFloat) -> CGSize {
@@ -732,7 +777,7 @@ private struct EditorView: View {
         paintKind = nil
         isEraseMode = false
         selectedObjectID = nil
-        undoStack.removeAll()
+        clearHistory()
     }
 
     private func createNewMap() {
@@ -743,7 +788,7 @@ private struct EditorView: View {
         paintKind = nil
         isEraseMode = false
         selectedObjectID = nil
-        undoStack.removeAll()
+        clearHistory()
     }
 
     private func deleteMap(_ map: SavedMap) {
@@ -756,7 +801,7 @@ private struct EditorView: View {
             paintKind = nil
             isEraseMode = false
             selectedObjectID = nil
-            undoStack.removeAll()
+            clearHistory()
         }
     }
 
