@@ -21,6 +21,7 @@ final class GameScene: SKScene {
     private let followCamera = SKCameraNode()
     private let message = SKLabelNode(fontNamed: "Menlo-Bold")
     private var lastUpdate: TimeInterval?
+    private var runningFramePhase: TimeInterval = 0
 
     init(level: LevelDocument? = nil) {
         super.init(size: CGSize(width: 850, height: level?.canvasHeight ?? 480))
@@ -85,7 +86,11 @@ final class GameScene: SKScene {
             // 補跑時若剛好結束，保留終局畫面，下一次點擊才重試。
             if run.status == .running { self.run?.flip() }
         } else if run.status == .won { restartFromBeginning() }
-        else { self.run?.restart(); lastUpdate = nil }
+        else {
+            self.run?.restart()
+            lastUpdate = nil
+            runningFramePhase = 0
+        }
         render()
     }
 
@@ -94,6 +99,7 @@ final class GameScene: SKScene {
         run = try? RunSimulation(level: level)
         run?.setViewportWidth(size.width)
         lastUpdate = nil
+        runningFramePhase = 0
         render()
     }
 
@@ -106,7 +112,14 @@ final class GameScene: SKScene {
         guard time.isFinite else { return }
         if let lastUpdate {
             guard time >= lastUpdate else { return }
-            run?.step(time - lastUpdate)
+            let elapsed = min(time - lastUpdate, 0.1)
+            run?.step(elapsed)
+            if let run, run.status == .running, run.grounded || run.isBlocked {
+                // 側撞時位置會停住，跑步影格仍依時間推進。
+                let framesPerSecond = Double(run.speed) / 15
+                runningFramePhase = (runningFramePhase + elapsed * framesPerSecond)
+                    .truncatingRemainder(dividingBy: Double(runningFrames.count))
+            }
         }
         lastUpdate = time
     }
@@ -115,8 +128,8 @@ final class GameScene: SKScene {
         guard let run else { return }
         player.position = CGPoint(x: run.position.x, y: run.level.canvasHeight - run.position.y)
         player.yScale = run.gravity > 0 ? 1 : -1
-        let texture = run.grounded
-            ? runningFrames[Int(run.position.x / 15) % runningFrames.count]
+        let texture = run.grounded || (run.status == .running && run.isBlocked)
+            ? runningFrames[Int(runningFramePhase)]
             : fallingFrame
         if runnerSprite.texture !== texture {
             runnerSprite.texture = texture
