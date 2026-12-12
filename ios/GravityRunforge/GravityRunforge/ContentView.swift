@@ -293,134 +293,145 @@ private struct EditorView: View {
         GeometryReader { screen in
             let screenHeight = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
             VStack(spacing: 0) {
-                HStack {
+                HStack(spacing: 8) {
                     BackButton {
                         dismiss()
                     }
 
                     Text(mapName)
                         .font(.headline)
-                    Spacer()
-                    Text("\(Int((zoom * fitScale * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Button {
-                        isEraseMode.toggle()
-                        paintKind = nil
-                        selectedObjectID = nil
-                    } label: {
-                        Label("橡皮擦", systemImage: isEraseMode ? "eraser.fill" : "eraser")
-                            .font(.caption.bold())
-                            .foregroundStyle(isEraseMode ? .black : .white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(isEraseMode ? Color.yellow : Color.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    .accessibilityLabel(isEraseMode ? "關閉橡皮擦" : "開啟橡皮擦")
-                    Button {
-                        recordChangedEdit()
-                        editBaseline = nil
-                        guard let previous = undoStack.popLast() else { return }
-                        redoStack.append(objects)
-                        objects = previous
-                        selectedObjectID = nil
-                    } label: {
-                        Label("復原", systemImage: "arrow.uturn.backward")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    .disabled(undoStack.isEmpty)
-                    Button {
-                        recordChangedEdit()
-                        editBaseline = nil
-                        guard let next = redoStack.popLast() else { return }
-                        undoStack.append(objects)
-                        objects = next
-                        selectedObjectID = nil
-                    } label: {
-                        Label("重做", systemImage: "arrow.uturn.forward")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    .disabled(redoStack.isEmpty)
-                    Button {
-                        let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
-                        analyzeMap(viewportWidth: width * mapHeight / screenHeight)
-                    } label: {
-                        Label(analysisTask == nil ? "檢查可玩性" : "分析中", systemImage: analysisTask == nil ? "checkmark.shield" : "hourglass")
-                            .labelStyle(.iconOnly)
-                    }
-                    .disabled(analysisTask != nil)
-                    .accessibilityLabel(analysisTask == nil ? "檢查可玩性" : "正在分析地圖")
-                    Button {
-                        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
-                        do {
-                            try map.validateForPlay()
-                            playtestMap = map
-                        } catch { editorError = error.localizedDescription }
-                    } label: {
-                        Label("試玩", systemImage: "play.fill")
-                            .font(.caption.bold())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    Button {
-                        saveMap()
-                    } label: {
-                        Label("儲存", systemImage: "square.and.arrow.down")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    Button {
-                        showMapLibrary = true
-                    } label: {
-                        Label("地圖", systemImage: "folder")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    Menu {
-                        ForEach(MapSizeOption.allCases) { option in
+                        .lineLimit(1)
+                        .frame(maxWidth: 104, alignment: .leading)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            Text("\(Int((zoom * fitScale * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                             Button {
-                                mapSizeOption = option
-                                offset = .zero
-                                zoom = 1
+                                isEraseMode.toggle()
+                                paintKind = nil
+                                selectedObjectID = nil
                             } label: {
-                                Label(option.label, systemImage: mapSizeOption == option ? "checkmark" : "")
+                                Label("橡皮擦", systemImage: isEraseMode ? "eraser.fill" : "eraser")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(isEraseMode ? .black : .white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(isEraseMode ? Color.yellow : Color.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            .accessibilityLabel(isEraseMode ? "關閉橡皮擦" : "開啟橡皮擦")
+                            Button {
+                                recordChangedEdit()
+                                editBaseline = nil
+                                guard let previous = undoStack.popLast() else { return }
+                                redoStack.append(objects)
+                                objects = previous
+                                selectedObjectID = nil
+                            } label: {
+                                Label("復原", systemImage: "arrow.uturn.backward")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            .disabled(undoStack.isEmpty)
+                            Button {
+                                recordChangedEdit()
+                                editBaseline = nil
+                                guard let next = redoStack.popLast() else { return }
+                                undoStack.append(objects)
+                                objects = next
+                                selectedObjectID = nil
+                            } label: {
+                                Label("重做", systemImage: "arrow.uturn.forward")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            .disabled(redoStack.isEmpty)
+                            Button {
+                                let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
+                                analyzeMap(viewportWidth: width * mapHeight / screenHeight)
+                            } label: {
+                                Label(analysisTask == nil ? "檢查可玩性" : "分析中", systemImage: analysisTask == nil ? "checkmark.shield" : "hourglass")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .disabled(analysisTask != nil)
+                            .accessibilityLabel(analysisTask == nil ? "檢查可玩性" : "正在分析地圖")
+                            Button {
+                                let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+                                do {
+                                    try map.validateForPlay()
+                                    playtestMap = map
+                                } catch { editorError = error.localizedDescription }
+                            } label: {
+                                Label("試玩", systemImage: "play.fill")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            Button {
+                                saveMap()
+                            } label: {
+                                Label("儲存", systemImage: "square.and.arrow.down")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            Button {
+                                showMapLibrary = true
+                            } label: {
+                                Label("地圖", systemImage: "folder")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            Menu {
+                                ForEach(MapSizeOption.allCases) { option in
+                                    Button {
+                                        mapSizeOption = option
+                                        offset = .zero
+                                        zoom = 1
+                                    } label: {
+                                        Label(option.label, systemImage: mapSizeOption == option ? "checkmark" : "")
+                                    }
+                                }
+                            } label: {
+                                Label("長度 \(mapSizeOption.rawValue)", systemImage: "rectangle.resize")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            Button("重設") {
+                                if objects.count > 50 {
+                                    showResetConfirmation = true
+                                } else {
+                                    resetViewport()
+                                }
+                            }
+                            .alert("重設地圖視角？", isPresented: $showResetConfirmation) {
+                                Button("取消", role: .cancel) { }
+                                Button("恢復視角", action: resetViewport)
+                            } message: {
+                                Text("縮放和平移會恢復初始狀態，地圖方塊會保留。")
                             }
                         }
-                    } label: {
-                        Label("長度 \(mapSizeOption.rawValue)", systemImage: "rectangle.resize")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    Button("重設") {
-                        if objects.count > 50 {
-                            showResetConfirmation = true
-                        } else {
-                            resetViewport()
-                        }
-                    }
-                    .alert("重設地圖視角？", isPresented: $showResetConfirmation) {
-                        Button("取消", role: .cancel) { }
-                        Button("恢復視角", action: resetViewport)
-                    } message: {
-                        Text("縮放和平移會恢復初始狀態，地圖方塊會保留。")
-                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .defaultScrollAnchor(.leading)
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
