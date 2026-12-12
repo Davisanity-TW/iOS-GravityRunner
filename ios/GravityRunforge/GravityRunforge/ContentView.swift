@@ -264,6 +264,8 @@ private struct EditorView: View {
     @State private var playtestMap: SavedMap?
     @State private var analysisTask: Task<PlayabilityAnalyzer.Report, Never>?
     @State private var analysisMessage: String?
+    @State private var analysisTarget: LevelDocument.DiagnosticTarget?
+    @State private var analysisFocus: CGPoint?
     @State private var displayedStart: CGPoint?
     @State private var startTask: Task<CGPoint?, Never>?
     @State private var gameViewportSize: CGSize = .zero
@@ -581,6 +583,16 @@ private struct EditorView: View {
                         )
                     }
                     .clipped()
+                    .onChange(of: analysisFocus) { _, point in
+                        guard let point else { return }
+                        let scale = zoom * fitScale
+                        offset = clampedOffset(
+                            CGSize(width: editorViewport.width / 2 - point.x * scale,
+                                   height: editorViewport.height / 2 - point.y * scale),
+                            viewport: editorViewport, scale: scale
+                        )
+                        analysisFocus = nil
+                    }
                     .onChange(of: [editorViewport.height, editorViewport.width, screenHeight], initial: true) { _, _ in
                         guard editorViewport.height > 0, screenHeight > 0 else { return }
                         objects = objects.fittingMapHeight(from: mapHeight, to: screenHeight)
@@ -655,6 +667,9 @@ private struct EditorView: View {
         .alert("可玩性檢查", isPresented: Binding(
             get: { analysisMessage != nil }, set: { if !$0 { analysisMessage = nil } }
         )) {
+            if let analysisTarget {
+                Button("前往問題位置") { focusAnalysisTarget(analysisTarget) }
+            }
             Button("知道了", role: .cancel) { analysisMessage = nil }
         } message: { Text(analysisMessage ?? "") }
 
@@ -742,6 +757,7 @@ private struct EditorView: View {
         analysisTask?.cancel()
         analysisTask = nil
         analysisMessage = nil
+        analysisTarget = nil
         startTask?.cancel()
         displayedStart = nil
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
@@ -761,7 +777,8 @@ private struct EditorView: View {
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
         let task = Task.detached(priority: .userInitiated) {
-            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth) { Task.isCancelled }
+            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
+                                        requiresStartRunway: true) { Task.isCancelled }
         }
         analysisTask = task
         Task { @MainActor in
@@ -771,6 +788,7 @@ private struct EditorView: View {
             guard objects == map.objects, mapHeight == map.canvasHeight, mapSizeOption == map.mapSize,
                   gameViewportSize.height > 0,
                   abs(gameViewportSize.width * mapHeight / gameViewportSize.height - viewportWidth) < 0.001 else {
+                analysisTarget = nil
                 analysisMessage = "地圖已更動，請重新檢查。"
                 return
             }
@@ -780,7 +798,22 @@ private struct EditorView: View {
             case .unplayable: title = "不可玩。"
             case .inconclusive: title = "尚未確認可玩性；仍可使用試玩自行測試。"
             }
+            analysisTarget = report.diagnosticTarget
             analysisMessage = "\(title)\n\(report.reason)\n檢查視窗寬度：\(Int(viewportWidth)) 點；更換裝置或視窗後需重新檢查。"
+        }
+    }
+
+    private func focusAnalysisTarget(_ target: LevelDocument.DiagnosticTarget) {
+        isEraseMode = false
+        paintKind = nil
+        switch target {
+        case .start:
+            selectedObjectID = nil
+            analysisFocus = displayedStart ?? CGPoint(x: 0, y: mapHeight / 2)
+        case .object(let id):
+            guard let object = objects.first(where: { $0.id == id }) else { return }
+            selectedObjectID = id
+            analysisFocus = object.position
         }
     }
 

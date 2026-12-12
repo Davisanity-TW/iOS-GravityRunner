@@ -177,11 +177,11 @@ struct PracticeView: View {
                 // 先縮小搜尋前緣，降低長地圖用完搜尋圖記憶體的機率。兩階段都必須重播兩條路線。
                 let compact = PlayabilityAnalyzer.analyze(
                     level: map, viewportWidth: viewportWidth, limits: .init(maxFrontier: 48, timeLimit: 12),
-                    startingWitnesses: hints
+                    requiresStartRunway: true, startingWitnesses: hints
                 )
                 guard compact.verdict == .inconclusive, !Task.isCancelled else { return compact.verdict }
                 return PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
-                                                   limits: .init(timeLimit: 12)).verdict
+                                                   limits: .init(timeLimit: 12), requiresStartRunway: true).verdict
             }
             let verdict = await withTaskCancellationHandler {
                 await worker.value

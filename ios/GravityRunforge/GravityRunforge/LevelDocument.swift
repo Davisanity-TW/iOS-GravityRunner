@@ -169,9 +169,21 @@ extension CGFloat {
 enum LevelError: LocalizedError {
     case invalid(String)
     case unsupportedVersion
+    case missingStart
+    case outOfBounds(EditorObject)
+
+    var diagnosticTarget: LevelDocument.DiagnosticTarget? {
+        switch self {
+        case .missingStart: return .start
+        case .outOfBounds(let object): return .object(object.id)
+        default: return nil
+        }
+    }
     var errorDescription: String? {
         switch self {
         case .invalid(let message): return message
+        case .missingStart: return "地圖左端需要可安全站立或懸掛的平台、危險物或加速方塊，並保留起跑空間。"
+        case .outOfBounds: return "有物件超出地圖範圍，請移回範圍內。"
         case .unsupportedVersion: return "此地圖版本尚不支援，請保留原檔。"
         }
     }
@@ -269,7 +281,7 @@ extension LevelDocument {
             }
             if let lowestSafe { return lowestSafe }
         }
-        throw LevelError.invalid("地圖左端需要可安全站立或懸掛的平台、危險物或加速方塊，並保留起跑空間。")
+        throw LevelError.missingStart
     }
 
     func validateForPlay(isCancelled: () -> Bool = { false }) throws {
@@ -289,7 +301,7 @@ extension LevelDocument {
         for object in objects {
             if isCancelled() { throw CancellationError() }
             guard object.kind == .spawn || mapBounds.contains(object.bounds) else {
-                throw LevelError.invalid("有物件超出地圖範圍，請移回範圍內。")
+                throw LevelError.outOfBounds(object)
             }
         }
         return try startConfiguration(isCancelled: isCancelled)
@@ -298,6 +310,11 @@ extension LevelDocument {
 
 
 extension LevelDocument {
+    enum DiagnosticTarget: Sendable {
+        case start
+        case object(UUID)
+    }
+
     static func sampleLevel(in bundle: Bundle = .main) throws -> LevelDocument {
         guard let url = bundle.url(forResource: "SampleLevel", withExtension: "json") else {
             throw LevelError.invalid("找不到範本地圖，請返回後使用編輯器試玩。")

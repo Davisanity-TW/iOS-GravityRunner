@@ -21,15 +21,18 @@ struct PlayabilityAnalyzer {
     struct Report: Sendable {
         let verdict: Verdict
         let reason: String
+        let diagnosticTarget: LevelDocument.DiagnosticTarget?
         let witnesses: [Witness]
         let transitions: Int
         // 剪枝前單層的精確狀態峰值；只用捷徑完成時為 0。
         let peakFrontier: Int
 
         fileprivate init(_ verdict: Verdict, _ reason: String, witnesses: [Witness] = [],
+                         diagnosticTarget: LevelDocument.DiagnosticTarget? = nil,
                          transitions: Int = 0, peakFrontier: Int = 0) {
             self.verdict = verdict
             self.reason = reason
+            self.diagnosticTarget = diagnosticTarget
             self.witnesses = witnesses
             self.transitions = transitions
             self.peakFrontier = peakFrontier
@@ -45,7 +48,7 @@ struct PlayabilityAnalyzer {
 
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
-                        startingWitnesses: [Witness] = [], isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+                        requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [], isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -87,9 +90,22 @@ struct PlayabilityAnalyzer {
             initial = try RunSimulation(level: level, isCancelled: { interruption() != nil })
         } catch {
             if let stopped = interruption() { return stopped }
-            return Report(.unplayable, error.localizedDescription)
+            return Report(.unplayable, error.localizedDescription,
+                          diagnosticTarget: (error as? LevelError)?.diagnosticTarget)
         }
         initial.setViewportWidth(viewportWidth)
+
+        if requiresStartRunway {
+            var runway = initial
+            while runway.position.x - initial.position.x < 200 && runway.status == .running {
+                guard takeStep() else { return stoppedReport! }
+                runway.step(RunSimulation.tick)
+            }
+            if runway.status == .dead || runway.position.x - initial.position.x < 200 {
+                return Report(.unplayable, "起跑後不翻轉須能安全前進 200 點，目前未達起跑緩衝要求。",
+                              diagnosticTarget: .start, transitions: transitions)
+            }
+        }
 
         guard let fatalGap = provesFatalEmptyGap(level: level, initial: initial,
                                                 shouldStop: { interruption() != nil }) else {

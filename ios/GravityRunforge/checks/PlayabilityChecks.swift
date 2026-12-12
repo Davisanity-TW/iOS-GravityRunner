@@ -141,6 +141,32 @@ import CoreGraphics
         precondition(report.verdict == .unplayable && report.reason.contains("左端"),
                      "分析器應拒絕左端空白的地圖")
 
+        guard case .start? = report.diagnosticTarget else {
+            precondition(false, "起點問題必須附定位")
+            return
+        }
+
+        var invalid = map(divider: false)
+        invalid.objects[0].position.x = -5
+        let invalidReport = PlayabilityAnalyzer.analyze(level: invalid, viewportWidth: 850)
+        if case .object(let id)? = invalidReport.diagnosticTarget {
+            precondition(id == invalid.objects[0].id)
+        } else {
+            precondition(false, "越界診斷必須保留物件 ID")
+        }
+
+        var short = map(divider: false)
+        short.objects[0].size = 40
+        short.objects[0].position.x = 60
+        let shortReport = PlayabilityAnalyzer.analyze(level: short, viewportWidth: 850,
+                                                      requiresStartRunway: true)
+        precondition(shortReport.verdict == .unplayable && shortReport.reason.contains("200"),
+                     "起跑緩衝不足必須拒絕")
+        guard case .start? = shortReport.diagnosticTarget else {
+            precondition(false, "起跑緩衝問題必須能定位")
+            return
+        }
+
         let floor = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 60), size: 40)
         let thin = EditorObject(kind: .checkpoint, position: CGPoint(x: 10, y: 35.0000005),
                                 size: CGFloat(1e-6).nextUp)
