@@ -15,6 +15,7 @@ final class LocalMapStore {
         self.defaults = defaults
     }
 
+    private var draft: URL { directory.appendingPathComponent("draft.json") }
     private var primary: URL { directory.appendingPathComponent("maps.json") }
     private func backup(_ index: Int) -> URL { directory.appendingPathComponent("maps.backup-\(index).json") }
 
@@ -64,6 +65,26 @@ final class LocalMapStore {
         try save(maps)
         // 原UserDefaults保留，只有新檔成功寫入後才視為遷移完成。
         return maps
+    }
+
+    func loadDraft() throws -> SavedMap? {
+        guard FileManager.default.fileExists(atPath: draft.path) else { return nil }
+        let map = try JSONDecoder().decode(SavedMap.self, from: Data(contentsOf: draft))
+        try map.validateStorage()
+        return map
+    }
+
+    func saveDraft(_ map: SavedMap) throws {
+        // 檔案損壞或來自新版時保留原檔，避免自動存檔蓋掉它。
+        _ = try loadDraft()
+        try map.validateStorage()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(map).write(to: draft, options: .atomic)
+    }
+
+    func removeDraft(for id: UUID) throws {
+        guard try loadDraft()?.id == id else { return }
+        try FileManager.default.removeItem(at: draft)
     }
 
     func save(_ maps: [SavedMap]) throws {

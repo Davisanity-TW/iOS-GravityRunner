@@ -251,6 +251,7 @@ private struct GameView: View {
 
 private struct EditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var objects: [EditorObject] = []
     @State private var undoStack: [[EditorObject]] = []
     @State private var redoStack: [[EditorObject]] = []
@@ -265,6 +266,9 @@ private struct EditorView: View {
     @State private var startTask: Task<CGPoint?, Never>?
     @State private var gameViewportSize: CGSize = .zero
     @State private var currentMapID: UUID?
+    @State private var unnamedMapID = UUID()
+    @State private var lastSavedObjects: [EditorObject] = []
+    @State private var lastSavedMapSize: MapSizeOption = .small
     @State private var mapName = "未命名地圖"
     @State private var selectedObjectID: UUID?
     @State private var paintKind: EditorObjectKind?
@@ -567,6 +571,7 @@ private struct EditorView: View {
                     .onChange(of: [editorViewport.height, editorViewport.width, screenHeight], initial: true) { _, _ in
                         guard editorViewport.height > 0, screenHeight > 0 else { return }
                         objects = objects.fittingMapHeight(from: mapHeight, to: screenHeight)
+                        lastSavedObjects = lastSavedObjects.fittingMapHeight(from: mapHeight, to: screenHeight)
                         undoStack = undoStack.map { $0.fittingMapHeight(from: mapHeight, to: screenHeight) }
                         redoStack = redoStack.map { $0.fittingMapHeight(from: mapHeight, to: screenHeight) }
                         editBaseline = editBaseline?.fittingMapHeight(from: mapHeight, to: screenHeight)
@@ -615,8 +620,22 @@ private struct EditorView: View {
                 savedMaps = try LocalMapStore.shared.load()
                 storageReady = true
                 editorError = LocalMapStore.shared.recoveryNotice
+                if let draft = try LocalMapStore.shared.loadDraft(),
+                   !savedMaps.contains(where: { $0.id == draft.id }) {
+                    if mapHeight <= 0 { mapHeight = draft.canvasHeight }
+                    loadMap(draft, restoringDraft: true)
+                }
             }
             catch { editorError = error.localizedDescription }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(30)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                autoSaveIfNeeded()
+            }
         }
         .fullScreenCover(item: $playtestMap) { map in GameView(level: map) }
         .onDisappear { analysisTask?.cancel(); analysisTask = nil; startTask?.cancel(); startTask = nil }
@@ -635,7 +654,7 @@ private struct EditorView: View {
             MapLibraryView(
                 maps: $savedMaps,
                 currentMapID: currentMapID,
-                onLoad: loadMap,
+                onLoad: { loadMap($0) },
                 onCreateNew: createNewMap,
                 onDelete: deleteMap,
                 onRename: renameMap
@@ -755,13 +774,7 @@ private struct EditorView: View {
     private func saveMap() {
         if let currentMapID,
            let index = savedMaps.firstIndex(where: { $0.id == currentMapID }) {
-            var maps = savedMaps
-            maps[index].name = mapName
-            maps[index].objects = objects
-            maps[index].mapSize = mapSizeOption
-            maps[index].canvasHeight = mapHeight
-            maps[index].updatedAt = Date()
-            persist(maps)
+            saveCurrentMap(at: index)
         } else if savedMaps.count < LocalMapStore.maxMapCount {
             draftMapName = mapName
             showSavePrompt = true
@@ -770,25 +783,62 @@ private struct EditorView: View {
         }
     }
 
+    private func saveCurrentMap(at index: Int) {
+        var maps = savedMaps
+        maps[index].name = mapName
+        maps[index].objects = objects
+        maps[index].mapSize = mapSizeOption
+        maps[index].canvasHeight = mapHeight
+        maps[index].updatedAt = Date()
+        if persist(maps) { recordSavedContents() }
+    }
+
+    private func autoSaveIfNeeded() {
+        guard storageReady, mapHeight >= 80,
+              objects != lastSavedObjects || mapSizeOption != lastSavedMapSize else { return }
+        if let currentMapID {
+            guard let index = savedMaps.firstIndex(where: { $0.id == currentMapID }) else { return }
+            saveCurrentMap(at: index)
+        } else {
+            // 草稿獨立於地圖清單保存，手動儲存時仍可自行命名。
+            let draft = SavedMap(id: unnamedMapID, name: mapName, objects: objects,
+                                 mapSize: mapSizeOption, canvasHeight: mapHeight)
+            do {
+                try LocalMapStore.shared.saveDraft(draft)
+                recordSavedContents()
+            } catch { editorError = error.localizedDescription }
+        }
+    }
+
+    private func recordSavedContents() {
+        lastSavedObjects = objects
+        lastSavedMapSize = mapSizeOption
+    }
+
     private func saveNewMap() {
         let name = draftMapName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, savedMaps.count < LocalMapStore.maxMapCount else { return }
-        let map = SavedMap(name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let map = SavedMap(id: unnamedMapID, name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         guard persist(savedMaps + [map]) else { return }
         currentMapID = map.id
         mapName = map.name
         mapSizeOption = map.mapSize
+        recordSavedContents()
+        do { try LocalMapStore.shared.removeDraft(for: map.id) }
+        catch { editorError = error.localizedDescription }
     }
 
-    private func loadMap(_ map: SavedMap) {
+    private func loadMap(_ map: SavedMap, restoringDraft: Bool = false) {
         objects = map.objects
             .fittingMapHeight(from: map.canvasHeight, to: mapHeight)
             .normalizingTiles(in: map.mapSize.canvasSize(height: mapHeight))
         zoom = 1
         offset = .zero
-        currentMapID = map.id
+        currentMapID = restoringDraft ? nil : map.id
+        if restoringDraft { unnamedMapID = map.id }
         mapName = map.name
         mapSizeOption = map.mapSize
+        recordSavedContents()
         paintKind = nil
         isEraseMode = false
         selectedObjectID = nil
@@ -796,10 +846,21 @@ private struct EditorView: View {
     }
 
     private func createNewMap() {
+        do {
+            if storageReady, currentMapID == nil {
+                try LocalMapStore.shared.removeDraft(for: unnamedMapID)
+            }
+            resetToUntitledMap()
+        } catch { editorError = error.localizedDescription }
+    }
+
+    private func resetToUntitledMap() {
         objects = []
         currentMapID = nil
+        unnamedMapID = UUID()
         mapName = "未命名地圖"
         mapSizeOption = .small
+        recordSavedContents()
         paintKind = nil
         isEraseMode = false
         selectedObjectID = nil
@@ -808,16 +869,7 @@ private struct EditorView: View {
 
     private func deleteMap(_ map: SavedMap) {
         guard persist(savedMaps.filter { $0.id != map.id }) else { return }
-        if currentMapID == map.id {
-            objects = []
-            currentMapID = nil
-            mapName = "未命名地圖"
-            mapSizeOption = .small
-            paintKind = nil
-            isEraseMode = false
-            selectedObjectID = nil
-            clearHistory()
-        }
+        if currentMapID == map.id { resetToUntitledMap() }
     }
 
     private func renameMap(_ map: SavedMap, to name: String) {
