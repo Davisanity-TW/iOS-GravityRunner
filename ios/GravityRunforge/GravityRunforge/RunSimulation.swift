@@ -12,7 +12,15 @@ struct RunSimulation {
     static let gravityAcceleration: CGFloat = 1000
     static let speedHalfLife: CGFloat = 0.5
     static let tick: TimeInterval = 1.0 / 120
+    struct PracticeSection: Identifiable, Sendable {
+        let id: UUID
+        let markerX: CGFloat
+        fileprivate let state: ForwardState
+    }
+
     let level: LevelDocument
+    private let isPractice: Bool
+    private var practiceStart: ForwardState?
     private(set) var position: CGPoint
     private(set) var worldProgress: CGFloat
     private(set) var status: Status = .running
@@ -32,7 +40,7 @@ struct RunSimulation {
     private var hasAdvanced = false
 
     // 分析只前進、不重生、不調整視窗；checkpoint 等紀錄不影響後續物理。
-    struct ForwardState: Equatable {
+    struct ForwardState: Equatable, Sendable {
         let position: CGPoint
         let worldProgress: CGFloat
         let gravity: CGFloat
@@ -54,16 +62,18 @@ struct RunSimulation {
         !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
     }
 
-    var effectiveWorldSpeed: CGFloat { followsPlayerSpeed ? speed : Self.worldSpeed }
+    var effectiveWorldSpeed: CGFloat { isPractice ? 0 : (followsPlayerSpeed ? speed : Self.worldSpeed) }
     var cameraCenterX: CGFloat {
         // 不在關卡右緣停住攝影機，避免末段被卡的玩家永遠不會離開畫面。
         worldProgress + viewportWidth / 2
     }
     var visibleLeft: CGFloat { worldProgress }
 
-    init(level: LevelDocument, isCancelled: () -> Bool = { false }) throws {
+    init(level: LevelDocument, isPractice: Bool = false, section: PracticeSection? = nil,
+         isCancelled: () -> Bool = { false }) throws {
         let start = try level.validatedStartConfiguration(isCancelled: isCancelled)
         self.level = level
+        self.isPractice = isPractice
         position = start.position
         gravity = start.gravity
         worldProgress = 0
@@ -74,12 +84,64 @@ struct RunSimulation {
             if isCancelled() { throw CancellationError() }
         }
         updateSpeedSupport(onSpeed)
+        if isPractice {
+            practiceStart = section?.state ?? forwardState
+            restart()
+        }
+    }
+
+    static func verifiedPracticeSections(level: LevelDocument, viewportWidth: CGFloat,
+                                 witnesses: [(flipTicks: [Int], finishTick: Int)],
+                                 isCancelled: () -> Bool) -> [PracticeSection]? {
+        let markers = level.objects.filter { $0.kind == .checkpoint }
+        guard var initial = try? RunSimulation(level: level, isPractice: true,
+                                               isCancelled: isCancelled) else { return nil }
+        initial.setViewportWidth(viewportWidth)
+        var sections = [UUID: PracticeSection]()
+        var didFinish = false
+        for witness in witnesses {
+            var run = initial
+            var pending = markers.filter { sections[$0.id] == nil }
+            var candidates = [PracticeSection]()
+            var flips = witness.flipTicks.makeIterator()
+            var nextFlip = flips.next()
+            for tick in 0..<witness.finishTick {
+                if isCancelled() { return nil }
+                if nextFlip == tick {
+                    run.flip()
+                    nextFlip = flips.next()
+                }
+                run.step(Self.tick)
+                guard run.status == .running else { break }
+                guard run.grounded, !run.isBlocked else { continue }
+                pending.removeAll { marker in
+                    // 落點可在標記的上方或下方，且須在已重播通關的支撐面上。
+                    guard marker.bounds.minX <= run.position.x,
+                          run.position.x <= marker.bounds.maxX else { return false }
+                    candidates.append(PracticeSection(id: marker.id, markerX: marker.position.x,
+                                                      state: run.forwardState))
+                    return true
+                }
+            }
+            if run.status == .won {
+                didFinish = true
+                for section in candidates { sections[section.id] = section }
+            }
+        }
+        guard didFinish else { return nil }
+        return markers.compactMap { sections[$0.id] }.sorted {
+            $0.markerX == $1.markerX ? $0.id.uuidString < $1.id.uuidString : $0.markerX < $1.markerX
+        }
     }
 
     mutating func setViewportWidth(_ width: CGFloat) {
         guard width.isFinite, width > 0 else { return }
         viewportWidth = width
         // 開跑前使用實際視窗定位；開跑後resize只守住右界，不重設追趕進度。
+        if isPractice {
+            followPracticePlayer()
+            return
+        }
         if !hasAdvanced { worldProgress = max(0, position.x - width * 0.3) }
         // 縮窄視窗只重框攝影機，不傳送玩家穿過地圖實體。
         worldProgress = max(worldProgress, position.x + Self.radius - width * Self.rightEdgeFraction)
@@ -94,6 +156,19 @@ struct RunSimulation {
     }
 
     mutating func restart() {
+        if let practiceStart {
+            position = practiceStart.position
+            gravity = practiceStart.gravity
+            verticalSpeed = practiceStart.verticalSpeed
+            grounded = practiceStart.grounded
+            bonusSpeed = practiceStart.bonusSpeed
+            onSpeedSurface = practiceStart.onSpeedSurface
+            status = .running
+            isBlocked = false
+            accumulatedTime = 0
+            followPracticePlayer()
+            return
+        }
         position = checkpoint
         hasAdvanced = false
         setViewportWidth(viewportWidth)
@@ -106,6 +181,10 @@ struct RunSimulation {
         onSpeedSurface = false
         accumulatedTime = 0
         if grounded { updateSpeedSupport(initialSpeedSupport {}) }
+    }
+
+    private mutating func followPracticePlayer() {
+        worldProgress = max(0, position.x - viewportWidth * 0.3)
     }
 
     private var playerBounds: CGRect {
@@ -170,9 +249,14 @@ struct RunSimulation {
             bonusSpeed *= exp(-rate * dt)
         }
         // 貼右界時共用這一固定步的位移，避免加速衰減時攝影機比玩家先走。
-        worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
-        let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
-        let distance = min(desiredDistance, max(0, rightLimit - position.x))
+        let distance: CGFloat
+        if isPractice {
+            distance = desiredDistance
+        } else {
+            worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
+            let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
+            distance = min(desiredDistance, max(0, rightLimit - position.x))
+        }
         position.x += distance
         isBlocked = false
         verticalSpeed += gravity * Self.gravityAcceleration * dt
@@ -289,13 +373,14 @@ struct RunSimulation {
             }
         }
         updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed)
-        guard playerBounds.maxX > visibleLeft,
+        if isPractice { followPracticePlayer() }
+        guard isPractice || playerBounds.maxX > visibleLeft,
               playerBounds.minX >= 0, playerBounds.maxX <= level.dimensions.width,
               playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
             status = .dead; return
         }
         let contacts = level.objects.filter { $0.bounds.intersects(playerBounds) }
-        for object in contacts where object.kind == .checkpoint && !visited.contains(object.id) {
+        for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
             visited.insert(object.id)
             checkpoint = position
             checkpointGravity = gravity

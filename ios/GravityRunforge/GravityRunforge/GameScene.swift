@@ -23,18 +23,28 @@ final class GameScene: SKScene {
     private var lastUpdate: TimeInterval?
     private var runningFramePhase: TimeInterval = 0
 
-    init(level: LevelDocument? = nil) {
+    private let isPractice: Bool
+    private let practiceSection: RunSimulation.PracticeSection?
+
+    init(level: LevelDocument? = nil, isPractice: Bool = false,
+         practiceSection: RunSimulation.PracticeSection? = nil) {
+        self.isPractice = isPractice
+        self.practiceSection = practiceSection
         super.init(size: CGSize(width: 850, height: level?.canvasHeight ?? 480))
         scaleMode = .resizeFill
         backgroundColor = SKColor(red: 0.02, green: 0.05, blue: 0.09, alpha: 1)
         do {
             let document = try level ?? LevelDocument.sampleLevel()
-            run = try RunSimulation(level: document)
+            run = try RunSimulation(level: document, isPractice: isPractice, section: practiceSection)
             size.height = document.canvasHeight
         } catch { message.text = error.localizedDescription }
     }
 
-    required init?(coder: NSCoder) { super.init(coder: coder) }
+    required init?(coder: NSCoder) {
+        isPractice = false
+        practiceSection = nil
+        super.init(coder: coder)
+    }
 
     override func didMove(to view: SKView) {
         guard followCamera.parent == nil else { return }
@@ -96,7 +106,7 @@ final class GameScene: SKScene {
 
     func restartFromBeginning() {
         guard let level = run?.level else { return }
-        run = try? RunSimulation(level: level)
+        run = try? RunSimulation(level: level, isPractice: isPractice, section: practiceSection)
         run?.setViewportWidth(size.width)
         lastUpdate = nil
         runningFramePhase = 0

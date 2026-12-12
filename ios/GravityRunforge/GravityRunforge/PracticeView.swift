@@ -3,6 +3,8 @@ import SwiftUI
 struct PracticeView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var maps: [LevelDocument] = []
+    @State private var sectionsByMap = [UUID: [RunSimulation.PracticeSection]]()
+    @State private var selectedSectionID: UUID?
     @State private var checkedMapIDs: Set<UUID> = []
     @State private var selectedID: UUID?
     @State private var checkedRatio: CGFloat?
@@ -31,8 +33,23 @@ struct PracticeView: View {
                     mapPicker
                     if let selected = maps.first(where: { $0.id == selectedID }) {
                         HStack(spacing: 12) {
+                            let sections = sectionsByMap[selected.id] ?? []
+                            if !sections.isEmpty {
+                                Picker("練習起點", selection: $selectedSectionID) {
+                                    Text("地圖起點").tag(UUID?.none)
+                                    ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                                        Text("Checkpoint \(index + 1) · X \(Int(section.markerX))")
+                                            .tag(Optional(section.id))
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .accessibilityIdentifier("practice-start-picker")
+                                .tint(.white)
+                            }
+
                             NavigationLink {
-                                GameView(level: selected)
+                                GameView(level: selected, isPractice: true,
+                                         practiceSection: sections.first(where: { $0.id == selectedSectionID }))
                             } label: {
                                 Label("Play", systemImage: "play.fill")
                                     .font(.callout.bold())
@@ -100,6 +117,7 @@ struct PracticeView: View {
                 ForEach(maps) { map in
                     let isSelected = selectedID == map.id
                     Button {
+                        if selectedID != map.id { selectedSectionID = nil }
                         selectedID = map.id
                     } label: {
                         VStack(alignment: .leading, spacing: 9) {
@@ -137,6 +155,8 @@ struct PracticeView: View {
         guard viewportRatio.isFinite, viewportRatio > 0, !Task.isCancelled else { return }
         if checkedRatio != viewportRatio {
             maps = []
+            sectionsByMap = [:]
+            selectedSectionID = nil
             checkedMapIDs = []
             selectedID = nil
             checkedRatio = viewportRatio
@@ -179,11 +199,17 @@ struct PracticeView: View {
                     level: map, viewportWidth: viewportWidth, limits: .init(maxFrontier: 48, timeLimit: 12),
                     requiresStartRunway: true, startingWitnesses: hints
                 )
-                guard compact.verdict == .inconclusive, !Task.isCancelled else { return compact.verdict }
-                return PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
-                                                   limits: .init(timeLimit: 12), requiresStartRunway: true).verdict
+                let report = compact.verdict == .inconclusive && !Task.isCancelled
+                    ? PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .init(timeLimit: 12), requiresStartRunway: true)
+                    : compact
+                let sections = report.verdict == .playable
+                    ? RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
+                                                     witnesses: report.witnesses.map { ($0.flipTicks, $0.finishTick) },
+                                                     isCancelled: { Task.isCancelled })
+                    : nil
+                return (report.verdict, sections)
             }
-            let verdict = await withTaskCancellationHandler {
+            let (verdict, sections) = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
@@ -191,8 +217,12 @@ struct PracticeView: View {
             guard scanID == requestID, !Task.isCancelled else { return }
 
             checkedMapIDs.insert(map.id)
-            if verdict == .playable { maps.append(map) }
-            if verdict == .inconclusive { hasUnconfirmedMaps = true }
+            if let sections {
+                sectionsByMap[map.id] = sections
+                maps.append(map)
+            } else if verdict == .inconclusive || verdict == .playable {
+                hasUnconfirmedMaps = true
+            }
         }
         scanComplete = true
     }

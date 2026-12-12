@@ -38,6 +38,39 @@ import CoreGraphics
         )
         precondition(sampleReplay.verdict == .playable && sampleReplay.transitions == sampleReplayBudget,
                      "Practice 隨附的 Success-1 必須在 874 點重播通過兩條不同地形路線")
+        let sampleRules = PlayabilityAnalyzer.analyze(level: sampleLevel, viewportWidth: 874,
+                                                     requiresStartRunway: true, startingWitnesses: sampleWitnesses)
+        precondition(sampleRules.verdict == .playable, sampleRules.reason)
+        let sections = RunSimulation.verifiedPracticeSections(level: sampleLevel, viewportWidth: 874,
+                                                      witnesses: sampleWitnesses.map { ($0.flipTicks, $0.finishTick) },
+                                                      isCancelled: { false })
+        precondition(sections?.isEmpty == false, "Success-1 需有可重播的練習段落")
+        if let section = sections?.first {
+            var practice = try RunSimulation(level: sampleLevel, isPractice: true, section: section)
+            practice.setViewportWidth(874)
+            let origin = practice.forwardState
+            precondition(origin.grounded && practice.effectiveWorldSpeed == 0)
+            practice.flip()
+            for _ in 0..<120 { practice.step(RunSimulation.tick) }
+            practice.restart()
+            precondition(practice.forwardState == origin && practice.status == .running,
+                         "練習必須回到同一檢查點的狀態")
+            let formal = try RunSimulation(level: sampleLevel)
+            precondition(formal.position.x < practice.position.x && formal.effectiveWorldSpeed > 0)
+        }
+        var noCheckpoints = sampleLevel
+        noCheckpoints.objects.removeAll { $0.kind == .checkpoint }
+        let wholeRun = RunSimulation.verifiedPracticeSections(
+            level: noCheckpoints, viewportWidth: 874,
+            witnesses: sampleWitnesses.map { ($0.flipTicks, $0.finishTick) },
+            isCancelled: { false }
+        )
+        precondition(wholeRun?.isEmpty == true, "無檢查點但通關的地圖仍可從起點練習")
+        let interruptedRun = RunSimulation.verifiedPracticeSections(
+            level: noCheckpoints, viewportWidth: 874,
+            witnesses: [(flipTicks: [], finishTick: 1)], isCancelled: { false }
+        )
+        precondition(interruptedRun == nil, "無通關見證時不可開放練習")
         try checkDividerWithoutNewSupport()
         try checkFixedOrigin()
 

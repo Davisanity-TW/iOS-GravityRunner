@@ -222,8 +222,10 @@ struct GameView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scene: GameScene
 
-    init(level: LevelDocument? = nil) {
-        _scene = State(initialValue: GameScene(level: level))
+    init(level: LevelDocument? = nil, isPractice: Bool = false,
+         practiceSection: RunSimulation.PracticeSection? = nil) {
+        _scene = State(initialValue: GameScene(level: level, isPractice: isPractice,
+                                              practiceSection: practiceSection))
     }
 
     var body: some View {
