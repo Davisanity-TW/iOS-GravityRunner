@@ -169,16 +169,16 @@ import CoreGraphics
         var cruising = try RunSimulation(level: straight)
         let initialX = cruising.position.x, initialLeft = cruising.visibleLeft
         advance(&cruising, 60)
-        require(abs(cruising.visibleLeft - initialLeft - 85) < 0.000001, "世界以170等速從起跑捲動")
-        require(abs(cruising.position.x - cruising.visibleLeft - (initialX - initialLeft) - 5) < 0.000001, "玩家每秒以10追回畫面右方")
+        require(abs(cruising.visibleLeft - initialLeft - 82.5) < 0.000001, "世界以165等速從起跑捲動")
+        require(abs(cruising.position.x - cruising.visibleLeft - (initialX - initialLeft) - 7.5) < 0.000001, "玩家每秒以15追回畫面右方")
         var accelerated = straight
         accelerated.objects = straight.objects.map {
             $0.kind == .platform ? EditorObject(kind: .speed, position: $0.position, size: $0.size) : $0
         }
         var boosted = try RunSimulation(level: accelerated); advance(&boosted, 60)
         require(abs(boosted.visibleLeft - cruising.visibleLeft) < 0.000001, "玩家加速不改變世界捲動速度")
-        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 170, "非右界即使加速仍為170")
-        require(RunSimulation.worldSpeed == 170 && RunSimulation.baseSpeed == 180, "世界基速170、玩家基速180")
+        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 165, "非右界即使加速仍為165")
+        require(RunSimulation.worldSpeed == 165 && RunSimulation.baseSpeed == 180, "世界基速165、玩家基速180")
         require(boosted.position.x - boosted.visibleLeft > cruising.position.x - cruising.visibleLeft + 29.9, "加速時追回畫面右方更快")
         for width: CGFloat in [80, 200, 400] {
             boosted = try RunSimulation(level: accelerated); boosted.setViewportWidth(width)
@@ -203,10 +203,10 @@ import CoreGraphics
             if blockedBoost.isBlocked { break }
         }
         require(sawEdgeBoost && blockedBoost.status == .running && blockedBoost.isBlocked, "加速玩家先到右界再側撞，保留原碰撞")
-        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 170, "側撞脫離右界後即恢復170，不清除玩家加速")
+        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 165, "側撞脫離右界後即恢復165，不清除玩家加速")
         let blockedLeft = blockedBoost.visibleLeft
         advance(&blockedBoost, 1)
-        require(abs(blockedBoost.visibleLeft - blockedLeft - (170.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以170推進")
+        require(abs(blockedBoost.visibleLeft - blockedLeft - (165.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以165推進")
         var offsetStart = fixture()
         offsetStart.objects[0].position.x = 600
         offsetStart.objects[1].position.x = 1000
@@ -226,7 +226,7 @@ import CoreGraphics
         require(saved.status == .running && saved.position.x > 400 && saved.position.x < beforeRestart && abs(saved.position.x - saved.visibleLeft - 60) < 0.000001, "checkpoint重試重框視野")
         let restartedLeft = saved.visibleLeft
         advance(&saved, 60)
-        require(abs(saved.visibleLeft - restartedLeft - 85) < 0.000001, "checkpoint重試後世界仍等速")
+        require(abs(saved.visibleLeft - restartedLeft - 82.5) < 0.000001, "checkpoint重試後世界仍等速")
         var map = fixture()
         map.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 140, y: 260)))
         var run = try RunSimulation(level: map)
@@ -236,7 +236,7 @@ import CoreGraphics
 
         let blockedX = run.position.x, progress = run.worldProgress
         advance(&run, 10)
-        require(run.position.x == blockedX && abs(run.worldProgress - progress - (170.0 / 12.0)) < 0.000001, "卡住仍推進世界")
+        require(run.position.x == blockedX && abs(run.worldProgress - progress - (165.0 / 12.0)) < 0.000001, "卡住仍推進世界")
         run.setViewportWidth(200)
         while run.visibleLeft < run.position.x { advance(&run, 1) }
         require(run.status == .running, "玩家部分裁切仍可脫困")
@@ -253,8 +253,9 @@ import CoreGraphics
         require(run.status == .running && run.position.x > 120, "側撞後翻轉可脫困")
         let recovered = run.position.x - run.visibleLeft, scroll = run.visibleLeft
         advance(&run, 60)
-        require(run.status == .running && run.position.x - run.visibleLeft > recovered + 4.99, "卡住脫困後逐漸追回")
-        require(abs(run.visibleLeft - scroll - 85) < 0.000001, "脫困不改世界速度")
+        require(run.status == .running && abs(run.position.x - run.visibleLeft - recovered - 7.5) < 0.000001,
+                "脫困後半秒追回 7.5 點")
+        require(abs(run.visibleLeft - scroll - 82.5) < 0.000001, "脫困不改世界速度")
         run.setViewportWidth(.nan)
         require(run.viewportWidth == 200, "拒絕非法視窗寬度")
 
@@ -320,11 +321,11 @@ import CoreGraphics
         ceilingOnly.objects[0] = EditorObject(kind: .speed, position: ceilingOnly.objects[0].position, size: 200)
         ceilingOnly.objects.append(EditorObject(kind: .checkpoint, position: CGPoint(x: 80, y: 214), size: 20))
         run = try RunSimulation(level: ceilingOnly)
-        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 170,
+        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 165,
                 "向上起跑應立即採用下表面的加速和世界速度")
         advance(&run, 1)
         require(run.gravity == -1 && run.grounded && run.forwardState.onSpeedSurface &&
-                run.speed == 240 && run.worldProgress == (170.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
+                run.speed == 240 && run.worldProgress == (165.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
         advance(&run, 35); run.flip(); run.restart()
         require(run.position.x > 60 && run.gravity == -1 && run.grounded && run.speed == 240,
                 "取得天花板 checkpoint 後重試恢復其向上附著和加速狀態")
@@ -448,7 +449,7 @@ import CoreGraphics
             let previousLeft = edgeDecay.visibleLeft
             advance(&edgeDecay, 1)
             require(abs(edgeDecay.effectiveWorldSpeed - edgeDecay.speed) < 0.000001 &&
-                    edgeDecay.visibleLeft - previousLeft > 170.0 / 120.0 &&
+                    edgeDecay.visibleLeft - previousLeft > 165.0 / 120.0 &&
                     abs(edgeDecay.position.x + 14 - edgeDecay.visibleLeft - 20 * RunSimulation.rightEdgeFraction) < 0.000001,
                     "右界衰減時世界跟玩家同走並維持接觸")
         }

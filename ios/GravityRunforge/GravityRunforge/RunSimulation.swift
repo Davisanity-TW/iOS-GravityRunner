@@ -5,7 +5,7 @@ struct RunSimulation {
     enum Status { case running, dead, won }
     static let radius: CGFloat = 14
     static let baseSpeed: CGFloat = 180
-    static let worldSpeed: CGFloat = 170
+    static let worldSpeed: CGFloat = 165
     static let rightEdgeFraction: CGFloat = 2.0 / 3.0
     static let boostIncrement: CGFloat = 60
     static let maximumSpeed: CGFloat = 300
