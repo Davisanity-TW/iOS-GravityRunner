@@ -224,6 +224,7 @@ private struct EditorView: View {
     private let scrollBarThickness: CGFloat = 9
     private let scrollBarGap: CGFloat = 6
     private let topScrollBarGap: CGFloat = 16
+    private let bottomGestureClearance: CGFloat = 24
 
     var body: some View {
         GeometryReader { screen in
@@ -344,7 +345,7 @@ private struct EditorView: View {
                     )
                     let editorViewport = CGSize(
                         width: max(proxy.size.width - canvasOrigin.x, 0),
-                        height: max(proxy.size.height - canvasOrigin.y, 0)
+                        height: max(proxy.size.height - canvasOrigin.y - bottomGestureClearance, 0)
                     )
                     ZStack(alignment: .topLeading) {
                         Color.black.opacity(0.92)
