@@ -218,7 +218,6 @@ private struct EditorView: View {
     @State private var fitScale: CGFloat = 1
     @State private var zoom: CGFloat = 1
     @State private var offset: CGSize = .zero
-    @State private var panStartOffset: CGSize?
     @State private var mapSizeOption: MapSizeOption = .small
     @GestureState private var pinchZoom: CGFloat = 1
     private let scrollBarThickness: CGFloat = 9
@@ -351,28 +350,6 @@ private struct EditorView: View {
                         Color.black.opacity(0.92)
 
                         ZStack(alignment: .topLeading) {
-                            if paintKind == nil && !isEraseMode {
-                                EditorPanOverlay { delta in
-                                    let scale = zoom * fitScale * pinchZoom
-                                    if panStartOffset == nil {
-                                        panStartOffset = offset
-                                    }
-                                    let start = panStartOffset ?? offset
-                                    offset = clampedOffset(
-                                        CGSize(
-                                            width: start.width + delta.width,
-                                            height: start.height + delta.height
-                                        ),
-                                        viewport: editorViewport,
-                                        scale: scale
-                                    )
-                                } onEnded: {
-                                    panStartOffset = nil
-                                }
-                                .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
-
-                            }
-
                             EditorGrid(
                                 objects: $objects,
                                 selectedObjectID: $selectedObjectID,
@@ -397,24 +374,6 @@ private struct EditorView: View {
                                     paintKind = nil
                                     isEraseMode = false
                                     selectedObjectID = nil
-                                },
-                                onPan: { delta in
-                                    let scale = zoom * fitScale * pinchZoom
-                                    if panStartOffset == nil {
-                                        panStartOffset = offset
-                                    }
-                                    let start = panStartOffset ?? offset
-                                    offset = clampedOffset(
-                                        CGSize(
-                                            width: start.width + delta.width,
-                                            height: start.height + delta.height
-                                        ),
-                                        viewport: editorViewport,
-                                        scale: scale
-                                    )
-                                },
-                                onPanEnded: {
-                                    panStartOffset = nil
                                 },
                                 onDelete: { id in
                                     guard objects.contains(where: { $0.id == id }) else { return }
@@ -501,10 +460,9 @@ private struct EditorView: View {
                         mapHeight = screenHeight
                         fitScale = editorViewport.height / screenHeight
                         offset = clampedOffset(offset, viewport: editorViewport, scale: zoom * fitScale)
-                        panStartOffset = nil
                     }
                     .overlay(alignment: .topLeading) {
-                        Text("拖曳平移 · 雙指縮放")
+                        Text("進度條平移 · 雙指縮放")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.7))
                             .padding(10)
@@ -936,30 +894,6 @@ private struct EditorPaintOverlay: View {
     }
 }
 
-private struct EditorPanOverlay: View {
-    let onPan: (CGSize) -> Void
-    let onEnded: () -> Void
-
-    var body: some View {
-        Color.clear
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
-                    .onChanged { value in
-                        let delta = CGSize(
-                            width: value.translation.width,
-                            height: value.translation.height
-                        )
-                        onPan(delta)
-                    }
-                    .onEnded { _ in
-                        onEnded()
-                    }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
 private struct EditorScrollBars: View {
     let contentViewportSize: CGSize
     let canvasOrigin: CGPoint
@@ -1098,8 +1032,6 @@ private struct EditorGrid: View {
     let onPaint: (EditorObjectKind, [CGPoint]) -> Void
     let onErase: ([CGPoint]) -> Void
     let onBlankTap: () -> Void
-    let onPan: (CGSize) -> Void
-    let onPanEnded: () -> Void
     let onDelete: (UUID) -> Void
     private let cell: CGFloat = 40
     @State private var lastPaintPoint: CGPoint?
@@ -1172,16 +1104,6 @@ private struct EditorGrid: View {
                 .onEnded { _ in
                     lastPaintPoint = nil
                     isPainting = false
-                }
-        )
-        .simultaneousGesture(
-                DragGesture(minimumDistance: 1)
-                    .onChanged { value in
-                        guard paintKind == nil && !isErasing else { return }
-                    onPan(value.translation)
-                }
-                .onEnded { _ in
-                    onPanEnded()
                 }
         )
         .overlay(alignment: .topLeading) {
