@@ -272,6 +272,7 @@ private struct EditorView: View {
     @State private var showMapLibrary = false
     @State private var showSavePrompt = false
     @State private var showLimitAlert = false
+    @State private var showResetConfirmation = false
     @State private var draftMapName = ""
     @State private var mapHeight: CGFloat = 0
     @State private var fitScale: CGFloat = 1
@@ -404,8 +405,17 @@ private struct EditorView: View {
                     }
                     .buttonStyle(PressFeedbackStyle(showGlow: false))
                     Button("重設") {
-                        zoom = 1
-                        offset = .zero
+                        if objects.count > 50 {
+                            showResetConfirmation = true
+                        } else {
+                            resetViewport()
+                        }
+                    }
+                    .alert("重設地圖視角？", isPresented: $showResetConfirmation) {
+                        Button("取消", role: .cancel) { }
+                        Button("恢復視角", action: resetViewport)
+                    } message: {
+                        Text("縮放和平移會恢復初始狀態，地圖方塊會保留。")
                     }
                 }
                 .padding(.horizontal)
@@ -644,6 +654,11 @@ private struct EditorView: View {
             Text("請先刪除一張地圖，再建立新的地圖。")
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func resetViewport() {
+        zoom = 1
+        offset = .zero
     }
 
     private func beginEdit() {
