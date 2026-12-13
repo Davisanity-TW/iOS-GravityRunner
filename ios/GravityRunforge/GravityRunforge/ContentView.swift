@@ -475,6 +475,7 @@ private struct EditorView: View {
                         width: max(proxy.size.width - canvasOrigin.x, 0),
                         height: max(proxy.size.height - canvasOrigin.y - bottomGestureClearance, 0)
                     )
+                    let canvasPinch = selectedObjectID == nil ? pinchZoom : 1
                     ZStack(alignment: .topLeading) {
                         Color.black.opacity(0.92)
 
@@ -482,38 +483,13 @@ private struct EditorView: View {
                             EditorGrid(
                                 objects: $objects,
                                 selectedObjectID: $selectedObjectID,
-                                zoom: zoom * fitScale * pinchZoom,
+                                zoom: zoom * fitScale * canvasPinch,
                                 mapSize: mapSizeOption.canvasSize(height: mapHeight),
                                 startPosition: displayedStart,
-                                contentOffset: offset,
-                                paintKind: paintKind,
-                                isErasing: isEraseMode,
-                                onEditStart: beginEdit,
-                                onPaintStart: beginEdit,
-                                onPaint: { kind, points in
-                                    let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
-                                    for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
-                                    where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
-                                        objects.append(EditorObject(kind: kind, position: point))
-                                    }
-                                },
-                                onErase: { points in
-                                    objects.removeAll { points.contains($0.position) }
-                                    selectedObjectID = nil
-                                },
-                                onBlankTap: {
-                                    paintKind = nil
-                                    isEraseMode = false
-                                    selectedObjectID = nil
-                                },
-                                onDelete: { id in
-                                    guard objects.contains(where: { $0.id == id }) else { return }
-                                    beginEdit()
-                                    objects.removeAll { $0.id == id }
-                                    selectedObjectID = nil
-                                }
+                                selectionScale: pinchZoom,
+                                onEditStart: beginEdit
                             )
-                                .scaleEffect(zoom * fitScale * pinchZoom, anchor: .topLeading)
+                                .scaleEffect(zoom * fitScale * canvasPinch, anchor: .topLeading)
                                 .offset(
                                     x: offset.width,
                                     y: offset.height
@@ -522,11 +498,12 @@ private struct EditorView: View {
                                 .simultaneousGesture(
                                     MagnificationGesture()
                                         .updating($pinchZoom) { value, state, _ in
-                                            guard paintKind == nil && !isEraseMode else { return }
+                                            guard paintKind == nil, !isEraseMode else { return }
                                             state = value
                                         }
                                         .onEnded { value in
-                                            guard paintKind == nil && !isEraseMode else { return }
+                                            guard paintKind == nil, !isEraseMode else { return }
+                                            if resizeSelection(by: value) { return }
                                             zoom = min(max(zoom * value, 0.5), 2.5)
                                             offset = clampedOffset(
                                                 offset,
@@ -538,7 +515,7 @@ private struct EditorView: View {
 
                             if paintKind != nil || isEraseMode {
                                 EditorPaintOverlay(
-                                    zoom: zoom * fitScale * pinchZoom,
+                                    zoom: zoom * fitScale * canvasPinch,
                                     contentOffset: offset,
                                     paintKind: paintKind,
                                     isErasing: isEraseMode,
@@ -567,19 +544,31 @@ private struct EditorView: View {
                         .frame(width: editorViewport.width, height: editorViewport.height, alignment: .topLeading)
                         .clipped()
                         .contentShape(Rectangle())
+                        .simultaneousGesture(
+                            SpatialTapGesture()
+                                .onEnded { value in
+                                    guard paintKind == nil, !isEraseMode else { return }
+                                    let scale = max(zoom * fitScale * canvasPinch, 0.01)
+                                    let point = CGPoint(x: (value.location.x - offset.width) / scale,
+                                                        y: (value.location.y - offset.height) / scale)
+                                    if !objects.contains(where: { $0.bounds.contains(point) }) {
+                                        selectedObjectID = nil
+                                    }
+                                }
+                        )
                         .offset(x: canvasOrigin.x, y: canvasOrigin.y)
 
                         EditorScrollBars(
                             contentViewportSize: editorViewport,
                             canvasOrigin: canvasOrigin,
                             mapSize: mapSizeOption.canvasSize(height: mapHeight),
-                            zoom: zoom * fitScale * pinchZoom,
+                            zoom: zoom * fitScale * canvasPinch,
                             contentOffset: offset,
                             onOffsetChange: { proposed in
                                 offset = clampedOffset(
                                     proposed,
                                     viewport: editorViewport,
-                                    scale: zoom * fitScale * pinchZoom
+                                    scale: zoom * fitScale * canvasPinch
                                 )
                             }
                         )
@@ -607,7 +596,7 @@ private struct EditorView: View {
                         offset = clampedOffset(offset, viewport: editorViewport, scale: zoom * fitScale)
                     }
                     .overlay(alignment: .topLeading) {
-                        Text("進度條平移 · 雙指縮放")
+                        Text(selectedObjectID == nil ? "進度條平移 · 雙指縮放畫布" : "雙指縮放物件 · 點空白取消選取")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.7))
                             .padding(10)
@@ -727,6 +716,16 @@ private struct EditorView: View {
         undoStack.removeAll()
         redoStack.removeAll()
         editBaseline = nil
+    }
+
+    private func resizeSelection(by scale: CGFloat) -> Bool {
+        guard let index = objects.firstIndex(where: { $0.id == selectedObjectID }) else { return false }
+        let object = objects[index]
+        let resized = object.resizedInEditor(by: scale, mapSize: mapSizeOption.canvasSize(height: mapHeight))
+        guard resized != object else { return true }
+        beginEdit()
+        objects[index] = resized
+        return true
     }
 
     private func clampedOffset(_ proposed: CGSize, viewport: CGSize, scale: CGFloat) -> CGSize {
@@ -1315,142 +1314,95 @@ struct MapGrid: View {
     }
 }
 
+private extension EditorObject {
+    func resizedInEditor(by scale: CGFloat, mapSize: CGSize) -> EditorObject {
+        guard scale != 1 else { return self }
+        let snappedSize = min(max((size * scale).snappedToGrid, 40), 200)
+        guard snappedSize != size else { return self }
+        var resized = self
+        resized.size = snappedSize
+        resized.position = kind.snappedPlacement(position, tileSize: snappedSize)
+            .clampedToMap(size: mapSize, footprint: resized.footprint)
+        return resized
+    }
+}
+
 private struct EditorGrid: View {
     @Binding var objects: [EditorObject]
     @Binding var selectedObjectID: UUID?
     let zoom: CGFloat
     let mapSize: CGSize
     let startPosition: CGPoint?
-    let contentOffset: CGSize
-    let paintKind: EditorObjectKind?
-    let isErasing: Bool
+    let selectionScale: CGFloat
     let onEditStart: () -> Void
-    let onPaintStart: () -> Void
-    let onPaint: (EditorObjectKind, [CGPoint]) -> Void
-    let onErase: ([CGPoint]) -> Void
-    let onBlankTap: () -> Void
-    let onDelete: (UUID) -> Void
-    private let cell: CGFloat = 40
-    @State private var lastPaintPoint: CGPoint?
-    @State private var isPainting = false
 
     var body: some View {
-        MapGrid(mapSize: mapSize, startPosition: startPosition)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onBlankTap()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    guard paintKind != nil || isErasing else { return }
-                    if !isPainting {
-                        isPainting = true
-                        onPaintStart()
-                    }
-                    let points = paintPoints(from: lastPaintPoint ?? value.location, to: value.location)
-                    if isErasing {
-                        onErase(points)
-                    } else if let paintKind {
-                        onPaint(paintKind, points)
-                    }
-                    lastPaintPoint = value.location
-                }
-                .onEnded { _ in
-                    lastPaintPoint = nil
-                    isPainting = false
-                }
-        )
-        .overlay(alignment: .topLeading) {
-            ZStack(alignment: .topLeading) {
-                ForEach($objects) { $object in
-                    EditorObjectHandle(
-                        object: $object,
-                        zoom: zoom,
-                        isErasing: isErasing,
-                        isSelected: selectedObjectID == object.id,
-                        mapSize: mapSize,
-                        onSelect: { selectedObjectID = object.id },
-                        onEditStart: onEditStart,
-                        onDelete: onDelete
-                    )
-                    .offset(
-                        x: object.position.x - object.footprint.width / 2,
-                        y: object.position.y - object.footprint.height / 2
-                    )
-                }
-            }
-            .frame(width: mapSize.width, height: mapSize.height, alignment: .topLeading)
-        }
-    }
+        ZStack(alignment: .topLeading) {
+            MapGrid(mapSize: mapSize, startPosition: startPosition)
 
-    private func paintPoints(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let distance = max(abs(dx), abs(dy))
-        let steps = max(Int(distance / (cell / 2)), 1)
-        var seen = Set<String>()
-        return (0...steps).compactMap { index in
-            let progress = CGFloat(index) / CGFloat(steps)
-            let touchPoint = CGPoint(
-                x: start.x + dx * progress,
-                y: start.y + dy * progress
-            )
-            let point = CGPoint(
-                x: (touchPoint.x - contentOffset.width) / max(zoom, 0.01),
-                y: (touchPoint.y - contentOffset.height) / max(zoom, 0.01)
-            ).snappedToGrid
-            let key = "\(point.x):\(point.y)"
-            guard seen.insert(key).inserted else { return nil }
-            return point
+            ForEach($objects) { $object in
+                let isSelected = selectedObjectID == object.id
+                let preview = isSelected ? object.resizedInEditor(by: selectionScale, mapSize: mapSize) : object
+                EditorObjectHandle(
+                    object: $object,
+                    zoom: zoom,
+                    isSelected: isSelected,
+                    displayFootprint: preview.footprint,
+                    mapSize: mapSize,
+                    onSelect: { selectedObjectID = object.id },
+                    onEditStart: onEditStart
+                )
+                .offset(
+                    x: preview.position.x - preview.footprint.width / 2,
+                    y: preview.position.y - preview.footprint.height / 2
+                )
+            }
         }
+        .frame(width: mapSize.width, height: mapSize.height, alignment: .topLeading)
     }
 }
 
 private struct EditorObjectHandle: View {
     @Binding var object: EditorObject
     let zoom: CGFloat
-    let isErasing: Bool
     let isSelected: Bool
+    let displayFootprint: CGSize
     let mapSize: CGSize
     let onSelect: () -> Void
     let onEditStart: () -> Void
-    let onDelete: (UUID) -> Void
     @State private var dragStart: CGPoint?
-    @State private var sizeStart: CGFloat?
 
     var body: some View {
-        ZStack {
-            object.kind.editorImage
-                .resizable()
-                .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
+        Button(action: onSelect) {
+            ZStack {
+                object.kind.editorImage
+                    .resizable()
+                    .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
 
-            if isSelected {
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(.white, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
-                    .overlay(alignment: .bottomTrailing) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white)
-                            .padding(3)
-                            .background(.black.opacity(0.7), in: Circle())
-                            .offset(x: 9, y: 9)
-                    }
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(.white, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .padding(3)
+                                .background(.black.opacity(0.7), in: Circle())
+                                .offset(x: 9, y: 9)
+                        }
+                }
             }
+            .frame(width: displayFootprint.width, height: displayFootprint.height)
+            .contentShape(Rectangle())
         }
-        .frame(width: object.footprint.width, height: object.footprint.height)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if isErasing {
-                onDelete(object.id)
-            } else {
-                onSelect()
-            }
-        }
-        .gesture(
-            DragGesture()
+        .buttonStyle(.plain)
+        .accessibilityLabel(object.kind.rawValue)
+        .accessibilityValue("X \(coordinateText(object.position.x))，Y \(coordinateText(object.position.y))，尺寸 \(coordinateText(object.size))")
+        .accessibilityIdentifier("editor-object-\(object.id.uuidString)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .highPriorityGesture(
+            DragGesture(coordinateSpace: .global)
                 .onChanged { value in
-                    guard !isErasing else { return }
                     if dragStart == nil {
                         dragStart = object.position
                         onEditStart()
@@ -1468,24 +1420,10 @@ private struct EditorObjectHandle: View {
                     dragStart = nil
                 }
         )
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onChanged { value in
-                    guard !isErasing else { return }
-                    if sizeStart == nil {
-                        sizeStart = object.size
-                        onEditStart()
-                        onSelect()
-                    }
-                    guard let sizeStart else { return }
-                    object.size = min(max((sizeStart * value).snappedToGrid, 40), 200)
-                    object.position = object.kind.snappedPlacement(object.position, tileSize: object.size)
-                        .clampedToMap(size: mapSize, footprint: object.footprint)
-                }
-                .onEnded { _ in
-                    sizeStart = nil
-                }
-        )
+    }
+
+    private func coordinateText(_ value: CGFloat) -> String {
+        Double(value).formatted(.number.grouping(.never).precision(.fractionLength(0...1)))
     }
 }
 
