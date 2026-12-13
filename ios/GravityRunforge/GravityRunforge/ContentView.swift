@@ -54,54 +54,63 @@ private struct StartScreenView: View {
     var body: some View {
         ScreenImage(name: "StartScreen") {
             GeometryReader { proxy in
-                let mainButtonSize = CGSize(
-                    width: proxy.size.width * 0.265,
-                    height: proxy.size.height * 0.105
-                )
+                let menuHeight = proxy.size.height * 0.59
+                let compact = menuHeight < 236
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: compact ? 2 : 1)
 
-                NavigationLink {
-                    GameView()
-                } label: {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: mainButtonSize.width, height: mainButtonSize.height)
-                }
-                .buttonStyle(PressFeedbackStyle())
-                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.54)
-                .accessibilityLabel("Single Run")
+                LazyVGrid(columns: columns, spacing: 2) {
+                    NavigationLink {
+                        GameView()
+                    } label: {
+                        menuLabel("Single Run")
+                    }
 
-                Button(action: {}) {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: mainButtonSize.width, height: mainButtonSize.height)
-                }
-                .buttonStyle(PressFeedbackStyle())
-                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.66)
-                .accessibilityLabel("Multi Run")
+                    Button(action: {}) {
+                        menuLabel("Multi Run")
+                    }
 
-                NavigationLink {
-                    PracticeView()
-                } label: {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: mainButtonSize.width, height: mainButtonSize.height)
-                }
-                .buttonStyle(PressFeedbackStyle())
-                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.78)
-                .accessibilityLabel("Practice")
+                    NavigationLink {
+                        PracticeView()
+                    } label: {
+                        menuLabel("Practice")
+                    }
 
-                NavigationLink {
-                    SettingsView()
-                } label: {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: mainButtonSize.width, height: mainButtonSize.height)
+                    NavigationLink {
+                        EditorView()
+                    } label: {
+                        menuLabel("Map Editor")
+                    }
+
+                    NavigationLink {
+                        SettingsView()
+                    } label: {
+                        menuLabel("Settings")
+                    }
                 }
-                .buttonStyle(PressFeedbackStyle())
-                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.90)
-                .accessibilityLabel("Settings")
+                .buttonStyle(PressFeedbackStyle(showGlow: false))
+                .padding(4)
+                .frame(width: proxy.size.width * (compact ? 0.50 : 0.30), height: menuHeight)
+                // 蓋住主圖原先的四個按鈕，保留上方標誌。
+                .background(Color(red: 0.026, green: 0.052, blue: 0.086), in: RoundedRectangle(cornerRadius: 8))
+                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.70)
             }
         }
+    }
+
+    private func menuLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 17, weight: .bold, design: .monospaced))
+            .minimumScaleFactor(0.7)
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(Color(red: 0.050, green: 0.118, blue: 0.166), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(.cyan.opacity(0.7), lineWidth: 1)
+            }
+            .contentShape(Rectangle())
     }
 }
 
@@ -135,8 +144,6 @@ private struct SettingsView: View {
                     .accessibilityLabel(RunnerPalette.computer.label)
             }
             .frame(maxWidth: 700)
-            NavigationLink("Map Editor") { EditorView() }
-                .buttonStyle(.borderedProminent)
             Spacer(minLength: 0)
         }
         .padding(16)
