@@ -236,23 +236,26 @@ extension LevelDocument {
         try startConfiguration(isCancelled: isCancelled).position
     }
 
-    func startConfiguration(isCancelled: () -> Bool = { false }) throws -> StartConfiguration {
+    func startConfiguration(x: CGFloat = RunSimulation.radius,
+                            isCancelled: () -> Bool = { false }) throws -> StartConfiguration {
         if isCancelled() { throw CancellationError() }
         let radius = RunSimulation.radius
         let mapBounds = CGRect(origin: .zero, size: dimensions)
         let clearanceTolerance: CGFloat = 0.000001
+        let left = x - radius
+        let right = x + radius
         var supports = [CGRect]()
         var blockers = [CGRect]()
         for object in objects {
             if isCancelled() { throw CancellationError() }
             guard object.kind != .spawn && !object.isFullHeightMarker else { continue }
             let bounds = object.bounds
-            if object.kind.isSolid, RunSimulation.overlapsSupport(from: 0, to: radius * 2, bounds: bounds) {
+            if object.kind.isSolid, RunSimulation.overlapsSupport(from: left, to: right, bounds: bounds) {
                 supports.append(bounds)
             }
             // 排除接觸邊線；水平與垂直都必須有實際重疊。
             if bounds.maxY - bounds.minY > clearanceTolerance &&
-                min(radius * 2, bounds.maxX) - max(0, bounds.minX) > clearanceTolerance {
+                min(right, bounds.maxX) - max(left, bounds.minX) > clearanceTolerance {
                 blockers.append(bounds)
             }
         }
@@ -273,7 +276,7 @@ extension LevelDocument {
             for face in faces {
                 if isCancelled() { throw CancellationError() }
                 let y = face - gravity * radius
-                let player = CGRect(x: 0, y: y - radius, width: radius * 2, height: radius * 2)
+                let player = CGRect(x: left, y: y - radius, width: radius * 2, height: radius * 2)
                 guard mapBounds.contains(player) else { continue }
                 while blockerIndex < blockers.count &&
                     player.maxY - blockers[blockerIndex].minY > clearanceTolerance {
@@ -282,7 +285,7 @@ extension LevelDocument {
                     blockerIndex += 1
                 }
                 if bottommost - player.minY <= clearanceTolerance {
-                    let start = StartConfiguration(position: CGPoint(x: radius, y: y), gravity: gravity)
+                    let start = StartConfiguration(position: CGPoint(x: x, y: y), gravity: gravity)
                     if gravity < 0 { return start }
                     lowestSafe = start
                 }

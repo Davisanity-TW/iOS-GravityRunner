@@ -20,13 +20,18 @@ struct RunSimulation {
 
     let level: LevelDocument
     private let isPractice: Bool
-    private let solidBuckets: [[EditorObject]]
+    private struct Solid {
+        let bounds: CGRect
+        let boostsSpeed: Bool
+    }
+    private let solidBuckets: [[Solid]]
     private let markers: [EditorObject]
     private static let solidBucketWidth: CGFloat = 160
     private var practiceStart: ForwardState?
     private(set) var position: CGPoint
     private(set) var worldProgress: CGFloat
     private(set) var status: Status = .running
+    private(set) var finishFraction: CGFloat?
     private(set) var gravity: CGFloat
     private(set) var grounded = true
     private(set) var isBlocked = false
@@ -73,12 +78,12 @@ struct RunSimulation {
     var visibleLeft: CGFloat { worldProgress }
 
     init(level: LevelDocument, isPractice: Bool = false, section: PracticeSection? = nil,
-         isCancelled: () -> Bool = { false }) throws {
-        let start = try level.validatedStartConfiguration(isCancelled: isCancelled)
+         raceStart: StartConfiguration? = nil, isCancelled: () -> Bool = { false }) throws {
+        let start = try raceStart ?? level.validatedStartConfiguration(isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
         solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
-        markers = level.objects.filter { $0.kind.isMarker }
+        markers = level.objects.filter { raceStart == nil ? $0.kind.isMarker : $0.kind == .finish }
         position = start.position
         gravity = start.gravity
         worldProgress = 0
@@ -95,8 +100,8 @@ struct RunSimulation {
         }
     }
 
-    private static func indexSolids(_ level: LevelDocument, isCancelled: () -> Bool) throws -> [[EditorObject]] {
-        var buckets = Array(repeating: [EditorObject](),
+    private static func indexSolids(_ level: LevelDocument, isCancelled: () -> Bool) throws -> [[Solid]] {
+        var buckets = Array(repeating: [Solid](),
                             count: Int(level.dimensions.width / solidBucketWidth) + 1)
         // 依步首左緣查表，包含整個角色寬度、一步最大位移及邊界誤差。
         let reach = radius * 2 + maximumSpeed * tick + 1
@@ -106,7 +111,7 @@ struct RunSimulation {
             let first = Int(max(0, bounds.minX - reach) / solidBucketWidth)
             let last = min(buckets.count - 1, Int(max(0, bounds.maxX + 1) / solidBucketWidth))
             for bucket in first...last {
-                buckets[bucket].append(object)
+                buckets[bucket].append(Solid(bounds: bounds, boostsSpeed: object.kind == .speed))
             }
         }
         return buckets
@@ -178,6 +183,7 @@ struct RunSimulation {
     }
 
     mutating func restart() {
+        finishFraction = nil
         if let practiceStart {
             position = practiceStart.position
             gravity = practiceStart.gravity
@@ -209,7 +215,7 @@ struct RunSimulation {
         worldProgress = max(0, position.x - viewportWidth * 0.3)
     }
 
-    private var playerBounds: CGRect {
+    var playerBounds: CGRect {
         CGRect(x: position.x - Self.radius, y: position.y - Self.radius,
                width: Self.radius * 2, height: Self.radius * 2)
     }
@@ -248,7 +254,28 @@ struct RunSimulation {
         }
     }
 
-    private func supportRightEdge(from old: CGRect, distance: CGFloat, solids: [EditorObject],
+    // 支援全高和舊式局部終點。比較同一步內兩軸都進入終點的時間。
+    static func entryFraction(from start: CGRect, to end: CGRect, into marker: CGRect) -> CGFloat {
+        func entry(_ oldMin: CGFloat, _ oldMax: CGFloat, _ markerMin: CGFloat,
+                   _ markerMax: CGFloat, _ distance: CGFloat) -> CGFloat {
+            if distance > 0 { return max(0, (markerMin - oldMax) / distance) }
+            if distance < 0 { return max(0, (markerMax - oldMin) / distance) }
+            return 0
+        }
+
+        return min(1, max(
+            entry(start.minX, start.maxX, marker.minX, marker.maxX, end.minX - start.minX),
+            entry(start.minY, start.maxY, marker.minY, marker.maxY, end.minY - start.minY)
+        ))
+    }
+
+    mutating func advanceRaceTick(worldProgress: CGFloat, opponents: [CGRect]) {
+        guard status == .running else { return }
+        self.worldProgress = worldProgress
+        advance(CGFloat(Self.tick), opponents: opponents)
+    }
+
+    private func supportRightEdge(from old: CGRect, distance: CGFloat, solids: [Solid],
                                   onPlane: (CGRect) -> Bool) -> CGFloat? {
         let supports = solids.lazy.map(\.bounds).filter(onPlane)
         guard let edge = supports.filter({ Self.overlapsSupport(from: old.minX, to: old.maxX, bounds: $0) })
@@ -259,7 +286,7 @@ struct RunSimulation {
             .map(\.maxX).max() ?? edge
     }
 
-    private mutating func advance(_ dt: CGFloat) {
+    private mutating func advance(_ dt: CGFloat, opponents: [CGRect]? = nil) {
         hasAdvanced = true
         let old = playerBounds
         let desiredDistance: CGFloat
@@ -275,7 +302,9 @@ struct RunSimulation {
         if isPractice {
             distance = desiredDistance
         } else {
-            worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
+            if opponents == nil {
+                worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
+            }
             let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
             distance = min(desiredDistance, max(0, rightLimit - position.x))
         }
@@ -284,7 +313,10 @@ struct RunSimulation {
         verticalSpeed += gravity * Self.gravityAcceleration * dt
         let verticalDistance = verticalSpeed * dt
         let bucket = min(solidBuckets.count - 1, Int(max(0, old.minX) / Self.solidBucketWidth))
-        let solids = solidBuckets[bucket]
+        var solids = solidBuckets[bucket]
+        if let opponents {
+            solids.append(contentsOf: opponents.map { Solid(bounds: $0, boostsSpeed: false) })
+        }
         let downward = gravity > 0
         let supportPlane = downward ? old.maxY : old.minY
         func samePlane(_ first: CGFloat, _ second: CGFloat) -> Bool {
@@ -324,7 +356,7 @@ struct RunSimulation {
                     : old.minY >= $0 - 0.01 && proposed.minY <= $0
             }).min(by: { movingDown ? $0 < $1 : $0 > $1 }) else { return nil }
             let speedSupport = horizontalContacts.contains {
-                $0.kind == .speed && samePlane(face(of: $0.bounds), surface)
+                $0.boostsSpeed && samePlane(face(of: $0.bounds), surface)
             }
             return (surface, speedSupport)
         }
@@ -389,11 +421,23 @@ struct RunSimulation {
                 guard samePlane(face(of: bounds), endSupportPlane),
                       Self.overlapsSupport(from: player.minX, to: wall ?? player.maxX, bounds: bounds) else { continue }
                 grounded = true
-                if solid.kind == .speed {
+                if solid.boostsSpeed {
                     speedSupport = true
                     break
                 }
             }
+        }
+        // 動態障礙的轉角若遇到數值誤差，保留上一步無重疊的位置。
+        if let opponents, opponents.contains(where: { opponent in
+            let overlap = opponent.intersection(playerBounds)
+            return !overlap.isNull && overlap.width > 0.000001 && overlap.height > 0.000001
+        }) {
+            position = CGPoint(x: old.midX, y: old.midY)
+            verticalSpeed = 0
+            isBlocked = true
+            grounded = false
+            speedSupport = false
+            touchedSpeed = false
         }
         updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed)
         if isPractice { followPracticePlayer() }
@@ -410,6 +454,14 @@ struct RunSimulation {
             checkpointSpeed = verticalSpeed
             checkpointGrounded = grounded
         }
-        if contacts.contains(where: { $0.kind == .finish }) { status = .won }
+        let finishContacts = contacts.filter { $0.kind == .finish }
+        if !finishContacts.isEmpty {
+            status = .won
+            if opponents != nil {
+                finishFraction = finishContacts.map {
+                    Self.entryFraction(from: old, to: playerBounds, into: $0.bounds(inMapHeight: level.canvasHeight))
+                }.min()
+            }
+        }
     }
 }

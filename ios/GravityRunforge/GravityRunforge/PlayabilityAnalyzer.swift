@@ -76,11 +76,12 @@ struct PlayabilityAnalyzer {
     }
 
     static func firstPlayableMap(in candidates: [LevelDocument], viewportRatio: CGFloat,
-                                 bundledMapID: UUID?) -> LevelDocument? {
+                                 bundledMapID: UUID?,
+                                 accepts: (LevelDocument) -> Bool = { _ in true }) -> LevelDocument? {
         guard viewportRatio.isFinite, viewportRatio > 0 else { return nil }
         for map in candidates {
             guard !Task.isCancelled else { return nil }
-            if analyzeForPlay(map, viewportWidth: viewportRatio * map.canvasHeight,
+            if accepts(map), analyzeForPlay(map, viewportWidth: viewportRatio * map.canvasHeight,
                               bundledMapID: bundledMapID).verdict == .playable {
                 return map
             }

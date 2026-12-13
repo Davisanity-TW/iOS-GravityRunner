@@ -65,7 +65,9 @@ private struct StartScreenView: View {
                         menuLabel("Single Run")
                     }
 
-                    Button(action: {}) {
+                    NavigationLink {
+                        MultiplayerMenuView()
+                    } label: {
                         menuLabel("Multi Run")
                     }
 
@@ -283,7 +285,8 @@ private struct ScreenImage<Overlay: View>: View {
     }
 }
 
-private struct RandomRunView: View {
+struct RandomRunView: View {
+    var localPlayerCount: Int? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var selectedMap: LevelDocument?
     @State private var finished = false
@@ -295,13 +298,17 @@ private struct RandomRunView: View {
             let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
             let ratio = height > 0 ? width / height : 0
             if let selectedMap {
-                GameView(level: selectedMap, showsMapName: true)
+                if let localPlayerCount {
+                    LocalRaceView(level: selectedMap, playerCount: localPlayerCount)
+                } else {
+                    GameView(level: selectedMap, showsMapName: true)
+                }
             } else {
                 ZStack(alignment: .topLeading) {
                     Color(red: 0.02, green: 0.05, blue: 0.09).ignoresSafeArea()
                     VStack(spacing: 8) {
                         if finished {
-                            Text("目前沒有已通過驗證的地圖")
+                            Text(localPlayerCount == nil ? "目前沒有已通過驗證的地圖" : "目前沒有適合所選人數的可玩地圖")
                                 .font(.headline)
                             if let notice { Text(notice).font(.caption) }
                         } else {
@@ -317,7 +324,7 @@ private struct RandomRunView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            // 讀取期間仍允許返回首頁並取消分析。
+            // 讀取期間可返回並取消分析。
             if selectedMap == nil {
                 BackButton { dismiss() }
                     .foregroundStyle(.white)
@@ -332,9 +339,13 @@ private struct RandomRunView: View {
         finished = false
         let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
         // 先洗牌再驗證；第一張通過的地圖在所有可玩候選中等機會被選中。
+        let playerCount = localPlayerCount
         let worker = Task.detached(priority: .userInitiated) {
             PlayabilityAnalyzer.firstPlayableMap(in: maps.shuffled(), viewportRatio: viewportRatio,
-                                                 bundledMapID: bundledMapID)
+                                                 bundledMapID: bundledMapID) { map in
+                guard let playerCount else { return true }
+                return LocalRace.starts(in: map, playerCount: playerCount) != nil
+            }
         }
         let map = await withTaskCancellationHandler {
             await worker.value
