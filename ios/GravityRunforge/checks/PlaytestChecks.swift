@@ -167,6 +167,31 @@ import CoreGraphics
         rejects("全部損壞不能覆寫") { try fresh.save([map]) }
         print("PASS: 遷移、三版備份、重開載入、損壞復原與拒絕覆寫")
 
+        let capacityDirectory = dir.appendingPathComponent("capacity")
+        let capacityStore = LocalMapStore(directory: capacityDirectory, defaults: defaults)
+        let maps = (0...10).map { index in
+            LevelDocument(name: "地圖 \(index + 1)", objects: map.objects, mapSize: map.mapSize,
+                          canvasHeight: map.canvasHeight, updatedAt: Date(timeIntervalSince1970: Double(index)))
+        }
+        let fullLibrary = Array(maps.prefix(10))
+        try capacityStore.save(fullLibrary)
+        let primaryFile = capacityDirectory.appendingPathComponent("maps.json")
+        let fullData = try Data(contentsOf: primaryFile)
+        rejects("第 11 張不得覆寫地圖庫") { try capacityStore.save(maps) }
+        require(try Data(contentsOf: primaryFile) == fullData, "超過上限時必須保留原存檔")
+
+        var editedLibrary = fullLibrary
+        editedLibrary[0].name = "更新後的地圖"
+        editedLibrary[0].objects[0].position.x += 40
+        editedLibrary[0].updatedAt = Date(timeIntervalSince1970: 100)
+        try capacityStore.save(editedLibrary)
+        let reopenedLibrary = try LocalMapStore(directory: capacityDirectory, defaults: defaults).load()
+        require(Set(reopenedLibrary.map(\.id)) == Set(editedLibrary.map(\.id)), "更新既有地圖不可影響其餘九張")
+        require(reopenedLibrary[0].name == editedLibrary[0].name &&
+                reopenedLibrary[0].updatedAt == editedLibrary[0].updatedAt &&
+                reopenedLibrary[0].objects == editedLibrary[0].objects, "重開後復原名稱、更新時間及實際編輯內容")
+        print("PASS: 地圖庫上限、既有地圖在滿額時可更新、重開復原")
+
         var run = try RunSimulation(level: map)
         let start = run.position
         run.step(1.0 / 120)
