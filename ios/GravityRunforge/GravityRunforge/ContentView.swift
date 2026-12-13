@@ -964,8 +964,28 @@ extension EditorObjectKind {
         case .speed: .green
         case .spawn: .blue
         // 取自既有光束素材的高彩度區域。
-        case .finish: Color(.sRGB, red: 0, green: 224.0 / 255, blue: 40.0 / 255, opacity: 0.6)
-        case .checkpoint: Color(.sRGB, red: 0, green: 216.0 / 255, blue: 248.0 / 255, opacity: 0.6)
+        case .finish: Color(.sRGB, red: 0, green: 224.0 / 255, blue: 40.0 / 255, opacity: Self.beamOpacity)
+        case .checkpoint: Color(.sRGB, red: 0, green: 216.0 / 255, blue: 248.0 / 255, opacity: Self.beamOpacity)
+        }
+    }
+
+    private static let beamOpacity = 0.8
+
+    // 僅縮窄畫出的光束，保留原本的選取與觸發範圍。
+    func beamStripes(in bounds: CGRect) -> [(rect: CGRect, color: Color)] {
+        let rim = bounds.width * 0.05
+        let core = bounds.width * 0.10
+        let x = bounds.midX - rim - core / 2
+        return [
+            (CGRect(x: x, y: bounds.minY, width: rim, height: bounds.height), color),
+            (CGRect(x: x + rim, y: bounds.minY, width: core, height: bounds.height), .white.opacity(Self.beamOpacity)),
+            (CGRect(x: x + rim + core, y: bounds.minY, width: rim, height: bounds.height), color)
+        ]
+    }
+
+    func drawBeam(in bounds: CGRect, context: GraphicsContext) {
+        for stripe in beamStripes(in: bounds) {
+            context.fill(Path(stripe.rect), with: .color(stripe.color))
         }
     }
 
@@ -1327,7 +1347,9 @@ private struct EditorObjectHandle: View {
         Button(action: onSelect) {
             ZStack {
                 if object.isFullHeightMarker {
-                    Rectangle().fill(object.kind.color)
+                    Canvas { context, size in
+                        object.kind.drawBeam(in: CGRect(origin: .zero, size: size), context: context)
+                    }
                 } else {
                     object.kind.editorImage
                         .resizable()

@@ -58,20 +58,32 @@ final class GameScene: SKScene {
         guard let run else { return }
         physicsWorld.gravity = .zero
         for object in run.level.objects where object.kind != .spawn {
-            let sprite: SKSpriteNode
-            if object.isFullHeightMarker {
-                let tint = UIColor(object.kind.color)
-                sprite = SKSpriteNode(color: tint.withAlphaComponent(1), size: .zero)
-                sprite.alpha = tint.cgColor.alpha
-                // 光束疊在角色前方，保留穿越時的角色輪廓。
-                sprite.zPosition = 11
-            } else if let image = connectedEditorTiles[object.kind.assetName] {
-                sprite = SKSpriteNode(texture: SKTexture(image: image))
-            } else { sprite = SKSpriteNode(imageNamed: object.kind.assetName) }
             let bounds = object.bounds(inMapHeight: run.level.canvasHeight)
-            sprite.size = bounds.size
-            sprite.position = CGPoint(x: bounds.midX, y: run.level.canvasHeight - bounds.midY)
-            addChild(sprite)
+            let center = CGPoint(x: bounds.midX, y: run.level.canvasHeight - bounds.midY)
+            if object.isFullHeightMarker {
+                let beam = SKNode()
+                beam.position = center
+                // 光束疊在角色前方，保留穿越時的角色輪廓。
+                beam.zPosition = 11
+                let localBounds = CGRect(x: -bounds.width / 2, y: -bounds.height / 2,
+                                         width: bounds.width, height: bounds.height)
+                for stripe in object.kind.beamStripes(in: localBounds) {
+                    let tint = UIColor(stripe.color)
+                    let sprite = SKSpriteNode(color: tint.withAlphaComponent(1), size: stripe.rect.size)
+                    sprite.alpha = tint.cgColor.alpha
+                    sprite.position = CGPoint(x: stripe.rect.midX, y: stripe.rect.midY)
+                    beam.addChild(sprite)
+                }
+                addChild(beam)
+            } else {
+                let sprite: SKSpriteNode
+                if let image = connectedEditorTiles[object.kind.assetName] {
+                    sprite = SKSpriteNode(texture: SKTexture(image: image))
+                } else { sprite = SKSpriteNode(imageNamed: object.kind.assetName) }
+                sprite.size = bounds.size
+                sprite.position = center
+                addChild(sprite)
+            }
         }
         runnerSprite.anchorPoint = CGPoint(x: 0.5, y: 0)
         runnerSprite.position.y = -RunSimulation.radius

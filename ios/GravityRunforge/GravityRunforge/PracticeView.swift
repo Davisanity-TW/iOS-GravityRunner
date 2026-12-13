@@ -322,7 +322,7 @@ private struct PracticePreview: View {
                 let bounds = object.bounds(inMapHeight: level.canvasHeight)
                 guard visible.intersects(bounds) else { continue }
                 if object.isFullHeightMarker {
-                    drawing.fill(Path(bounds), with: .color(object.kind.color))
+                    object.kind.drawBeam(in: bounds, context: drawing)
                 } else {
                     drawing.draw(object.kind.editorImage, in: bounds)
                 }
