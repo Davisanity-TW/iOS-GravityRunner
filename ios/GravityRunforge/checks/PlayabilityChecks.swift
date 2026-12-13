@@ -41,6 +41,21 @@ import CoreGraphics
         let sampleRules = PlayabilityAnalyzer.analyze(level: sampleLevel, viewportWidth: 874,
                                                      requiresStartRunway: true, startingWitnesses: sampleWitnesses)
         precondition(sampleRules.verdict == .playable, sampleRules.reason)
+        let ratio = 874 / sampleLevel.canvasHeight
+        var missingFinish = sampleLevel
+        missingFinish.objects.removeAll { $0.kind == .finish }
+        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [missingFinish, sampleLevel], viewportRatio: ratio,
+                                                          bundledMapID: sampleLevel.id)?.id == sampleLevel.id,
+                     "正式遊戲跳過不可玩的地圖，採用後續已驗證地圖")
+        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [fork, sampleLevel], viewportRatio: ratio,
+                                                          bundledMapID: sampleLevel.id)?.id == fork.id,
+                     "已存地圖先抽中且通過分析時，不應被內建地圖取代")
+        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [missingFinish], viewportRatio: ratio,
+                                                          bundledMapID: nil) == nil,
+                     "沒有符合條件的地圖時不能開局")
+        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [sampleLevel], viewportRatio: 0,
+                                                          bundledMapID: sampleLevel.id) == nil,
+                     "視窗尚未量測時不能確認候選地圖")
         let sections = RunSimulation.verifiedPracticeSections(level: sampleLevel, viewportWidth: 874,
                                                       witnesses: sampleWitnesses.map { ($0.flipTicks, $0.finishTick) },
                                                       isCancelled: { false })

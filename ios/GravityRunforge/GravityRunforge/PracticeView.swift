@@ -167,47 +167,17 @@ struct PracticeView: View {
 
         let requestID = UUID()
         scanID = requestID
-        storageError = nil
-        var candidates: [LevelDocument] = []
-        var bundledMapID: UUID?
-        do {
-            let store = LocalMapStore.shared
-            candidates = try store.load()
-            storageError = store.recoveryNotice
-        } catch {
-            storageError = "無法讀取本機地圖。\(error.localizedDescription)"
-        }
-        do {
-            let sample = try LevelDocument.sampleLevel()
-            // 同一識別碼只顯示一次，保留已隨 App 發布的原始幾何。
-            candidates.removeAll { $0.id == sample.id }
-            candidates.insert(sample, at: 0)
-            bundledMapID = sample.id
-        } catch {
-            if storageError == nil { storageError = "無法讀取內建地圖。\(error.localizedDescription)" }
-        }
+        let (candidates, bundledMapID, notice) = LocalMapStore.shared.playCandidates()
+        storageError = notice
 
         for map in candidates {
             guard scanID == requestID, !Task.isCancelled else { return }
             guard !checkedMapIDs.contains(map.id) else { continue }
 
-            let hints = map.id == bundledMapID ? PlayabilityAnalyzer.bundledSampleWitnesses : []
             let worker = Task.detached(priority: .utility) {
                 let viewportWidth = viewportRatio * map.canvasHeight
-                // 先縮小搜尋前緣，降低長地圖用完搜尋圖記憶體的機率。兩階段都必須重播兩條路線。
-                let compactLimits = PlayabilityAnalyzer.Limits.forMap(map, compact: true)
-                let scanStarted = ProcessInfo.processInfo.systemUptime
-                let compact = PlayabilityAnalyzer.analyze(
-                    level: map, viewportWidth: viewportWidth, limits: compactLimits,
-                    requiresStartRunway: true, startingWitnesses: hints
-                )
-                var expandedLimits = compactLimits
-                expandedLimits.maxFrontier = 256
-                let remaining = max(24, compactLimits.timeLimit) - (ProcessInfo.processInfo.systemUptime - scanStarted)
-                expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
-                let report = compact.verdict == .inconclusive && expandedLimits.timeLimit > 0 && !Task.isCancelled
-                    ? PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true)
-                    : compact
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewportWidth,
+                                                                bundledMapID: bundledMapID)
                 let sections = report.verdict == .playable
                     ? RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
                                                      witnesses: report.witnesses.map { ($0.flipTicks, $0.finishTick) },

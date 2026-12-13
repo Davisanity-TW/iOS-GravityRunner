@@ -67,6 +67,26 @@ final class LocalMapStore {
         return maps
     }
 
+    func playCandidates() -> (maps: [LevelDocument], bundledMapID: UUID?, notice: String?) {
+        var maps: [LevelDocument] = []
+        var notice: String?
+        do {
+            maps = try load()
+            notice = recoveryNotice
+        } catch {
+            notice = "無法讀取本機地圖。\(error.localizedDescription)"
+        }
+        do {
+            let sample = try LevelDocument.sampleLevel()
+            // 同一識別碼保留隨 App 發布的原始幾何和對應的通關見證。
+            maps.removeAll { $0.id == sample.id }
+            maps.insert(sample, at: 0)
+            return (maps, sample.id, notice)
+        } catch {
+            return (maps, nil, notice ?? "無法讀取內建地圖。\(error.localizedDescription)")
+        }
+    }
+
     func loadDraft() throws -> SavedMap? {
         guard FileManager.default.fileExists(atPath: draft.path) else { return nil }
         let map = try JSONDecoder().decode(SavedMap.self, from: Data(contentsOf: draft))

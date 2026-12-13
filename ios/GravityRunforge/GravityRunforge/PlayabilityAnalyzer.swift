@@ -59,6 +59,35 @@ struct PlayabilityAnalyzer {
         return min(level.dimensions.width, max(0, rightmostFinish + 2 * RunSimulation.radius))
     }
 
+    static func analyzeForPlay(_ map: LevelDocument, viewportWidth: CGFloat, bundledMapID: UUID?) -> Report {
+        let hints = map.id == bundledMapID ? bundledSampleWitnesses : []
+        // 先用較小前緣搜尋，未確認時才用剩餘預算擴大搜尋。
+        let compactLimits = Limits.forMap(map, compact: true)
+        let started = ProcessInfo.processInfo.systemUptime
+        let compact = analyze(level: map, viewportWidth: viewportWidth, limits: compactLimits,
+                              requiresStartRunway: true, startingWitnesses: hints)
+        guard compact.verdict == .inconclusive, !Task.isCancelled else { return compact }
+        var expandedLimits = compactLimits
+        expandedLimits.maxFrontier = 256
+        let remaining = max(24, compactLimits.timeLimit) - (ProcessInfo.processInfo.systemUptime - started)
+        expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
+        guard expandedLimits.timeLimit > 0 else { return compact }
+        return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true)
+    }
+
+    static func firstPlayableMap(in candidates: [LevelDocument], viewportRatio: CGFloat,
+                                 bundledMapID: UUID?) -> LevelDocument? {
+        guard viewportRatio.isFinite, viewportRatio > 0 else { return nil }
+        for map in candidates {
+            guard !Task.isCancelled else { return nil }
+            if analyzeForPlay(map, viewportWidth: viewportRatio * map.canvasHeight,
+                              bundledMapID: bundledMapID).verdict == .playable {
+                return map
+            }
+        }
+        return nil
+    }
+
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
                         requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [], isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {

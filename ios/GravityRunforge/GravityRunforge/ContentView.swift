@@ -60,7 +60,7 @@ private struct StartScreenView: View {
 
                 LazyVGrid(columns: columns, spacing: 2) {
                     NavigationLink {
-                        GameView()
+                        RandomRunView()
                     } label: {
                         menuLabel("Single Run")
                     }
@@ -283,13 +283,80 @@ private struct ScreenImage<Overlay: View>: View {
     }
 }
 
+private struct RandomRunView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedMap: LevelDocument?
+    @State private var finished = false
+    @State private var notice: String?
+
+    var body: some View {
+        GeometryReader { screen in
+            let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
+            let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
+            let ratio = height > 0 ? width / height : 0
+            if let selectedMap {
+                GameView(level: selectedMap, showsMapName: true)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    Color(red: 0.02, green: 0.05, blue: 0.09).ignoresSafeArea()
+                    VStack(spacing: 8) {
+                        if finished {
+                            Text("目前沒有已通過驗證的地圖")
+                                .font(.headline)
+                            if let notice { Text(notice).font(.caption) }
+                        } else {
+                            ProgressView("正在抽選可玩的地圖…")
+                                .tint(.cyan)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .foregroundStyle(.white)
+                .task(id: ratio) { await chooseMap(viewportRatio: ratio) }
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            // 讀取期間仍允許返回首頁並取消分析。
+            if selectedMap == nil {
+                BackButton { dismiss() }
+                    .foregroundStyle(.white)
+                    .padding(16)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func chooseMap(viewportRatio: CGFloat) async {
+        guard viewportRatio.isFinite, viewportRatio > 0, !Task.isCancelled else { return }
+        finished = false
+        let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
+        // 先洗牌再驗證；第一張通過的地圖在所有可玩候選中等機會被選中。
+        let worker = Task.detached(priority: .userInitiated) {
+            PlayabilityAnalyzer.firstPlayableMap(in: maps.shuffled(), viewportRatio: viewportRatio,
+                                                 bundledMapID: bundledMapID)
+        }
+        let map = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        notice = storageNotice
+        selectedMap = map
+        finished = true
+    }
+}
+
 struct GameView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("runner.palette") private var palette = RunnerPalette.blue
     @State private var scene: GameScene
+    private let mapName: String?
 
-    init(level: LevelDocument? = nil, isPractice: Bool = false,
-         practiceSection: RunSimulation.PracticeSection? = nil) {
+    init(level: LevelDocument, isPractice: Bool = false,
+         practiceSection: RunSimulation.PracticeSection? = nil, showsMapName: Bool = false) {
+        mapName = showsMapName ? level.name : nil
         _scene = State(initialValue: GameScene(level: level, isPractice: isPractice,
                                               practiceSection: practiceSection))
     }
@@ -309,6 +376,16 @@ struct GameView: View {
 
             HStack {
                 BackButton { dismiss() }
+                if let mapName {
+                    Text(mapName)
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(.white)
+                        .background(.black.opacity(0.65), in: Capsule())
+                        .accessibilityIdentifier("run-map-name")
+                }
                 Spacer()
                 Button("重新開始") { scene.restartFromBeginning() }
                 Button("翻轉／重試") { scene.activate() }
