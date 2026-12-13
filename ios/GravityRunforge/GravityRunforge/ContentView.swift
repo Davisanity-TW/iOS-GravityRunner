@@ -434,12 +434,13 @@ private struct EditorView: View {
                     } label: {
                         Label("重設", systemImage: "arrow.counterclockwise")
                             .font(.caption.bold())
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.12), in: Capsule())
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .buttonStyle(.plain)
                     .fixedSize(horizontal: true, vertical: false)
                     .alert("重設地圖？", isPresented: $showResetConfirmation) {
                         Button("取消", role: .cancel) { }
