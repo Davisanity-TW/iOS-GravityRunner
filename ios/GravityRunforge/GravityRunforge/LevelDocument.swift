@@ -303,19 +303,20 @@ extension LevelDocument {
         return starts
     }
 
-    func supportedStarts(isCancelled: () -> Bool = { false }) throws -> [StartConfiguration] {
+    func runwayStarts(viewportWidth: CGFloat = 850, isCancelled: () -> Bool) throws -> [StartConfiguration] {
+        let candidates = try startConfigurations(isCancelled: isCancelled)
+        return try RunSimulation.safeRunwayStarts(in: self, candidates: candidates, viewportWidth: viewportWidth,
+                                                  isCancelled: isCancelled)
+    }
+
+    static func supportedStarts(from candidates: [StartConfiguration]) -> [StartConfiguration] {
         let diameter = RunSimulation.radius * 2
-        if try objects.contains(where: {
-            if isCancelled() { throw CancellationError() }
-            return $0.kind == .finish && $0.bounds.minX <= diameter
-        }) { return [] }
-        let sorted = try startConfigurations(isCancelled: isCancelled).sorted {
+        let sorted = candidates.sorted {
             $0.position.y == $1.position.y ? $0.gravity > $1.gravity : $0.position.y < $1.position.y
         }
         var starts: [StartConfiguration] = []
         // 同一 X 與等高碰撞盒，依 Y 從上往下挑可得最多互不重疊的起點。
         for start in sorted {
-            if isCancelled() { throw CancellationError() }
             if let previous = starts.last, start.position.y - previous.position.y < diameter {
                 continue
             }
@@ -323,6 +324,39 @@ extension LevelDocument {
             if starts.count == 4 { break }
         }
         return starts
+    }
+
+    static func randomStarts(from candidates: [StartConfiguration], playerCount: Int) -> [StartConfiguration] {
+        guard (1...4).contains(playerCount) else { return [] }
+        if playerCount == 1 { return candidates.randomElement().map { [$0] } ?? [] }
+
+        let sorted = candidates.sorted { $0.position.y < $1.position.y }
+        let diameter = RunSimulation.radius * 2
+        var next = Array(repeating: sorted.count, count: sorted.count)
+        var nextIndex = 0
+        for index in sorted.indices {
+            nextIndex = max(nextIndex, index + 1)
+            while nextIndex < sorted.count && sorted[nextIndex].position.y - sorted[index].position.y < diameter {
+                nextIndex += 1
+            }
+            next[index] = nextIndex
+        }
+
+        // 每次只從還能排下所有剩餘玩家的候選中抽，避免抽到相鄰的起點而讓最後一人無位可站。
+        var capacity = Array(repeating: 0, count: sorted.count + 1)
+        for index in sorted.indices.reversed() {
+            capacity[index] = max(capacity[index + 1], 1 + capacity[next[index]])
+        }
+        guard capacity[0] >= playerCount else { return [] }
+        var starts: [StartConfiguration] = []
+        var firstIndex = 0
+        for remaining in stride(from: playerCount - 1, through: 0, by: -1) {
+            let eligible = (firstIndex..<sorted.count).filter { capacity[next[$0]] >= remaining }
+            guard let index = eligible.randomElement() else { return [] }
+            starts.append(sorted[index])
+            firstIndex = next[index]
+        }
+        return starts.shuffled()
     }
 
     static func playerCapacityLabel(_ capacity: Int) -> String {

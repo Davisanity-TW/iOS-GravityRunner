@@ -192,7 +192,11 @@ struct PracticeView: View {
                                                      witnesses: report.witnesses.map { ($0.flipTicks, $0.finishTick) },
                                                      isCancelled: { Task.isCancelled })
                     : nil
-                let capacity = sections == nil ? nil : (try? map.supportedStarts(isCancelled: { Task.isCancelled }).count)
+                let runway = sections == nil ? [] :
+                    (try? map.runwayStarts(viewportWidth: viewportWidth, isCancelled: { Task.isCancelled })) ?? []
+                let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
+                                                                 report: report)
+                let capacity = sections == nil ? nil : LevelDocument.supportedStarts(from: starts).count
                 return (report.verdict, sections, capacity)
             }
             let (verdict, sections, capacity) = await withTaskCancellationHandler {

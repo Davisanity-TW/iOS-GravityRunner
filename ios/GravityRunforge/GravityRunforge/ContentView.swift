@@ -288,7 +288,7 @@ private struct ScreenImage<Overlay: View>: View {
 struct RandomRunView: View {
     var localPlayerCount: Int? = nil
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedMap: LevelDocument?
+    @State private var selection: (map: LevelDocument, starts: [StartConfiguration])?
     @State private var finished = false
     @State private var notice: String?
 
@@ -297,11 +297,11 @@ struct RandomRunView: View {
             let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
             let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
             let ratio = height > 0 ? width / height : 0
-            if let selectedMap {
-                if let localPlayerCount {
-                    LocalRaceView(level: selectedMap, playerCount: localPlayerCount)
+            if let selection {
+                if localPlayerCount != nil {
+                    LocalRaceView(level: selection.map, starts: selection.starts)
                 } else {
-                    GameView(level: selectedMap, showsMapName: true)
+                    GameView(level: selection.map, showsMapName: true, start: selection.starts.first)
                 }
             } else {
                 ZStack(alignment: .topLeading) {
@@ -325,7 +325,7 @@ struct RandomRunView: View {
         }
         .overlay(alignment: .topLeading) {
             // 讀取期間可返回並取消分析。
-            if selectedMap == nil {
+            if selection == nil {
                 BackButton { dismiss() }
                     .foregroundStyle(.white)
                     .padding(16)
@@ -340,21 +340,29 @@ struct RandomRunView: View {
         let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
         // 先洗牌再驗證；第一張通過的地圖在所有可玩候選中等機會被選中。
         let playerCount = localPlayerCount
-        let worker = Task.detached(priority: .userInitiated) {
-            PlayabilityAnalyzer.firstPlayableMap(in: maps.shuffled(), viewportRatio: viewportRatio,
-                                                 bundledMapID: bundledMapID) { map in
-                guard let playerCount else { return true }
-                return LocalRace.starts(in: map, playerCount: playerCount) != nil
+        let worker = Task.detached(priority: .userInitiated) { () -> (LevelDocument, [StartConfiguration])? in
+            let count = playerCount ?? 1
+            for map in maps.shuffled() {
+                guard !Task.isCancelled else { return nil }
+                let width = viewportRatio * map.canvasHeight
+                guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }),
+                      LevelDocument.supportedStarts(from: runway).count >= count else { continue }
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID)
+                let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: width,
+                                                                  report: report)
+                let starts = LevelDocument.randomStarts(from: verified, playerCount: count)
+                if starts.count == count { return (map, starts) }
             }
+            return nil
         }
-        let map = await withTaskCancellationHandler {
+        let nextSelection = await withTaskCancellationHandler {
             await worker.value
         } onCancel: {
             worker.cancel()
         }
         guard !Task.isCancelled else { return }
         notice = storageNotice
-        selectedMap = map
+        selection = nextSelection
         finished = true
     }
 }
@@ -366,10 +374,11 @@ struct GameView: View {
     private let mapName: String?
 
     init(level: LevelDocument, isPractice: Bool = false,
-         practiceSection: RunSimulation.PracticeSection? = nil, showsMapName: Bool = false) {
+         practiceSection: RunSimulation.PracticeSection? = nil, showsMapName: Bool = false,
+         start: StartConfiguration? = nil) {
         mapName = showsMapName ? level.name : nil
         _scene = State(initialValue: GameScene(level: level, isPractice: isPractice,
-                                              practiceSection: practiceSection))
+                                              practiceSection: practiceSection, start: start))
     }
 
     var body: some View {
@@ -421,13 +430,14 @@ private struct EditorView: View {
     @State private var storageReady = false
     @State private var editorError: String?
     @State private var playtestMap: SavedMap?
-    @State private var analysisTask: Task<PlayabilityAnalyzer.Report, Never>?
+    @State private var analysisTask: Task<(PlayabilityAnalyzer.Report, Int?), Never>?
     @State private var analysisMessage: String?
     @State private var analysisTarget: LevelDocument.DiagnosticTarget?
     @State private var analysisFocus: CGPoint?
     @State private var displayedStart: CGPoint?
     @State private var startTask: Task<(CGPoint?, Int)?, Never>?
     @State private var playerCapacity: Int?
+    @State private var verifiedPlayerCapacity: Int?
     @State private var gameViewportSize: CGSize = .zero
     @State private var currentMapID: UUID?
     @State private var unnamedMapID = UUID()
@@ -629,8 +639,10 @@ private struct EditorView: View {
                                     }
                                 }
                         }
-                        if let playerCapacity {
-                            Text(LevelDocument.playerCapacityLabel(playerCapacity))
+                        let capacityLabel = verifiedPlayerCapacity.map { LevelDocument.playerCapacityLabel($0) }
+                            ?? playerCapacity.map { "起跑緩衝可容納 \($0) 人" }
+                        if let capacityLabel {
+                            Text(capacityLabel)
                                 .font(.caption.bold())
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
@@ -803,6 +815,7 @@ private struct EditorView: View {
                 analysisTask?.cancel()
                 analysisTask = nil
                 analysisMessage = nil
+                verifiedPlayerCapacity = nil
             }
         }
         .background(Color.black)
@@ -954,10 +967,12 @@ private struct EditorView: View {
         startTask?.cancel()
         displayedStart = nil
         playerCapacity = nil
+        verifiedPlayerCapacity = nil
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         let task = Task.detached(priority: .utility) { () -> (CGPoint?, Int)? in
-            guard let starts = try? map.supportedStarts(isCancelled: { Task.isCancelled }) else { return nil }
-            return (try? map.startPosition(isCancelled: { Task.isCancelled }), starts.count)
+            guard let starts = try? map.runwayStarts(isCancelled: { Task.isCancelled }) else { return nil }
+            return (try? map.startPosition(isCancelled: { Task.isCancelled }),
+                    LevelDocument.supportedStarts(from: starts).count)
         }
         startTask = task
         Task { @MainActor in
@@ -973,12 +988,18 @@ private struct EditorView: View {
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
         let task = Task.detached(priority: .userInitiated) {
-            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .forMap(map),
-                                        requiresStartRunway: true) { Task.isCancelled }
+            let report = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .forMap(map),
+                                                      requiresStartRunway: true) { Task.isCancelled }
+            guard report.verdict == .playable,
+                  let runway = try? map.runwayStarts(viewportWidth: viewportWidth, isCancelled: { Task.isCancelled })
+            else { return (report, Optional<Int>.none) }
+            let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
+                                                             report: report)
+            return (report, LevelDocument.supportedStarts(from: starts).count)
         }
         analysisTask = task
         Task { @MainActor in
-            let report = await task.value
+            let (report, capacity) = await task.value
             guard !task.isCancelled else { return }
             analysisTask = nil
             guard objects == map.objects, mapHeight == map.canvasHeight, mapSizeOption == map.mapSize,
@@ -994,6 +1015,7 @@ private struct EditorView: View {
             case .unplayable: title = "不可玩。"
             case .inconclusive: title = "尚未確認可玩性；仍可使用試玩自行測試。"
             }
+            verifiedPlayerCapacity = capacity
             analysisTarget = report.diagnosticTarget
             analysisMessage = "\(title)\n\(report.reason)\n檢查視窗寬度：\(Int(viewportWidth)) 點；更換裝置或視窗後需重新檢查。"
         }

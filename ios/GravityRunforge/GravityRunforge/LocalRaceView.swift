@@ -62,10 +62,10 @@ struct LocalRaceView: View {
     let level: LevelDocument
     let playerCount: Int
 
-    init(level: LevelDocument, playerCount: Int) {
+    init(level: LevelDocument, starts: [StartConfiguration]) {
         self.level = level
-        self.playerCount = playerCount
-        _scene = State(initialValue: (try? LocalRace(level: level, playerCount: playerCount)).map(LocalRaceScene.init))
+        self.playerCount = starts.count
+        _scene = State(initialValue: (try? LocalRace(level: level, starts: starts)).map(LocalRaceScene.init))
     }
 
     var body: some View {

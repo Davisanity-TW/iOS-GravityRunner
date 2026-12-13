@@ -75,6 +75,25 @@ struct PlayabilityAnalyzer {
         return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true)
     }
 
+    static func verifiedStarts(in map: LevelDocument, runway: [StartConfiguration], viewportWidth: CGFloat,
+                               report: Report) -> [StartConfiguration] {
+        guard report.verdict == .playable, let primary = runway.first,
+              primary == (try? map.startConfiguration(isCancelled: { Task.isCancelled })) else { return [] }
+        // 地圖仍須從預設起點證明有兩條分路。額外起點各自證明至少能通關一次。
+        var verified = [primary]
+        var limits = Limits.forMap(map, compact: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + limits.timeLimit
+        for (index, alternative) in runway.dropFirst().enumerated() {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0, !Task.isCancelled else { break }
+            limits.timeLimit = remaining / Double(runway.count - index - 1)
+            let alternateReport = analyze(level: map, viewportWidth: viewportWidth, limits: limits,
+                                          startingWitnesses: report.witnesses, continuingFrom: alternative)
+            if alternateReport.verdict == .playable { verified.append(alternative) }
+        }
+        return verified
+    }
+
     static func firstPlayableMap(in candidates: [LevelDocument], viewportRatio: CGFloat,
                                  bundledMapID: UUID?,
                                  accepts: (LevelDocument) -> Bool = { _ in true }) -> LevelDocument? {
@@ -91,7 +110,8 @@ struct PlayabilityAnalyzer {
 
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
-                        requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [], isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+                        requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [],
+                        continuingFrom start: StartConfiguration? = nil, isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -130,7 +150,7 @@ struct PlayabilityAnalyzer {
 
         var initial: RunSimulation
         do {
-            initial = try RunSimulation(level: level, isCancelled: { interruption() != nil })
+            initial = try RunSimulation(level: level, start: start, isCancelled: { interruption() != nil })
         } catch {
             if let stopped = interruption() { return stopped }
             return Report(.unplayable, error.localizedDescription,
@@ -140,11 +160,11 @@ struct PlayabilityAnalyzer {
 
         if requiresStartRunway {
             var runway = initial
-            while runway.position.x - initial.position.x < 200 && runway.status == .running {
+            while runway.position.x - initial.position.x < RunSimulation.startRunwayDistance && runway.status == .running {
                 guard takeStep() else { return stoppedReport! }
                 runway.step(RunSimulation.tick)
             }
-            if runway.status == .dead || runway.position.x - initial.position.x < 200 {
+            if runway.status == .dead || runway.position.x - initial.position.x < RunSimulation.startRunwayDistance {
                 return Report(.unplayable, "起跑後不翻轉須能安全前進 200 點，目前未達起跑緩衝要求。",
                               diagnosticTarget: .start, transitions: transitions)
             }
@@ -182,6 +202,9 @@ struct PlayabilityAnalyzer {
             guard let replayed = replay(witness, initial: initial, slices: slices, supports: supports,
                                         takeStep: { replayHasBudget() && takeStep() }), !shouldStop() else { return nil }
             sawWin = true
+            if start != nil {
+                return report(.playable, "已重播確認能從此起點抵達終點。", witnesses: [witness])
+            }
             if singleFloor {
                 return report(.unplayable, "只有一條實際地形路線：連續貼底地板，且已重播確認可通關。",
                               witnesses: [witness])

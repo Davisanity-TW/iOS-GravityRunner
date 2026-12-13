@@ -17,16 +17,9 @@ struct LocalRace {
     private var countdownLeft: TimeInterval = 3
     private var accumulatedTime: TimeInterval = 0
 
-    static func starts(in level: LevelDocument, playerCount: Int) -> [StartConfiguration]? {
-        guard (2...4).contains(playerCount) else { return nil }
-        guard let positions = try? level.supportedStarts(isCancelled: { Task.isCancelled }),
-              positions.count >= playerCount else { return nil }
-        return Array(positions.prefix(playerCount))
-    }
-
-    init(level: LevelDocument, playerCount: Int) throws {
+    init(level: LevelDocument, starts: [StartConfiguration]) throws {
         try level.validateForPlay()
-        guard let starts = Self.starts(in: level, playerCount: playerCount) else {
+        guard (2...4).contains(starts.count) else {
             throw LevelError.invalid("這張地圖沒有足夠的起跑位置。")
         }
         var raceLevel = level

@@ -12,6 +12,7 @@ struct RunSimulation {
     static let gravityAcceleration: CGFloat = 1000
     static let speedHalfLife: CGFloat = 0.5
     static let tick: TimeInterval = 1.0 / 120
+    static let startRunwayDistance: CGFloat = 200
     struct PracticeSection: Identifiable, Sendable {
         let id: UUID
         let markerX: CGFloat
@@ -78,8 +79,9 @@ struct RunSimulation {
     var visibleLeft: CGFloat { worldProgress }
 
     init(level: LevelDocument, isPractice: Bool = false, section: PracticeSection? = nil,
-         raceStart: StartConfiguration? = nil, isCancelled: () -> Bool = { false }) throws {
-        let start = try raceStart ?? level.validatedStartConfiguration(isCancelled: isCancelled)
+         start singleStart: StartConfiguration? = nil, raceStart: StartConfiguration? = nil,
+         isCancelled: () -> Bool = { false }) throws {
+        let start = try raceStart ?? singleStart ?? level.validatedStartConfiguration(isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
         solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
@@ -103,16 +105,39 @@ struct RunSimulation {
         }
     }
 
+    static func safeRunwayStarts(in level: LevelDocument, candidates: [StartConfiguration],
+                                 viewportWidth: CGFloat, isCancelled: () -> Bool) throws -> [StartConfiguration] {
+        guard let first = candidates.first else { return [] }
+        var initial = try RunSimulation(level: level, start: first, isCancelled: isCancelled)
+        initial.setViewportWidth(viewportWidth)
+        // 讓每個候選共用同一份碰撞索引，再以實際遊戲物理測量起跑緩衝。
+        return try candidates.filter { start in
+            var run = initial
+            run.checkpoint = start.position
+            run.checkpointGravity = start.gravity
+            run.restart()
+            while run.position.x - start.position.x < Self.startRunwayDistance && run.status == .running {
+                if isCancelled() { throw CancellationError() }
+                run.step(Self.tick)
+            }
+            return run.status != .dead && run.position.x - start.position.x >= Self.startRunwayDistance
+        }
+    }
+
     private static func indexSolids(_ level: LevelDocument, isCancelled: () -> Bool) throws -> [[Solid]] {
-        var buckets = Array(repeating: [Solid](),
-                            count: Int(level.dimensions.width / solidBucketWidth) + 1)
+        let mapWidth = level.dimensions.width
+        var buckets = Array(repeating: [Solid](), count: Int(mapWidth / solidBucketWidth) + 1)
         // 依步首左緣查表，包含整個角色寬度、一步最大位移及邊界誤差。
         let reach = radius * 2 + maximumSpeed * tick + 1
         for object in level.objects where object.kind.isSolid {
             if isCancelled() { throw CancellationError() }
             let bounds = object.bounds
-            let first = Int(max(0, bounds.minX - reach) / solidBucketWidth)
-            let last = min(buckets.count - 1, Int(max(0, bounds.maxX + 1) / solidBucketWidth))
+            // 編輯中的地圖可暫時含有界外物件，物理索引只涵蓋地圖內的部分。
+            let left = max(0, bounds.minX - reach)
+            let right = min(mapWidth, bounds.maxX + 1)
+            guard left <= right else { continue }
+            let first = Int(left / solidBucketWidth)
+            let last = Int(right / solidBucketWidth)
             for bucket in first...last {
                 buckets[bucket].append(Solid(bounds: bounds, boostsSpeed: object.kind == .speed))
             }
