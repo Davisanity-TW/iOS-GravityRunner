@@ -10,6 +10,7 @@ import CoreGraphics
         try checkAvoidedSupport()
         try checkSameSupports()
         try checkLongLevels()
+        try checkLongLevelWithLateFlip()
         try checkNontransitiveWinners()
         try checkBudgets()
         try checkFatalEmptyGaps()
@@ -121,6 +122,21 @@ import CoreGraphics
             print("\(Int(width)) 走廊：\(report.witnesses.map(\.finishTick)) ticks，\(report.transitions) 步，"
                   + "峰值 \(report.peakFrontier)，\(ProcessInfo.processInfo.systemUptime - bothStart) 秒")
         }
+    }
+
+    private static func checkLongLevelWithLateFlip() throws {
+        let floor = (0..<60).map { tile(.hazard, 100 + CGFloat($0) * 200, 700, 200) }
+        let ceiling = (0..<60).map { tile(.hazard, 100 + CGFloat($0) * 200, 100, 200) }
+        // 從起點翻轉會卡在天花板的障礙前；要從另一側過關必須延後翻轉。
+        let obstacle = tile(.hazard, 250, 225, 100)
+        let finish = tile(.finish, 11880, 400, 800)
+        let level = LevelDocument(name: "延後翻轉的長地圖", objects: floor + ceiling + [obstacle, finish],
+                                  mapSize: .large, canvasHeight: 800)
+        let report = PlayabilityAnalyzer.analyze(level: level, viewportWidth: viewport,
+                                                limits: .init(maxFrontier: 48, timeLimit: 12),
+                                                requiresStartRunway: true)
+        _ = try pair(level, report)
+        expect(report.witnesses.contains { !$0.flipTicks.isEmpty }, "直走之外應能找出不同地形路線")
     }
 
     private static func checkNontransitiveWinners() throws {

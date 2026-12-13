@@ -20,6 +20,9 @@ struct RunSimulation {
 
     let level: LevelDocument
     private let isPractice: Bool
+    private let solidBuckets: [[EditorObject]]
+    private let markers: [EditorObject]
+    private static let solidBucketWidth: CGFloat = 160
     private var practiceStart: ForwardState?
     private(set) var position: CGPoint
     private(set) var worldProgress: CGFloat
@@ -74,6 +77,8 @@ struct RunSimulation {
         let start = try level.validatedStartConfiguration(isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
+        solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
+        markers = level.objects.filter { $0.kind.isMarker }
         position = start.position
         gravity = start.gravity
         worldProgress = 0
@@ -88,6 +93,23 @@ struct RunSimulation {
             practiceStart = section?.state ?? forwardState
             restart()
         }
+    }
+
+    private static func indexSolids(_ level: LevelDocument, isCancelled: () -> Bool) throws -> [[EditorObject]] {
+        var buckets = Array(repeating: [EditorObject](),
+                            count: Int(level.dimensions.width / solidBucketWidth) + 1)
+        // 依步首左緣查表，包含整個角色寬度、一步最大位移及邊界誤差。
+        let reach = radius * 2 + maximumSpeed * tick + 1
+        for object in level.objects where object.kind.isSolid {
+            if isCancelled() { throw CancellationError() }
+            let bounds = object.bounds
+            let first = Int(max(0, bounds.minX - reach) / solidBucketWidth)
+            let last = min(buckets.count - 1, Int(max(0, bounds.maxX + 1) / solidBucketWidth))
+            for bucket in first...last {
+                buckets[bucket].append(object)
+            }
+        }
+        return buckets
     }
 
     static func verifiedPracticeSections(level: LevelDocument, viewportWidth: CGFloat,
@@ -261,7 +283,8 @@ struct RunSimulation {
         isBlocked = false
         verticalSpeed += gravity * Self.gravityAcceleration * dt
         let verticalDistance = verticalSpeed * dt
-        let solids = level.objects.filter { $0.kind.isSolid }
+        let bucket = min(solidBuckets.count - 1, Int(max(0, old.minX) / Self.solidBucketWidth))
+        let solids = solidBuckets[bucket]
         let downward = gravity > 0
         let supportPlane = downward ? old.maxY : old.minY
         func samePlane(_ first: CGFloat, _ second: CGFloat) -> Bool {
@@ -379,9 +402,7 @@ struct RunSimulation {
               playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
             status = .dead; return
         }
-        let contacts = level.objects.filter {
-            $0.kind.isMarker && $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds)
-        }
+        let contacts = markers.filter { $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds) }
         for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
             visited.insert(object.id)
             checkpoint = position

@@ -132,10 +132,12 @@ struct PlayabilityAnalyzer {
         initialRoute.record(initialContact)
         var sawWin = false
 
-        func accept(_ witness: Witness, route: Route? = nil) -> Report? {
+        func accept(_ witness: Witness, route: Route? = nil,
+                    replayHasBudget: () -> Bool = { true }, localTimeExpired: () -> Bool = { false }) -> Report? {
+            func shouldStop() -> Bool { interruption() != nil || localTimeExpired() }
             if let route, winners.contains(where: { $0.route == route }) { return nil }
             guard let replayed = replay(witness, initial: initial, slices: slices, supports: supports,
-                                        takeStep: takeStep), interruption() == nil else { return nil }
+                                        takeStep: { replayHasBudget() && takeStep() }), !shouldStop() else { return nil }
             sawWin = true
             if singleFloor {
                 return report(.unplayable, "只有一條實際地形路線：連續貼底地板，且已重播確認可通關。",
@@ -143,13 +145,13 @@ struct PlayabilityAnalyzer {
             }
             // 分路距離不具傳遞性，必須與所有不同地形見證比較。
             for earlier in winners {
-                if distinct(earlier.route, replayed, supports: supports, shouldStop: { interruption() != nil }) {
-                    guard interruption() == nil else { return nil }
+                if distinct(earlier.route, replayed, supports: supports, shouldStop: shouldStop) {
+                    guard !shouldStop() else { return nil }
                     return report(.playable, "已重播驗證兩條通關路線經過不同的地形支撐或通道。",
                                   witnesses: [earlier.witness, witness])
                 }
             }
-            guard interruption() == nil else { return nil }
+            guard !shouldStop() else { return nil }
             if !winners.contains(where: { $0.route == replayed }) {
                 guard winners.count < 64 else {
                     return report(.inconclusive, "已達通關地形見證上限，尚未確認兩條分路。")
@@ -208,6 +210,22 @@ struct PlayabilityAnalyzer {
                 peakFrontier = proofPeak
                 return report(.unplayable, "已完整枚舉可達狀態，沒有路線能抵達終點。")
             }
+        }
+
+        // 長地圖先找可重播的見證，只保留目前搜尋層和翻轉歷史。
+        if level.mapSize != .xs && limits.maxFrontier >= 40 &&
+            limits.maxTransitions - transitions >= tickLimit * 80 {
+            let searchDeadline = started + limits.timeLimit * 0.85
+            let searchStepLimit = transitions + (limits.maxTransitions - transitions) / 2
+            func searchTimeExpired() -> Bool { ProcessInfo.processInfo.systemUptime >= searchDeadline }
+            func searchHasBudget() -> Bool { transitions < searchStepLimit && !searchTimeExpired() }
+            if let result = findLongMapWitnesses(initial, tickLimit: tickLimit,
+                                                 canStep: { searchHasBudget() && takeStep() },
+                                                 accept: { accept($0, replayHasBudget: searchHasBudget,
+                                                                  localTimeExpired: searchTimeExpired) }) {
+                return result
+            }
+            if let stopped = interruption() { return stopped }
         }
 
         var graph = SearchGraph(transitionLimit: limits.maxTransitions)
@@ -300,6 +318,74 @@ struct PlayabilityAnalyzer {
         }
         return report(.inconclusive, "尚未證明有兩條不同地形路線可通關，也無法排除其他路線。")
     }
+    private struct WitnessCandidate {
+        var run: RunSimulation
+        var flips: [Int] = []
+
+        var rank: CGFloat { run.position.x + (run.position.x - run.worldProgress) * 0.2 }
+    }
+
+    // 量化只用來保留不同飛行狀態，不會改動模擬值或用於判定死路。
+    private struct WitnessBucket: Hashable {
+        let x, y, verticalSpeed, cameraMargin, bonus, gravity: Int
+        let grounded, blocked: Bool
+
+        init(_ state: RunSimulation.ForwardState) {
+            x = Int(state.position.x / 12)
+            y = Int(state.position.y / 12)
+            verticalSpeed = Int(state.verticalSpeed / 60)
+            cameraMargin = Int((state.position.x - state.worldProgress) / 48)
+            bonus = Int(state.bonusSpeed / 30)
+            gravity = Int(state.gravity)
+            grounded = state.grounded
+            blocked = state.isBlocked
+        }
+    }
+
+    private static func findLongMapWitnesses(_ initial: RunSimulation, tickLimit: Int,
+                                            canStep: () -> Bool,
+                                            accept: (Witness) -> Report?) -> Report? {
+        let frontierLimit = 40
+        let flipInterval = 8
+        let finishLimit = 25
+        var frontier = [WitnessCandidate(run: initial)]
+        var finishCount = 0
+        for tick in 0..<tickLimit {
+            var next = [WitnessCandidate]()
+            for parent in frontier {
+                // 固定時間間隔取樣；側撞時仍允許每步翻轉。
+                let canFlip = parent.run.grounded && (parent.run.isBlocked || tick.isMultiple(of: flipInterval))
+                for action in 0..<(canFlip ? 2 : 1) {
+                    guard canStep() else { return nil }
+                    var child = parent
+                    if action == 1 {
+                        child.run.flip()
+                        child.flips.append(tick)
+                    }
+                    child.run.step(RunSimulation.tick)
+                    switch child.run.status {
+                    case .dead: break
+                    case .running: next.append(child)
+                    case .won:
+                        finishCount += 1
+                        if let result = accept(Witness(flipTicks: child.flips, finishTick: tick + 1)) { return result }
+                        if finishCount == finishLimit { return nil }
+                    }
+                }
+            }
+            if next.isEmpty { break }
+            var buckets = Set<WitnessBucket>()
+            frontier = []
+            for candidate in next.sorted(by: {
+                $0.rank == $1.rank ? $0.flips.count < $1.flips.count : $0.rank > $1.rank
+            }) where buckets.insert(WitnessBucket(candidate.run.forwardState)).inserted {
+                frontier.append(candidate)
+                if frontier.count == frontierLimit { break }
+            }
+        }
+        return nil
+    }
+
     private static func provesNoFinish(_ initial: RunSimulation, ticks: Int, completeTicks: Int,
                                        peak: inout Int, takeStep: () -> Bool) -> Bool {
         var layer = [initial]
