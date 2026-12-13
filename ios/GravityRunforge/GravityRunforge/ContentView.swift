@@ -290,7 +290,7 @@ private struct EditorView: View {
     @State private var offset: CGSize = .zero
     @State private var mapSizeOption: MapSizeOption = .small
     @GestureState private var pinchZoom: CGFloat = 1
-    private let scrollBarThickness: CGFloat = 9
+    private let scrollBarThickness: CGFloat = 28
     private let scrollBarGap: CGFloat = 6
     private let topScrollBarGap: CGFloat = 16
     private let bottomGestureClearance: CGFloat = 24
@@ -571,6 +571,7 @@ private struct EditorView: View {
 
                         EditorScrollBars(
                             contentViewportSize: editorViewport,
+                            thickness: scrollBarThickness,
                             canvasOrigin: canvasOrigin,
                             mapSize: mapSizeOption.canvasSize(height: mapHeight),
                             zoom: zoom * fitScale * canvasPinch,
@@ -1148,126 +1149,44 @@ private struct EditorPaintOverlay: View {
 
 private struct EditorScrollBars: View {
     let contentViewportSize: CGSize
+    let thickness: CGFloat
     let canvasOrigin: CGPoint
     let mapSize: CGSize
     let zoom: CGFloat
     let contentOffset: CGSize
     let onOffsetChange: (CGSize) -> Void
-    private let barThickness: CGFloat = 9
-    private let minimumThumbLength: CGFloat = 34
 
     var body: some View {
+        let horizontalTravel = max(0, mapSize.width * zoom - contentViewportSize.width)
+        let verticalTravel = max(0, mapSize.height * zoom - contentViewportSize.height)
         ZStack(alignment: .topLeading) {
-            horizontalBar
-                .frame(width: contentViewportSize.width, height: barThickness)
-                .offset(x: canvasOrigin.x)
+            Slider(value: progress(offset: contentOffset.width, travel: horizontalTravel) { width in
+                onOffsetChange(CGSize(width: width, height: contentOffset.height))
+            })
+            .tint(.cyan)
+            .disabled(horizontalTravel == 0)
+            .accessibilityLabel("水平地圖進度")
+            .frame(width: contentViewportSize.width, height: thickness)
+            .offset(x: canvasOrigin.x)
 
-            verticalBar
-                .frame(width: barThickness, height: contentViewportSize.height)
-                .offset(y: canvasOrigin.y)
-
-            Color.black.opacity(0.5)
-                .frame(width: barThickness, height: barThickness)
-                .overlay {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-        }
-        .allowsHitTesting(true)
-    }
-
-    private var horizontalBar: some View {
-        GeometryReader { proxy in
-            let trackLength = proxy.size.width
-            let scaledLength = mapSize.width * zoom
-            let thumbLength = thumbLength(trackLength: trackLength, scaledLength: scaledLength, viewportLength: contentViewportSize.width)
-            let thumbCenter = thumbCenter(
-                trackLength: trackLength,
-                thumbLength: thumbLength,
-                scaledLength: scaledLength,
-                viewportLength: contentViewportSize.width,
-                offset: contentOffset.width
-            )
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.white.opacity(0.18))
-                Capsule()
-                    .fill(.cyan.opacity(0.9))
-                    .frame(width: thumbLength)
-                    .offset(x: thumbCenter - thumbLength / 2)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let progress = min(max(value.location.x / max(trackLength, 1), 0), 1)
-                        let targetCenter = progress * scaledLength
-                        onOffsetChange(
-                            CGSize(
-                                width: contentViewportSize.width / 2 - targetCenter,
-                                height: contentOffset.height
-                            )
-                        )
-                    }
-            )
+            Slider(value: progress(offset: contentOffset.height, travel: verticalTravel) { height in
+                onOffsetChange(CGSize(width: contentOffset.width, height: height))
+            })
+            .tint(.cyan)
+            .disabled(verticalTravel == 0)
+            .accessibilityLabel("垂直地圖進度")
+            .frame(width: contentViewportSize.height, height: thickness)
+            .rotationEffect(.degrees(90))
+            .frame(width: thickness, height: contentViewportSize.height)
+            .offset(y: canvasOrigin.y)
         }
     }
 
-    private var verticalBar: some View {
-        GeometryReader { proxy in
-            let trackLength = proxy.size.height
-            let scaledLength = mapSize.height * zoom
-            let thumbLength = thumbLength(trackLength: trackLength, scaledLength: scaledLength, viewportLength: contentViewportSize.height)
-            let thumbCenter = thumbCenter(
-                trackLength: trackLength,
-                thumbLength: thumbLength,
-                scaledLength: scaledLength,
-                viewportLength: contentViewportSize.height,
-                offset: contentOffset.height
-            )
-
-            ZStack(alignment: .top) {
-                Capsule()
-                    .fill(.white.opacity(0.18))
-                Capsule()
-                    .fill(.cyan.opacity(0.9))
-                    .frame(height: thumbLength)
-                    .offset(y: thumbCenter - thumbLength / 2)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let progress = min(max(value.location.y / max(trackLength, 1), 0), 1)
-                        let targetCenter = progress * scaledLength
-                        onOffsetChange(
-                            CGSize(
-                                width: contentOffset.width,
-                                height: contentViewportSize.height / 2 - targetCenter
-                            )
-                        )
-                    }
-            )
-        }
-    }
-
-    private func thumbLength(trackLength: CGFloat, scaledLength: CGFloat, viewportLength: CGFloat) -> CGFloat {
-        guard scaledLength > 0 else { return trackLength }
-        return min(trackLength, max(minimumThumbLength, trackLength * viewportLength / scaledLength))
-    }
-
-    private func thumbCenter(
-        trackLength: CGFloat,
-        thumbLength: CGFloat,
-        scaledLength: CGFloat,
-        viewportLength: CGFloat,
-        offset: CGFloat
-    ) -> CGFloat {
-        guard scaledLength > 0 else { return trackLength / 2 }
-        let mapCenter = (-offset + viewportLength / 2) / scaledLength
-        return min(max(mapCenter * trackLength, thumbLength / 2), trackLength - thumbLength / 2)
+    private func progress(offset: CGFloat, travel: CGFloat, update: @escaping (CGFloat) -> Void) -> Binding<Double> {
+        Binding(
+            get: { travel > 0 ? Double(min(max(-offset / travel, 0), 1)) : 0 },
+            set: { update(-CGFloat($0) * travel) }
+        )
     }
 }
 
