@@ -17,48 +17,22 @@ struct LocalRace {
     private var countdownLeft: TimeInterval = 3
     private var accumulatedTime: TimeInterval = 0
 
-    static func starts(in originalLevel: LevelDocument, playerCount: Int) -> [StartConfiguration]? {
+    static func starts(in level: LevelDocument, playerCount: Int) -> [StartConfiguration]? {
         guard (2...4).contains(playerCount) else { return nil }
-        let radius = RunSimulation.radius
-        let diameter = radius * 2
-        guard !originalLevel.objects.contains(where: {
-            $0.kind == .finish && $0.bounds.minX <= diameter
-        }) else { return nil }
-
-        var level = originalLevel
-        level.objects.removeAll { $0.kind == .checkpoint }
-        guard let start = try? level.startConfiguration(isCancelled: { Task.isCancelled }) else { return nil }
-
-        // 沿用同一個已知起跑通道，避免上方或下方角色被中間平台隔在另一條路。
-        let trailingEdge = start.position.y - start.gravity * radius
-        var limit: CGFloat = start.gravity > 0 ? 0 : level.canvasHeight
-        for object in level.objects where object.kind.isSolid {
-            guard !Task.isCancelled else { return nil }
-            let bounds = object.bounds
-            guard RunSimulation.overlapsSupport(from: 0, to: diameter, bounds: bounds) else { continue }
-            if start.gravity > 0, bounds.maxY <= trailingEdge + 0.000001 {
-                limit = max(limit, bounds.maxY)
-            } else if start.gravity < 0, bounds.minY >= trailingEdge - 0.000001 {
-                limit = min(limit, bounds.minY)
-            }
-        }
-        let clearance = (trailingEdge - limit) * start.gravity
-        guard clearance >= CGFloat(playerCount - 1) * diameter else { return nil }
-        return (0..<playerCount).map { index in
-            let y = start.position.y - CGFloat(index) * diameter * start.gravity
-            return StartConfiguration(position: CGPoint(x: start.position.x, y: y), gravity: start.gravity)
-        }
+        guard let positions = try? level.supportedStarts(isCancelled: { Task.isCancelled }),
+              positions.count >= playerCount else { return nil }
+        return Array(positions.prefix(playerCount))
     }
 
     init(level: LevelDocument, playerCount: Int) throws {
-        var level = level
-        level.objects.removeAll { $0.kind == .checkpoint }
         try level.validateForPlay()
         guard let starts = Self.starts(in: level, playerCount: playerCount) else {
             throw LevelError.invalid("這張地圖沒有足夠的起跑位置。")
         }
-        self.level = level
-        players = try starts.map { try RunSimulation(level: level, raceStart: $0) }
+        var raceLevel = level
+        raceLevel.objects.removeAll { $0.kind == .checkpoint }
+        self.level = raceLevel
+        players = try starts.map { try RunSimulation(level: raceLevel, raceStart: $0) }
     }
 
     mutating func setViewportWidth(_ width: CGFloat) {

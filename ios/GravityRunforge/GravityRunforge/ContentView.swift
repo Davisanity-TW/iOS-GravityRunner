@@ -426,7 +426,8 @@ private struct EditorView: View {
     @State private var analysisTarget: LevelDocument.DiagnosticTarget?
     @State private var analysisFocus: CGPoint?
     @State private var displayedStart: CGPoint?
-    @State private var startTask: Task<CGPoint?, Never>?
+    @State private var startTask: Task<(CGPoint?, Int)?, Never>?
+    @State private var playerCapacity: Int?
     @State private var gameViewportSize: CGSize = .zero
     @State private var currentMapID: UUID?
     @State private var unnamedMapID = UUID()
@@ -627,6 +628,13 @@ private struct EditorView: View {
                                             .allowsHitTesting(false)
                                     }
                                 }
+                        }
+                        if let playerCapacity {
+                            Text(LevelDocument.playerCapacityLabel(playerCapacity))
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                                .accessibilityIdentifier("editor-player-capacity")
                         }
                     }
                     .padding(.horizontal)
@@ -945,15 +953,18 @@ private struct EditorView: View {
         analysisTarget = nil
         startTask?.cancel()
         displayedStart = nil
+        playerCapacity = nil
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
-        let task = Task.detached(priority: .utility) {
-            try? map.startPosition(isCancelled: { Task.isCancelled })
+        let task = Task.detached(priority: .utility) { () -> (CGPoint?, Int)? in
+            guard let starts = try? map.supportedStarts(isCancelled: { Task.isCancelled }) else { return nil }
+            return (try? map.startPosition(isCancelled: { Task.isCancelled }), starts.count)
         }
         startTask = task
         Task { @MainActor in
-            let position = await task.value
+            let result = await task.value
             guard !task.isCancelled else { return }
-            displayedStart = position
+            displayedStart = result?.0
+            playerCapacity = result?.1
             startTask = nil
         }
     }

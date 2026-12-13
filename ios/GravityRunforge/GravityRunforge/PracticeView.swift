@@ -4,6 +4,7 @@ struct PracticeView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var maps: [LevelDocument] = []
     @State private var sectionsByMap = [UUID: [RunSimulation.PracticeSection]]()
+    @State private var capacitiesByMap: [UUID: Int] = [:]
     @State private var selectedSectionID: UUID?
     @State private var checkedMapIDs: Set<UUID> = []
     @State private var selectedID: UUID?
@@ -116,6 +117,7 @@ struct PracticeView: View {
             LazyHStack(spacing: 14) {
                 ForEach(maps) { map in
                     let isSelected = selectedID == map.id
+                    let capacityLabel = capacitiesByMap[map.id].map { LevelDocument.playerCapacityLabel($0) }
                     Button {
                         if selectedID != map.id { selectedSectionID = nil }
                         selectedID = map.id
@@ -131,6 +133,11 @@ struct PracticeView: View {
                             Text(map.mapSize.label)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.72))
+                            if let capacityLabel {
+                                Text(capacityLabel)
+                                    .font(.caption)
+                                    .accessibilityIdentifier("practice-player-capacity")
+                            }
                         }
                         .padding(12)
                         .frame(width: 198, alignment: .leading)
@@ -143,6 +150,7 @@ struct PracticeView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(map.name)
+                    .accessibilityValue(capacityLabel ?? "")
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
@@ -156,6 +164,7 @@ struct PracticeView: View {
         if checkedRatio != viewportRatio {
             maps = []
             sectionsByMap = [:]
+            capacitiesByMap = [:]
             selectedSectionID = nil
             checkedMapIDs = []
             selectedID = nil
@@ -183,9 +192,10 @@ struct PracticeView: View {
                                                      witnesses: report.witnesses.map { ($0.flipTicks, $0.finishTick) },
                                                      isCancelled: { Task.isCancelled })
                     : nil
-                return (report.verdict, sections)
+                let capacity = sections == nil ? nil : (try? map.supportedStarts(isCancelled: { Task.isCancelled }).count)
+                return (report.verdict, sections, capacity)
             }
-            let (verdict, sections) = await withTaskCancellationHandler {
+            let (verdict, sections, capacity) = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
@@ -195,6 +205,7 @@ struct PracticeView: View {
             checkedMapIDs.insert(map.id)
             if let sections {
                 sectionsByMap[map.id] = sections
+                capacitiesByMap[map.id] = capacity
                 maps.append(map)
             } else if verdict == .inconclusive || verdict == .playable {
                 hasUnconfirmedMaps = true

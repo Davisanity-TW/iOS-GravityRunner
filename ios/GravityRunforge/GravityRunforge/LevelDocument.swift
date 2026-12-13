@@ -199,7 +199,7 @@ extension EditorObject {
     }
 }
 
-struct StartConfiguration {
+struct StartConfiguration: Equatable, Sendable {
     let position: CGPoint
     let gravity: CGFloat
 }
@@ -238,6 +238,14 @@ extension LevelDocument {
 
     func startConfiguration(x: CGFloat = RunSimulation.radius,
                             isCancelled: () -> Bool = { false }) throws -> StartConfiguration {
+        guard let first = try startConfigurations(x: x, isCancelled: isCancelled).first else {
+            throw LevelError.missingStart
+        }
+        return first
+    }
+
+    func startConfigurations(x: CGFloat = RunSimulation.radius,
+                             isCancelled: () -> Bool = { false }) throws -> [StartConfiguration] {
         if isCancelled() { throw CancellationError() }
         let radius = RunSimulation.radius
         let mapBounds = CGRect(origin: .zero, size: dimensions)
@@ -265,14 +273,15 @@ extension LevelDocument {
             if isCancelled() { throw CancellationError() }
             return $0.minY < $1.minY
         }
+        var starts: [StartConfiguration] = []
         for gravity: CGFloat in [1, -1] {
-            let faces = try supports.map { gravity > 0 ? $0.minY : $0.maxY }.sorted {
+            let faces = try Set(supports.map { gravity > 0 ? $0.minY : $0.maxY }).sorted {
                 if isCancelled() { throw CancellationError() }
                 return $0 < $1
             }
             var blockerIndex = 0
             var bottommost = -CGFloat.infinity
-            var lowestSafe: StartConfiguration?
+            var clearStarts: [StartConfiguration] = []
             for face in faces {
                 if isCancelled() { throw CancellationError() }
                 let y = face - gravity * radius
@@ -285,14 +294,43 @@ extension LevelDocument {
                     blockerIndex += 1
                 }
                 if bottommost - player.minY <= clearanceTolerance {
-                    let start = StartConfiguration(position: CGPoint(x: x, y: y), gravity: gravity)
-                    if gravity < 0 { return start }
-                    lowestSafe = start
+                    clearStarts.append(StartConfiguration(position: CGPoint(x: x, y: y), gravity: gravity))
                 }
             }
-            if let lowestSafe { return lowestSafe }
+            // 保持原有的單人驗證順序：優先最低的向下站立面，再找最高的倒掛面。
+            starts.append(contentsOf: gravity > 0 ? Array(clearStarts.reversed()) : clearStarts)
         }
-        throw LevelError.missingStart
+        return starts
+    }
+
+    func supportedStarts(isCancelled: () -> Bool = { false }) throws -> [StartConfiguration] {
+        let diameter = RunSimulation.radius * 2
+        if try objects.contains(where: {
+            if isCancelled() { throw CancellationError() }
+            return $0.kind == .finish && $0.bounds.minX <= diameter
+        }) { return [] }
+        let sorted = try startConfigurations(isCancelled: isCancelled).sorted {
+            $0.position.y == $1.position.y ? $0.gravity > $1.gravity : $0.position.y < $1.position.y
+        }
+        var starts: [StartConfiguration] = []
+        // 同一 X 與等高碰撞盒，依 Y 從上往下挑可得最多互不重疊的起點。
+        for start in sorted {
+            if isCancelled() { throw CancellationError() }
+            if let previous = starts.last, start.position.y - previous.position.y < diameter {
+                continue
+            }
+            starts.append(start)
+            if starts.count == 4 { break }
+        }
+        return starts
+    }
+
+    static func playerCapacityLabel(_ capacity: Int) -> String {
+        switch capacity {
+        case 0: "無可用起點"
+        case 1: "僅可單人遊玩"
+        default: "可供 1～\(capacity) 人遊玩"
+        }
     }
 
     func validateForPlay(isCancelled: () -> Bool = { false }) throws {
