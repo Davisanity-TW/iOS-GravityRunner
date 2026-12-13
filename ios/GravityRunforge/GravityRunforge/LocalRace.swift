@@ -123,7 +123,8 @@ struct LocalRace {
             }
             phase = .finished(winners: winners)
         } else if players.allSatisfy({ $0.status == .dead }) {
-            phase = .finished(winners: [])
+            // 步首仍存活的玩家共同撐到最後；同一步淘汰視為並列。
+            phase = .finished(winners: order.sorted())
         }
     }
 }

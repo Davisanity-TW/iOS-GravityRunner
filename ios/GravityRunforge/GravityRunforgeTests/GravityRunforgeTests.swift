@@ -62,6 +62,36 @@ final class GravityRunforgeTests: XCTestCase {
         guard case .finished = race.phase else { return XCTFail("比賽應結算") }
     }
 
+    func testLastSurvivorWinsWhenNoOneFinishes() throws {
+        var level = makeLevel()
+        level.objects.removeAll { $0.kind == .finish }
+        level.objects.append(EditorObject(kind: .finish, position: CGPoint(x: 900, y: 120),
+                                          spansMapHeight: true))
+        var race = try startRace(level, count: 2)
+        // 上方玩家先飛出沒有天花板的地圖，下方玩家等跑道結束才墜落。
+        race.press(player: 1)
+        for _ in 0..<360 where race.phase == .running && race.players[1].status == .running {
+            race.advance(RunSimulation.tick)
+        }
+        XCTAssertEqual(race.phase, .running)
+        XCTAssertEqual(race.players.map(\.status), [.running, .dead])
+        for _ in 0..<600 where race.phase == .running { race.advance(RunSimulation.tick) }
+        XCTAssertEqual(race.phase, .finished(winners: [0]))
+        XCTAssertTrue(race.players.allSatisfy { $0.status == .dead })
+    }
+
+    func testPlayersEliminatedOnSameTickTieWhenNoOneFinishes() throws {
+        let wall = EditorObject(kind: .hazard, position: CGPoint(x: 260, y: 120), size: 240)
+        var level = makeLevel(extra: [wall])
+        level.objects.removeAll { $0.kind == .finish }
+        level.objects.append(EditorObject(kind: .finish, position: CGPoint(x: 900, y: 120),
+                                          spansMapHeight: true))
+        var race = try startRace(level, count: 2)
+        for _ in 0..<360 where race.phase == .running { race.advance(RunSimulation.tick) }
+        XCTAssertEqual(race.phase, .finished(winners: [0, 1]))
+        XCTAssertTrue(race.players.allSatisfy { $0.status == .dead })
+    }
+
     func testFinishEndsRaceAndCheckpointsAreIgnored() throws {
         let checkpoint = EditorObject(kind: .checkpoint, position: CGPoint(x: 160, y: 120),
                                       size: 32, spansMapHeight: true)
