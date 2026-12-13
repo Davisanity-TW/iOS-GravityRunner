@@ -419,29 +419,29 @@ private struct EditorView: View {
                                     .background(.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(PressFeedbackStyle(showGlow: false))
+                            Button {
+                                if objects.count > 50 {
+                                    showResetConfirmation = true
+                                } else {
+                                    resetMap()
+                                }
+                            } label: {
+                                Label("重設", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .defaultScrollAnchor(.leading)
-                    Button {
-                        if objects.count > 50 {
-                            showResetConfirmation = true
-                        } else {
-                            resetMap()
-                        }
-                    } label: {
-                        Label("重設", systemImage: "arrow.counterclockwise")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .background(.white.opacity(0.12), in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
                     .alert("重設地圖？", isPresented: $showResetConfirmation) {
                         Button("取消", role: .cancel) { }
                         Button("清空方塊", role: .destructive, action: resetMap)
