@@ -235,7 +235,7 @@ private struct PracticeMapThumbnail: View {
         Canvas { context, size in
             let scale = size.height / level.canvasHeight
             for object in level.objects where object.kind != .spawn && object.bounds.minX * scale < size.width {
-                let bounds = object.bounds
+                let bounds = object.bounds(inMapHeight: level.canvasHeight)
                 let area = CGRect(x: bounds.minX * scale, y: bounds.minY * scale,
                                   width: bounds.width * scale, height: bounds.height * scale)
                 context.fill(Path(area), with: .color(object.kind.color))
@@ -318,8 +318,14 @@ private struct PracticePreview: View {
             drawing.translateBy(x: -shift, y: 0)
             drawing.scaleBy(x: scale, y: scale)
 
-            for object in level.objects where object.kind != .spawn && visible.intersects(object.bounds) {
-                drawing.draw(object.kind.editorImage, in: object.bounds)
+            for object in level.objects where object.kind != .spawn {
+                let bounds = object.bounds(inMapHeight: level.canvasHeight)
+                guard visible.intersects(bounds) else { continue }
+                if object.isFullHeightMarker {
+                    drawing.fill(Path(bounds), with: .color(object.kind.color))
+                } else {
+                    drawing.draw(object.kind.editorImage, in: bounds)
+                }
             }
         }
         .accessibilityHidden(true)

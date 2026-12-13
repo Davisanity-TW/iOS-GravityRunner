@@ -1,4 +1,5 @@
 import SpriteKit
+import SwiftUI
 
 final class GameScene: SKScene {
     private var run: RunSimulation?
@@ -58,11 +59,14 @@ final class GameScene: SKScene {
         physicsWorld.gravity = .zero
         for object in run.level.objects where object.kind != .spawn {
             let sprite: SKSpriteNode
-            if let image = connectedEditorTiles[object.kind.assetName] {
+            if object.isFullHeightMarker {
+                sprite = SKSpriteNode(color: UIColor(object.kind.color), size: .zero)
+            } else if let image = connectedEditorTiles[object.kind.assetName] {
                 sprite = SKSpriteNode(texture: SKTexture(image: image))
             } else { sprite = SKSpriteNode(imageNamed: object.kind.assetName) }
-            sprite.size = object.footprint
-            sprite.position = CGPoint(x: object.position.x, y: run.level.canvasHeight - object.position.y)
+            let bounds = object.bounds(inMapHeight: run.level.canvasHeight)
+            sprite.size = bounds.size
+            sprite.position = CGPoint(x: bounds.midX, y: run.level.canvasHeight - bounds.midY)
             addChild(sprite)
         }
         runnerSprite.anchorPoint = CGPoint(x: 0.5, y: 0)

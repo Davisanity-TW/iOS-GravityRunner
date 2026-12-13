@@ -379,7 +379,9 @@ struct RunSimulation {
               playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
             status = .dead; return
         }
-        let contacts = level.objects.filter { $0.bounds.intersects(playerBounds) }
+        let contacts = level.objects.filter {
+            $0.kind.isMarker && $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds)
+        }
         for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
             visited.insert(object.id)
             checkpoint = position

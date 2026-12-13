@@ -153,7 +153,38 @@ import CoreGraphics
                 "途中踩中加速面並在步末移到共平面普通支撐：應附著並增速一次")
     }
 
+    static func checkFullHeightMarkers() throws {
+        let floor = EditorObject(kind: .platform, position: CGPoint(x: 450, y: 470), size: 300)
+        let checkpoint = EditorObject(kind: .checkpoint, position: CGPoint(x: 260, y: 310), spansMapHeight: true)
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 620, y: 310), spansMapHeight: true)
+        let atStart = EditorObject(kind: .checkpoint, position: CGPoint(x: 14, y: 310), spansMapHeight: true)
+        let map = LevelDocument(name: "全高標記", objects: [floor, atStart, checkpoint, finish],
+                                mapSize: .xs, canvasHeight: 620)
+        let decoded = try JSONDecoder().decode(LevelDocument.self, from: JSONEncoder().encode(map))
+        require(decoded.objects == map.objects, "全高標記要能存檔與重載")
+        require(checkpoint.bounds(inMapHeight: 402).minY == 0 &&
+                checkpoint.bounds(inMapHeight: 402).maxY == 402, "標記跟隨地圖高度")
+
+        var run = try RunSimulation(level: decoded)
+        advance(&run, 260)
+        run.restart()
+        require(run.position.x > 200 && run.position.x < checkpoint.position.x,
+                "跨過全高 Checkpoint 後，重試回到玩家通過標記的位置")
+        advance(&run, 420)
+        require(run.status == .won, "終點全高觸發，無須走到標記中心高度")
+
+        var legacyMap = map
+        legacyMap.objects = [floor, EditorObject(kind: .finish, position: CGPoint(x: 620, y: 80))]
+        let legacy = try JSONDecoder().decode(LevelDocument.self, from: JSONEncoder().encode(legacyMap))
+        require(legacy.objects[1].bounds(inMapHeight: 620) == legacy.objects[1].bounds,
+                "未標記的舊終點保留原來觸發範圍")
+        var legacyRun = try RunSimulation(level: legacy)
+        advance(&legacyRun, 420)
+        require(legacyRun.status == .running && legacyRun.position.x > 620, "舊終點不會在其他高度被觸發")
+    }
+
     static func main() throws {
+        try checkFullHeightMarkers()
         for mirrored in [false, true] {
             try checkGrazingWall(mirrored: mirrored)
             try checkLandingBeforeWall(mirrored: mirrored)
@@ -466,6 +497,6 @@ import CoreGraphics
         }
         run.restart()
         require(run.speed == 240 && run.worldProgress == 0, "起跑加速面重試清除累積加速")
-        print("PASS: 固定左端起跑、貼面側撞與離面、同一步先落地後側撞、極窄上下附著、世界推進、左緣死亡、脫困、重試、加速疊加／半衰期／上限／幀率、2/3 右界、世界同速、離界與衰減")
+        print("PASS: 全高標記與舊存檔、固定左端起跑、貼面側撞與離面、同一步先落地後側撞、極窄上下附著、世界推進、左緣死亡、脫困、重試、加速疊加／半衰期／上限／幀率、2/3 右界、世界同速、離界與衰減")
     }
 }

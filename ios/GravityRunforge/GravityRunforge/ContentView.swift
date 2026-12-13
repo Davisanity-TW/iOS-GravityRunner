@@ -532,14 +532,21 @@ private struct EditorView: View {
                                     isErasing: isEraseMode,
                                     onPaintStart: beginEdit,
                                     onPaint: { kind, points in
-                                        let footprint = CGSize(width: 40 * kind.aspectRatio, height: 40)
-                                        for point in points.map({ kind.snappedPlacement($0).clampedToMap(size: mapSizeOption.canvasSize(height: mapHeight), footprint: footprint) })
-                                        where !objects.contains(where: { $0.kind == kind && $0.position == point }) {
-                                            objects.append(EditorObject(kind: kind, position: point))
+                                        let mapSize = mapSizeOption.canvasSize(height: mapHeight)
+                                        for point in points {
+                                            var object = EditorObject(kind: kind, position: point,
+                                                                      spansMapHeight: kind.isMarker ? true : nil)
+                                            object.position = object.editorPlacement(at: point, in: mapSize)
+                                            if !objects.contains(where: { $0.kind == kind && $0.position == object.position &&
+                                                $0.isFullHeightMarker == object.isFullHeightMarker }) {
+                                                objects.append(object)
+                                            }
                                         }
                                     },
                                     onErase: { points in
-                                        objects.removeAll { object in points.contains(where: object.bounds.contains) }
+                                        objects.removeAll { object in
+                                            points.contains(where: object.bounds(inMapHeight: mapHeight).contains)
+                                        }
                                         selectedObjectID = nil
                                     },
                                     onBlankTap: {
@@ -562,7 +569,7 @@ private struct EditorView: View {
                                     let scale = max(zoom * fitScale * canvasPinch, 0.01)
                                     let point = CGPoint(x: (value.location.x - offset.width) / scale,
                                                         y: (value.location.y - offset.height) / scale)
-                                    if !objects.contains(where: { $0.bounds.contains(point) }) {
+                                    if !objects.contains(where: { $0.bounds(inMapHeight: mapHeight).contains(point) }) {
                                         selectedObjectID = nil
                                     }
                                 }
@@ -1253,14 +1260,20 @@ struct MapGrid: View {
 }
 
 private extension EditorObject {
+    func editorPlacement(at point: CGPoint, in mapSize: CGSize) -> CGPoint {
+        var snapped = kind.snappedPlacement(point, tileSize: size)
+            .clampedToMap(size: mapSize, footprint: footprint)
+        if isFullHeightMarker { snapped.y = mapSize.height / 2 }
+        return snapped
+    }
+
     func resizedInEditor(by scale: CGFloat, mapSize: CGSize) -> EditorObject {
         guard scale != 1 else { return self }
         let snappedSize = min(max((size * scale).snappedToGrid, 40), 200)
         guard snappedSize != size else { return self }
         var resized = self
         resized.size = snappedSize
-        resized.position = kind.snappedPlacement(position, tileSize: snappedSize)
-            .clampedToMap(size: mapSize, footprint: resized.footprint)
+        resized.position = resized.editorPlacement(at: position, in: mapSize)
         return resized
     }
 }
@@ -1281,19 +1294,18 @@ private struct EditorGrid: View {
             ForEach($objects) { $object in
                 let isSelected = selectedObjectID == object.id
                 let preview = isSelected ? object.resizedInEditor(by: selectionScale, mapSize: mapSize) : object
+                let bounds = preview.bounds(inMapHeight: mapSize.height)
                 EditorObjectHandle(
                     object: $object,
                     zoom: zoom,
                     isSelected: isSelected,
-                    displayFootprint: preview.footprint,
+                    displayFootprint: bounds.size,
                     mapSize: mapSize,
                     onSelect: { selectedObjectID = object.id },
                     onEditStart: onEditStart
                 )
-                .offset(
-                    x: preview.position.x - preview.footprint.width / 2,
-                    y: preview.position.y - preview.footprint.height / 2
-                )
+                .offset(x: bounds.minX, y: bounds.minY)
+                .zIndex(object.isFullHeightMarker ? 1 : 0)
             }
         }
         .frame(width: mapSize.width, height: mapSize.height, alignment: .topLeading)
@@ -1313,9 +1325,13 @@ private struct EditorObjectHandle: View {
     var body: some View {
         Button(action: onSelect) {
             ZStack {
-                object.kind.editorImage
-                    .resizable()
-                    .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
+                if object.isFullHeightMarker {
+                    Rectangle().fill(object.kind.color)
+                } else {
+                    object.kind.editorImage
+                        .resizable()
+                        .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
+                }
 
                 if isSelected {
                     RoundedRectangle(cornerRadius: 8)
@@ -1347,12 +1363,11 @@ private struct EditorObjectHandle: View {
                         onSelect()
                     }
                     guard let dragStart else { return }
-                    object.position = CGPoint(
+                    let proposed = CGPoint(
                         x: dragStart.x + value.translation.width / max(zoom, 0.01),
                         y: (dragStart.y + value.translation.height / max(zoom, 0.01)).snappedToGrid
                     )
-                    object.position = object.kind.snappedPlacement(object.position, tileSize: object.size)
-                        .clampedToMap(size: mapSize, footprint: object.footprint)
+                    object.position = object.editorPlacement(at: proposed, in: mapSize)
                 }
                 .onEnded { _ in
                     dragStart = nil

@@ -13,6 +13,8 @@ enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
 
     var id: String { rawValue }
 
+    var isMarker: Bool { self == .checkpoint || self == .finish }
+
     var isSolid: Bool { self == .platform || self == .speed || self == .hazard }
 
     // 保留出生點的解碼值以讀取舊地圖，新地圖不再提供此工具。
@@ -68,6 +70,15 @@ struct EditorObject: Identifiable, Codable, Equatable {
     let kind: EditorObjectKind
     var position: CGPoint
     var size: CGFloat = 40
+    // 舊地圖缺少此欄位，保留原本的局部觸發區。
+    var spansMapHeight: Bool? = nil
+
+    var isFullHeightMarker: Bool { kind.isMarker && spansMapHeight == true }
+
+    func bounds(inMapHeight height: CGFloat) -> CGRect {
+        guard isFullHeightMarker else { return bounds }
+        return CGRect(x: bounds.minX, y: 0, width: footprint.width, height: height)
+    }
 
     var footprint: CGSize {
         CGSize(width: size * kind.aspectRatio, height: size)
@@ -79,6 +90,10 @@ extension Array where Element == EditorObject {
         guard oldHeight > 0, newHeight > 0, oldHeight != newHeight else { return self }
         return map { original in
             var object = original
+            if object.isFullHeightMarker {
+                object.position.y = newHeight / 2
+                return object
+            }
             let oldInset = object.size / 2
             object.size = Swift.min(object.size, newHeight)
             let inset = object.size / 2
@@ -237,7 +252,7 @@ extension LevelDocument {
         var blockers = [CGRect]()
         for object in objects {
             if isCancelled() { throw CancellationError() }
-            guard object.kind != .spawn else { continue }
+            guard object.kind != .spawn && !object.isFullHeightMarker else { continue }
             let bounds = object.bounds
             if object.kind.isSolid, RunSimulation.overlapsSupport(from: 0, to: radius * 2, bounds: bounds) {
                 supports.append(bounds)
@@ -300,7 +315,7 @@ extension LevelDocument {
         let mapBounds = CGRect(origin: .zero, size: dimensions).insetBy(dx: -0.01, dy: -0.01)
         for object in objects {
             if isCancelled() { throw CancellationError() }
-            guard object.kind == .spawn || mapBounds.contains(object.bounds) else {
+            guard object.kind == .spawn || mapBounds.contains(object.bounds(inMapHeight: canvasHeight)) else {
                 throw LevelError.outOfBounds(object)
             }
         }
