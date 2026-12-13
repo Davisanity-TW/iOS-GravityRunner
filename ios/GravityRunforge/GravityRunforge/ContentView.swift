@@ -107,36 +107,89 @@ private struct StartScreenView: View {
 
 private struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("runner.palette") private var palette = RunnerPalette.blue
 
     var body: some View {
-        ZStack {
-            ScreenImage(name: "Settings") {
-                GeometryReader { proxy in
-                    NavigationLink {
-                        EditorView()
-                    } label: {
-                        Color.clear
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressFeedbackStyle())
-                    .frame(width: proxy.size.width * 0.58, height: proxy.size.height * 0.2)
-                    .position(x: proxy.size.width * 0.5, y: proxy.size.height * 0.54)
-                    .accessibilityLabel("Map Editor")
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Color.clear
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    .frame(width: proxy.size.width * 0.1, height: proxy.size.height * 0.12)
-                    .position(x: proxy.size.width * 0.05, y: proxy.size.height * 0.07)
-                    .accessibilityLabel("返回")
-                }
+        VStack(spacing: 16) {
+            ZStack(alignment: .leading) {
+                Text("SETTINGS")
+                    .font(.title2.monospaced().bold())
+                    .frame(maxWidth: .infinity)
+                BackButton { dismiss() }
             }
+            Spacer(minLength: 0)
+            Text("角色配色")
+                .font(.headline)
+            HStack(spacing: 10) {
+                ForEach(RunnerPalette.playerChoices) { choice in
+                    Button {
+                        palette = choice
+                    } label: {
+                        paletteCard(choice, selected: palette == choice)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(choice.label)
+                    .accessibilityAddTraits(palette == choice ? .isSelected : [])
+                }
+                paletteCard(.computer)
+                    .accessibilityLabel(RunnerPalette.computer.label)
+            }
+            .frame(maxWidth: 700)
+            NavigationLink("Map Editor") { EditorView() }
+                .buttonStyle(.borderedProminent)
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .foregroundStyle(.white)
+        .background {
+            Image("PracticeBackground")
+                .resizable()
+                .scaledToFill()
+                .overlay(.black.opacity(0.55))
+                .ignoresSafeArea()
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func paletteCard(_ choice: RunnerPalette, selected: Bool = false) -> some View {
+        VStack(spacing: 4) {
+            RunnerPalettePreview(palette: choice)
+                .frame(height: 82)
+                .accessibilityHidden(true)
+            Text(choice.label)
+                .font(.caption.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity)
+        .background(Color(red: 0.08, green: 0.13, blue: 0.18), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(selected ? .cyan : .white.opacity(0.2), lineWidth: selected ? 2 : 1)
+        }
+    }
+}
+
+private struct RunnerPalettePreview: View {
+    @State private var scene: SKScene
+
+    init(palette: RunnerPalette) {
+        let preview = SKScene(size: CGSize(width: 104, height: 88))
+        preview.scaleMode = .aspectFit
+        preview.backgroundColor = .clear
+        let runner = SKSpriteNode(texture: RunnerArt.runningFrames[0])
+        let height: CGFloat = 72
+        runner.size = CGSize(width: height * runner.size.width / max(1, runner.size.height), height: height)
+        runner.position = CGPoint(x: preview.size.width / 2, y: preview.size.height / 2)
+        runner.shader = palette.makeShader()
+        preview.addChild(runner)
+        _scene = State(initialValue: preview)
+    }
+
+    var body: some View {
+        SpriteView(scene: scene, options: [.allowsTransparency])
+            .allowsHitTesting(false)
     }
 }
 
@@ -220,6 +273,7 @@ private struct ScreenImage<Overlay: View>: View {
 
 struct GameView: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("runner.palette") private var palette = RunnerPalette.blue
     @State private var scene: GameScene
 
     init(level: LevelDocument? = nil, isPractice: Bool = false,
@@ -232,7 +286,10 @@ struct GameView: View {
         ZStack(alignment: .topLeading) {
             GeometryReader { proxy in
                 SpriteView(scene: scene)
-                    .onAppear { scene.resizeViewport(proxy.size) }
+                    .onAppear {
+                        scene.setRunnerPalette(palette)
+                        scene.resizeViewport(proxy.size)
+                    }
                     .onChange(of: proxy.size) { _, size in scene.resizeViewport(size) }
                     .background(.black)
             }

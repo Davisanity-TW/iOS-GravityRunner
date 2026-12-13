@@ -1,11 +1,55 @@
 import SpriteKit
 import SwiftUI
 
-final class GameScene: SKScene {
-    private var run: RunSimulation?
-    private let player = SKNode()
-    private let runnerSprite = SKSpriteNode()
-    private lazy var runningFrames: [SKTexture] = {
+enum RunnerPalette: String, CaseIterable, Identifiable {
+    case blue, red, yellow, green, computer
+
+    var id: Self { self }
+
+    static let playerChoices: [Self] = [.blue, .red, .yellow, .green]
+
+    var label: String {
+        switch self {
+        case .blue: "藍色"
+        case .red: "紅色"
+        case .yellow: "黃色"
+        case .green: "綠色"
+        case .computer: "電腦 · 黑色"
+        }
+    }
+
+    @MainActor func makeShader() -> SKShader? {
+        let tint: SIMD3<Float>
+        switch self {
+        case .blue: return nil
+        case .red: tint = SIMD3(1, 0.13, 0.23)
+        case .yellow: tint = SIMD3(1, 0.86, 0.08)
+        case .green: tint = SIMD3(0.18, 1, 0.33)
+        case .computer: tint = SIMD3(0.21, 0.21, 0.21)
+        }
+
+        // 沿用素材藍色區域的深色陰影和青藍高光，保留橙色配件及透明度。
+        return SKShader(source: """
+        void main() {
+            vec4 pixel = SKDefaultShading();
+            vec3 rgb = pixel.rgb / max(pixel.a, 0.001);
+            float chroma = max(rgb.g, rgb.b) - rgb.r;
+            float blueDominance = (rgb.b - rgb.g) / max(chroma, 0.001);
+            float blueSaturation = chroma / max(rgb.b, 0.001);
+            float mask = smoothstep(-0.09, 0.025, blueDominance)
+                       * smoothstep(0.035, 0.20, blueSaturation)
+                       * smoothstep(0.004, 0.035, chroma);
+            float brightness = max(rgb.g, rgb.b);
+            vec3 recolored = u_palette * brightness;
+            gl_FragColor = vec4(mix(rgb, recolored, mask) * pixel.a, pixel.a);
+        }
+        """, uniforms: [SKUniform(name: "u_palette", vectorFloat3: tint)])
+    }
+}
+
+@MainActor
+enum RunnerArt {
+    static let runningFrames: [SKTexture] = {
         let atlas = SKTexture(imageNamed: "RunnerRunSheet")
         // 只取原圖的角色格，底端各自貼齊該格最下方的靴底。
         let crops: [(left: CGFloat, top: CGFloat, right: CGFloat, bottom: CGFloat)] = [
@@ -18,7 +62,15 @@ final class GameScene: SKScene {
                                    height: (crop.bottom - crop.top) / 667), in: atlas)
         }
     }()
-    private lazy var fallingFrame = SKTexture(imageNamed: "RunnerFall")
+    static let fallingFrame = SKTexture(imageNamed: "RunnerFall")
+}
+
+final class GameScene: SKScene {
+    private var run: RunSimulation?
+    private let player = SKNode()
+    private let runnerSprite = SKSpriteNode()
+    private var runnerPalette = RunnerPalette.blue
+    private var runningFrames: [SKTexture] { RunnerArt.runningFrames }
     private let followCamera = SKCameraNode()
     private let message = SKLabelNode(fontNamed: "Menlo-Bold")
     private var lastUpdate: TimeInterval?
@@ -94,6 +146,12 @@ final class GameScene: SKScene {
         render()
     }
 
+    func setRunnerPalette(_ palette: RunnerPalette) {
+        guard runnerPalette != palette else { return }
+        runnerPalette = palette
+        runnerSprite.shader = palette.makeShader()
+    }
+
     func resizeViewport(_ viewport: CGSize) {
         guard let run, viewport.width > 0, viewport.height > 0 else { return }
         // 地圖高度決定遊戲尺度，裝置比例只改可視寬度，不改世界座標。
@@ -160,7 +218,7 @@ final class GameScene: SKScene {
         player.yScale = run.gravity > 0 ? 1 : -1
         let texture = run.grounded || (run.status == .running && run.isBlocked)
             ? runningFrames[Int(runningFramePhase)]
-            : fallingFrame
+            : RunnerArt.fallingFrame
         if runnerSprite.texture !== texture {
             runnerSprite.texture = texture
             let size = texture.size()
