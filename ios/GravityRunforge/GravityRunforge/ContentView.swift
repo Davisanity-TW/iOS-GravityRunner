@@ -434,17 +434,24 @@ private struct EditorView: View {
                     } label: {
                         Label("重設", systemImage: "arrow.counterclockwise")
                             .font(.caption.bold())
-                            .fixedSize()
                             .padding(.horizontal, 10)
                             .frame(minHeight: 44)
-                            .background(.white.opacity(0.12), in: Capsule())
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
+                    .buttonStyle(.bordered)
+                    .tint(.white)
                     .fixedSize(horizontal: true, vertical: false)
+                    .alert("重設地圖？", isPresented: $showResetConfirmation) {
+                        Button("取消", role: .cancel) { }
+                        Button("清空方塊", role: .destructive, action: resetMap)
+                    } message: {
+                        Text("這會清空目前地圖的所有方塊並恢復初始視角。清空後可用「復原」取回方塊。")
+                    }
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
                 .background(.ultraThinMaterial)
+                .zIndex(1)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -681,12 +688,6 @@ private struct EditorView: View {
                 onDelete: deleteMap,
                 onRename: renameMap
             )
-        }
-        .alert("重設地圖？", isPresented: $showResetConfirmation) {
-            Button("取消", role: .cancel) { }
-            Button("清空方塊", role: .destructive, action: resetMap)
-        } message: {
-            Text("這會清空目前地圖的所有方塊並恢復初始視角。清空後可用「復原」取回方塊。")
         }
         .alert("儲存地圖", isPresented: $showSavePrompt) {
             TextField("地圖名稱", text: $draftMapName)
