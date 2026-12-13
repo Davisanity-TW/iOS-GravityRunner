@@ -11,6 +11,7 @@ import CoreGraphics
         try checkSameSupports()
         try checkLongLevels()
         try checkLongLevelWithLateFlip()
+        try checkExtraLargeLevel()
         try checkNontransitiveWinners()
         try checkBudgets()
         try checkFatalEmptyGaps()
@@ -137,6 +138,40 @@ import CoreGraphics
                                                 requiresStartRunway: true)
         _ = try pair(level, report)
         expect(report.witnesses.contains { !$0.flipTicks.isEmpty }, "直走之外應能找出不同地形路線")
+    }
+
+    private static func checkExtraLargeLevel() throws {
+        let size: MapSizeOption = .extraLarge
+        let width = size.canvasSize(height: 800).width
+        let count = Int(width / 200)
+        let floor = (0..<count).map { tile(.hazard, 100 + CGFloat($0) * 200, 700, 200) }
+        let ceiling = (0..<count).map { tile(.hazard, 100 + CGFloat($0) * 200, 100, 200) }
+        let finish = tile(.finish, width - 120, 400, 800)
+        let obstacle = tile(.hazard, 250, 225, 100)
+        let earlyFinish = tile(.finish, 40, 410, 20)
+        var level = LevelDocument(name: "XL 延後翻轉", objects: floor + ceiling + [obstacle, earlyFinish, finish],
+                                  mapSize: size, canvasHeight: 800)
+        let compact = PlayabilityAnalyzer.Limits.forMap(level, compact: true)
+        let elapsed = ProcessInfo.processInfo.systemUptime
+        let report = PlayabilityAnalyzer.analyze(level: level, viewportWidth: viewport, limits: compact,
+                                                 requiresStartRunway: true)
+        let traces = try pair(level, report)
+        expect(report.witnesses.allSatisfy { $0.finishTick > 29_000 },
+               "XL 必須完整重播至接近地圖尾端")
+        expect(traces.filter { $0.contains { $0.grounded && $0.position.y == 214 } }.count == 1,
+               "XL 的見證須走過不同支撐面")
+        print("XL 46000：\(report.witnesses.map(\.finishTick)) ticks，\(report.transitions) 步，"
+              + "\(ProcessInfo.processInfo.systemUptime - elapsed) 秒")
+
+        level.objects = floor + [finish]
+        let unique = analyze(level, limits: .forMap(level))
+        expect(unique.verdict == .unplayable && unique.witnesses.count == 1, unique.reason)
+        _ = try checkedReplay(level, unique.witnesses[0])
+
+        level.objects = (floor + ceiling).filter { !(21800...23000).contains($0.position.x) } + [finish]
+        let impossible = analyze(level, limits: .forMap(level))
+        expect(impossible.verdict == .unplayable && impossible.witnesses.isEmpty &&
+               impossible.reason.contains("空帶"), impossible.reason)
     }
 
     private static func checkNontransitiveWinners() throws {

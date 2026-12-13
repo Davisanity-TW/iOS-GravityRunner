@@ -44,6 +44,19 @@ struct PlayabilityAnalyzer {
         var maxTransitions = 2_000_000
         var maxFrontier = 256
         var timeLimit: TimeInterval = 30
+
+        static func forMap(_ level: LevelDocument, compact: Bool = false) -> Self {
+            let lengthRatio = max(1, finishSearchDistance(level) / 12_000)
+            return Self(maxTransitions: Int(2_000_000 * lengthRatio),
+                        maxFrontier: compact ? 48 : 256,
+                        timeLimit: min(compact ? 42 : 75, (compact ? 12 : 30) * lengthRatio))
+        }
+    }
+
+    private static func finishSearchDistance(_ level: LevelDocument) -> CGFloat {
+        let rightmostFinish = level.objects.lazy.filter { $0.kind == .finish }
+            .map { $0.bounds.maxX }.filter(\.isFinite).max() ?? level.dimensions.width
+        return min(level.dimensions.width, max(0, rightmostFinish + 2 * RunSimulation.radius))
     }
 
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
@@ -124,8 +137,8 @@ struct PlayabilityAnalyzer {
             return stoppedReport ?? Report(.inconclusive, "未能完成支撐面分析。")
         }
 
-        // 存活時玩家右緣不超過地圖寬；每步左界至少前進世界基速 × tick。
-        let completeTicks = Int(ceil(level.dimensions.width / (RunSimulation.worldSpeed * RunSimulation.tick))) + 2
+        // 觸發終點時玩家右緣至多在最後終點右方一個身寬，且畫面左界每步至少推進世界基速。
+        let completeTicks = Int(ceil(finishSearchDistance(level) / (RunSimulation.worldSpeed * RunSimulation.tick))) + 2
         let tickLimit = min(limits.maxTicks ?? completeTicks, completeTicks)
         let initialContact = supports.contact(initial, fromX: initial.position.x)
         var initialRoute = Route()

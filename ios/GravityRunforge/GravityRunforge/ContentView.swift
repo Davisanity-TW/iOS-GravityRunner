@@ -805,7 +805,7 @@ private struct EditorView: View {
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
         let task = Task.detached(priority: .userInitiated) {
-            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
+            PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .forMap(map),
                                         requiresStartRunway: true) { Task.isCancelled }
         }
         analysisTask = task
@@ -903,9 +903,7 @@ private struct EditorView: View {
     }
 
     private func loadMap(_ map: SavedMap, restoringDraft: Bool = false) {
-        objects = map.objects
-            .fittingMapHeight(from: map.canvasHeight, to: mapHeight)
-            .normalizingTiles(in: map.mapSize.canvasSize(height: mapHeight))
+        objects = map.editorObjects(at: mapHeight)
         zoom = 1
         offset = .zero
         currentMapID = restoringDraft ? nil : map.id

@@ -43,25 +43,24 @@ enum MapSizeOption: String, CaseIterable, Identifiable, Codable {
     case small = "S"
     case medium = "M"
     case large = "L"
+    case extraLarge = "XL"
 
     var id: String { rawValue }
 
-    var label: String {
+    var label: String { "\(rawValue)（\(length)）" }
+
+    private var length: Int {
         switch self {
-        case .xs: "XS（2000）"
-        case .small: "S（8000）"
-        case .medium: "M（10000）"
-        case .large: "L（12000）"
+        case .xs: 2000
+        case .small: 10000
+        case .medium: 20000
+        case .large: 30000
+        case .extraLarge: 46000
         }
     }
 
     func canvasSize(height: CGFloat) -> CGSize {
-        switch self {
-        case .xs: CGSize(width: 2000, height: height)
-        case .small: CGSize(width: 8000, height: height)
-        case .medium: CGSize(width: 10000, height: height)
-        case .large: CGSize(width: 12000, height: height)
-        }
+        CGSize(width: CGFloat(length), height: height)
     }
 }
 
@@ -104,18 +103,7 @@ extension Array where Element == EditorObject {
         }
     }
 
-    func normalizingTiles(in mapSize: CGSize? = nil) -> [EditorObject] {
-        var seen = Set<String>()
-        return compactMap { original in
-            guard original.kind != .spawn else { return nil }
-            guard original.kind.aspectRatio > 1 || original.kind == .hazard else { return original }
-            var object = original
-            object.position = object.kind.snappedPlacement(object.position, tileSize: object.size)
-            if let mapSize { object.position = object.position.clampedToMap(size: mapSize, footprint: object.footprint) }
-            let key = "\(object.kind.rawValue):\(object.position.x):\(object.position.y)"
-            return seen.insert(key).inserted ? object : nil
-        }
-    }
+
 }
 
 struct LevelDocument: Identifiable, Codable {
@@ -218,6 +206,11 @@ struct StartConfiguration {
 
 extension LevelDocument {
     var dimensions: CGSize { mapSize.canvasSize(height: canvasHeight) }
+
+    func editorObjects(at height: CGFloat) -> [EditorObject] {
+        // 載入存檔時保留 X；格點吸附只發生在使用者放置、拖曳或縮放時。
+        objects.filter { $0.kind != .spawn }.fittingMapHeight(from: canvasHeight, to: height)
+    }
 
     func validateStorage(isCancelled: () -> Bool = { false }) throws {
         if isCancelled() { throw CancellationError() }

@@ -44,7 +44,7 @@ import CoreGraphics
         rejects("起點上下均無淨空") { try invalid.validateForPlay() }
         var edgeMap = map
         edgeMap.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 1940, y: 380)))
-        let edgeReload = edgeMap.objects.normalizingTiles(in: edgeMap.dimensions)
+        let edgeReload = edgeMap.editorObjects(at: edgeMap.canvasHeight)
         require(edgeReload.last!.position.x == 1940, "XS右邊界重載維持原位")
         var ceilingFirst = map
         ceilingFirst.objects[0] = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 460))

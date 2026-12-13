@@ -195,12 +195,18 @@ struct PracticeView: View {
             let worker = Task.detached(priority: .utility) {
                 let viewportWidth = viewportRatio * map.canvasHeight
                 // 先縮小搜尋前緣，降低長地圖用完搜尋圖記憶體的機率。兩階段都必須重播兩條路線。
+                let compactLimits = PlayabilityAnalyzer.Limits.forMap(map, compact: true)
+                let scanStarted = ProcessInfo.processInfo.systemUptime
                 let compact = PlayabilityAnalyzer.analyze(
-                    level: map, viewportWidth: viewportWidth, limits: .init(maxFrontier: 48, timeLimit: 12),
+                    level: map, viewportWidth: viewportWidth, limits: compactLimits,
                     requiresStartRunway: true, startingWitnesses: hints
                 )
-                let report = compact.verdict == .inconclusive && !Task.isCancelled
-                    ? PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .init(timeLimit: 12), requiresStartRunway: true)
+                var expandedLimits = compactLimits
+                expandedLimits.maxFrontier = 256
+                let remaining = max(24, compactLimits.timeLimit) - (ProcessInfo.processInfo.systemUptime - scanStarted)
+                expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
+                let report = compact.verdict == .inconclusive && expandedLimits.timeLimit > 0 && !Task.isCancelled
+                    ? PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true)
                     : compact
                 let sections = report.verdict == .playable
                     ? RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
