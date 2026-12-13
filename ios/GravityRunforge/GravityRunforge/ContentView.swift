@@ -195,8 +195,13 @@ private struct RunnerPalettePreview: View {
     }
 
     var body: some View {
-        SpriteView(scene: scene, options: [.allowsTransparency])
-            .allowsHitTesting(false)
+        GeometryReader { proxy in
+            let scale = min(proxy.size.width / scene.size.width, proxy.size.height / scene.size.height)
+            SpriteView(scene: scene, options: [.allowsTransparency])
+                .frame(width: scene.size.width * scale, height: scene.size.height * scale)
+                .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+        }
+        .allowsHitTesting(false)
     }
 }
 

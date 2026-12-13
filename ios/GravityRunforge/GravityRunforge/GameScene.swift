@@ -37,7 +37,7 @@ enum RunnerPalette: String, CaseIterable, Identifiable {
             float blueDominance = (rgb.b - rgb.g) / max(chroma, 0.001);
             float blueSaturation = chroma / max(rgb.b, 0.001);
             float mask = smoothstep(-0.09, 0.025, blueDominance)
-                       * smoothstep(0.035, 0.20, blueSaturation)
+                       * smoothstep(0.20, 0.48, blueSaturation)
                        * smoothstep(0.004, 0.035, chroma);
             float brightness = max(rgb.g, rgb.b);
             vec3 recolored = u_palette * brightness;
