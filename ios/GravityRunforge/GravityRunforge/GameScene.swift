@@ -60,7 +60,11 @@ final class GameScene: SKScene {
         for object in run.level.objects where object.kind != .spawn {
             let sprite: SKSpriteNode
             if object.isFullHeightMarker {
-                sprite = SKSpriteNode(color: UIColor(object.kind.color), size: .zero)
+                let tint = UIColor(object.kind.color)
+                sprite = SKSpriteNode(color: tint.withAlphaComponent(1), size: .zero)
+                sprite.alpha = tint.cgColor.alpha
+                // 光束疊在角色前方，保留穿越時的角色輪廓。
+                sprite.zPosition = 11
             } else if let image = connectedEditorTiles[object.kind.assetName] {
                 sprite = SKSpriteNode(texture: SKTexture(image: image))
             } else { sprite = SKSpriteNode(imageNamed: object.kind.assetName) }

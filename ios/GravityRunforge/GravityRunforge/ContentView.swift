@@ -963,8 +963,9 @@ extension EditorObjectKind {
         case .hazard: .red
         case .speed: .green
         case .spawn: .blue
-        case .finish: .yellow
-        case .checkpoint: .orange
+        // 取自既有光束素材的高彩度區域。
+        case .finish: Color(.sRGB, red: 0, green: 224.0 / 255, blue: 40.0 / 255, opacity: 0.6)
+        case .checkpoint: Color(.sRGB, red: 0, green: 216.0 / 255, blue: 248.0 / 255, opacity: 0.6)
         }
     }
 
