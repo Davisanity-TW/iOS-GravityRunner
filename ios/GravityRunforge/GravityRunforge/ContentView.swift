@@ -419,25 +419,28 @@ private struct EditorView: View {
                                     .background(.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(PressFeedbackStyle(showGlow: false))
-                            Button("重設") {
-                                if objects.count > 50 {
-                                    showResetConfirmation = true
-                                } else {
-                                    resetViewport()
-                                }
-                            }
-                            .alert("重設地圖視角？", isPresented: $showResetConfirmation) {
-                                Button("取消", role: .cancel) { }
-                                Button("恢復視角", action: resetViewport)
-                            } message: {
-                                Text("縮放和平移會恢復初始狀態，地圖方塊會保留。")
-                            }
                         }
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .defaultScrollAnchor(.leading)
+                    Button {
+                        if objects.count > 50 {
+                            showResetConfirmation = true
+                        } else {
+                            resetMap()
+                        }
+                    } label: {
+                        Label("重設", systemImage: "arrow.counterclockwise")
+                            .font(.caption.bold())
+                            .fixedSize()
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 44)
+                            .background(.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(PressFeedbackStyle(showGlow: false))
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
@@ -679,6 +682,12 @@ private struct EditorView: View {
                 onRename: renameMap
             )
         }
+        .alert("重設地圖？", isPresented: $showResetConfirmation) {
+            Button("取消", role: .cancel) { }
+            Button("清空方塊", role: .destructive, action: resetMap)
+        } message: {
+            Text("這會清空目前地圖的所有方塊並恢復初始視角。清空後可用「復原」取回方塊。")
+        }
         .alert("儲存地圖", isPresented: $showSavePrompt) {
             TextField("地圖名稱", text: $draftMapName)
             Button("儲存", action: saveNewMap)
@@ -694,7 +703,15 @@ private struct EditorView: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func resetViewport() {
+    private func resetMap() {
+        if !objects.isEmpty {
+            beginEdit()
+            objects.removeAll()
+            recordChangedEdit()
+        }
+        selectedObjectID = nil
+        paintKind = nil
+        isEraseMode = false
         zoom = 1
         offset = .zero
     }
