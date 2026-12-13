@@ -151,11 +151,13 @@ struct LocalRaceView: View {
         GeometryReader { proxy in
             let layout = LocalRaceTouchLayout(size: proxy.size, playerCount: playerCount)
             ZStack(alignment: .topLeading) {
-                ForEach(0..<layout.slotCount, id: \.self) { index in
-                    let rect = layout.rect(for: index)
-                    zone(index, rect: rect)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
+                if phase != .running {
+                    ForEach(0..<layout.slotCount, id: \.self) { index in
+                        let rect = layout.rect(for: index)
+                        zone(index, rect: rect)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
                 }
                 LocalRaceTouchView(playerCount: playerCount, phase: phase, ready: ready, onPress: scene.press)
             }
