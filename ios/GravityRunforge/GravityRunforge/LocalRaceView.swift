@@ -188,6 +188,7 @@ struct LocalRaceView: View {
                 .padding(.vertical, waiting ? 8 : 3)
                 .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
                 .foregroundStyle(color)
+                .rotationEffect(.degrees(playerCount == 4 && index < 2 ? 180 : 0))
                 .padding(5)
             }
         }
