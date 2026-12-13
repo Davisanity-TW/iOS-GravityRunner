@@ -90,10 +90,13 @@ struct RunSimulation {
         checkpoint = position
         checkpointGravity = gravity
         setViewportWidth(viewportWidth)
-        let onSpeed = try initialSpeedSupport {
-            if isCancelled() { throw CancellationError() }
+        if raceStart == nil {
+            let onSpeed = try initialSpeedSupport {
+                if isCancelled() { throw CancellationError() }
+            }
+            updateSpeedSupport(onSpeed)
         }
-        updateSpeedSupport(onSpeed)
+        // 多人由同一基礎速度起跑，第一個物理步接觸加速地形時才加速。
         if isPractice {
             practiceStart = section?.state ?? forwardState
             restart()

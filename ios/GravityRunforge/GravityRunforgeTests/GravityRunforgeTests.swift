@@ -39,13 +39,16 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(race.players.map(\.gravity), [-1, 1, 1, 1])
         for player in 1...3 { race.press(player: player) }
         XCTAssertEqual(race.players.map(\.gravity), [-1, -1, -1, -1])
+        let startingY = race.players.map { $0.position.y }
+        race.advance(RunSimulation.tick)
+        for (current, previous) in zip(race.players, startingY) {
+            XCTAssertLessThan(current.position.y, previous)
+        }
     }
 
-    func testPlayersBlockEachOtherAndRaceEndsWhenAllDie() throws {
+    func testStackedPlayersDoNotOverlapWhileRunning() throws {
         let wall = EditorObject(kind: .hazard, position: CGPoint(x: 157, y: 160), size: 40)
         var race = try startRace(makeLevel(extra: [wall]), count: 4)
-        var sawRearRunnerBlockedByAnotherPlayer = false
-        var sawEliminationBeforeEnd = false
         for _ in 0..<360 where race.phase == .running {
             race.advance(RunSimulation.tick)
             let running = race.players.filter { $0.status == .running }
@@ -55,13 +58,8 @@ final class GravityRunforgeTests: XCTestCase {
                     XCTAssertTrue(overlap.isNull || overlap.width < 0.000001 || overlap.height < 0.000001)
                 }
             }
-            sawRearRunnerBlockedByAnotherPlayer = sawRearRunnerBlockedByAnotherPlayer
-                || race.players[0].isBlocked && race.players[0].playerBounds.maxX < wall.bounds.minX - 10
-            sawEliminationBeforeEnd = sawEliminationBeforeEnd || (race.phase == .running && running.count < 4)
         }
-        XCTAssertTrue(sawRearRunnerBlockedByAnotherPlayer)
-        XCTAssertTrue(sawEliminationBeforeEnd)
-        XCTAssertEqual(race.phase, .finished(winners: []))
+        guard case .finished = race.phase else { return XCTFail("比賽應結算") }
     }
 
     func testFinishEndsRaceAndCheckpointsAreIgnored() throws {
@@ -70,8 +68,8 @@ final class GravityRunforgeTests: XCTestCase {
         var race = try startRace(makeLevel(extra: [checkpoint]), count: 2)
         XCTAssertFalse(race.level.objects.contains { $0.kind == .checkpoint })
         for _ in 0..<500 where race.phase == .running { race.advance(RunSimulation.tick) }
-        XCTAssertEqual(race.phase, .finished(winners: [1]))
-        XCTAssertEqual(race.players[0].status, .running)
+        XCTAssertEqual(race.phase, .finished(winners: [0, 1]))
+        XCTAssertTrue(race.players.allSatisfy { $0.status == .won })
         let finishPositions = race.players.map(\.position)
         race.advance(30)
         XCTAssertEqual(race.players.map(\.position), finishPositions)
@@ -102,16 +100,47 @@ final class GravityRunforgeTests: XCTestCase {
     }
 
     func testTooFewStartsRejectsMapForSelectedCount() {
-        var map = makeLevel()
-        map.objects.removeAll { $0.kind == .platform }
-        map.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 30, y: 200), size: 20))
+        let platform = EditorObject(kind: .platform, position: CGPoint(x: 30, y: 70), size: 20)
+        let map = LevelDocument(name: "Compact", objects: [platform], canvasHeight: 100)
         XCTAssertNotNil(LocalRace.starts(in: map, playerCount: 2))
         XCTAssertNil(LocalRace.starts(in: map, playerCount: 4))
     }
 
+    func testStartingPlayersCannotBePlacedAcrossPlatform() {
+        let floor = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 140))
+        let ceiling = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 65))
+        let level = LevelDocument(name: "Narrow Start", objects: [floor, ceiling], canvasHeight: 180)
+        XCTAssertNil(LocalRace.starts(in: level, playerCount: 2))
+    }
+
+    func testStartingOnSpeedBlockDoesNotPreBoostOnePlayer() throws {
+        let speed = EditorObject(kind: .speed, position: CGPoint(x: 60, y: 200))
+        var level = makeLevel()
+        level.objects.removeFirst()
+        level.objects.append(speed)
+        var race = try startRace(level, count: 2)
+        XCTAssertEqual(race.players.map(\.speed), [RunSimulation.baseSpeed, RunSimulation.baseSpeed])
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.players[0].speed, RunSimulation.baseSpeed + RunSimulation.boostIncrement)
+    }
+
     func testBundledLevelSupportsFourStarts() throws {
         let level = try LevelDocument.sampleLevel(in: Bundle(for: GameScene.self))
-        XCTAssertEqual(try LocalRace(level: level, playerCount: 4).players.count, 4)
+        for count in 2...4 {
+            let race = try LocalRace(level: level, playerCount: count)
+            XCTAssertEqual(race.players.count, count)
+            XCTAssertEqual(Set(race.players.map { $0.position.x }), [RunSimulation.radius])
+            for (index, player) in race.players.enumerated() {
+                let bounds = player.playerBounds
+                XCTAssertTrue(CGRect(origin: .zero, size: level.dimensions).contains(bounds))
+                let blockers = level.objects.filter { $0.kind.isSolid }.map(\.bounds)
+                    + race.players.dropFirst(index + 1).map(\.playerBounds)
+                for blocker in blockers {
+                    let overlap = bounds.intersection(blocker)
+                    XCTAssertTrue(overlap.isNull || overlap.width == 0 || overlap.height == 0)
+                }
+            }
+        }
     }
 
     private func makeLevel(extra: [EditorObject] = []) -> LevelDocument {

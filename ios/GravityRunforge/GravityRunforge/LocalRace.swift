@@ -19,23 +19,35 @@ struct LocalRace {
 
     static func starts(in originalLevel: LevelDocument, playerCount: Int) -> [StartConfiguration]? {
         guard (2...4).contains(playerCount) else { return nil }
+        let radius = RunSimulation.radius
+        let diameter = radius * 2
+        guard !originalLevel.objects.contains(where: {
+            $0.kind == .finish && $0.bounds.minX <= diameter
+        }) else { return nil }
+
         var level = originalLevel
         level.objects.removeAll { $0.kind == .checkpoint }
-        // 每位玩家都從關卡左端的獨立支撐面起跑，不能跨過早到的終點。
-        let spacing = RunSimulation.radius * 2 + 2
-        let lastRight = spacing * CGFloat(playerCount - 1) + RunSimulation.radius * 2
-        guard !level.objects.contains(where: { $0.kind == .finish && $0.bounds.minX <= lastRight }) else {
-            return nil
+        guard let start = try? level.startConfiguration(isCancelled: { Task.isCancelled }) else { return nil }
+
+        // 沿用同一個已知起跑通道，避免上方或下方角色被中間平台隔在另一條路。
+        let trailingEdge = start.position.y - start.gravity * radius
+        var limit: CGFloat = start.gravity > 0 ? 0 : level.canvasHeight
+        for object in level.objects where object.kind.isSolid {
+            guard !Task.isCancelled else { return nil }
+            let bounds = object.bounds
+            guard RunSimulation.overlapsSupport(from: 0, to: diameter, bounds: bounds) else { continue }
+            if start.gravity > 0, bounds.maxY <= trailingEdge + 0.000001 {
+                limit = max(limit, bounds.maxY)
+            } else if start.gravity < 0, bounds.minY >= trailingEdge - 0.000001 {
+                limit = min(limit, bounds.minY)
+            }
         }
-        var starts: [StartConfiguration] = []
-        for index in 0..<playerCount {
-            guard let start = try? level.startConfiguration(
-                x: RunSimulation.radius + CGFloat(index) * spacing,
-                isCancelled: { Task.isCancelled }
-            ) else { return nil }
-            starts.append(start)
+        let clearance = (trailingEdge - limit) * start.gravity
+        guard clearance >= CGFloat(playerCount - 1) * diameter else { return nil }
+        return (0..<playerCount).map { index in
+            let y = start.position.y - CGFloat(index) * diameter * start.gravity
+            return StartConfiguration(position: CGPoint(x: start.position.x, y: y), gravity: start.gravity)
         }
-        return starts
     }
 
     init(level: LevelDocument, playerCount: Int) throws {
@@ -90,9 +102,13 @@ struct LocalRace {
         worldProgress += RunSimulation.worldSpeed * RunSimulation.tick
         // 前方角色先移動，後方角色依其更新後的位置碰撞，可貼緊但不能推穿。
         let order = players.indices.filter { players[$0].status == .running }.sorted {
-            let left = players[$0].position.x
-            let right = players[$1].position.x
-            return left == right ? $0 < $1 : left > right
+            let first = players[$0]
+            let second = players[$1]
+            if first.position.x != second.position.x { return first.position.x > second.position.x }
+            // 同 X 堆疊時，朝同一方向移動的前方角色先走，避免被舊位置擋住。
+            if first.gravity != second.gravity { return first.gravity < second.gravity }
+            if first.position.y == second.position.y { return $0 < $1 }
+            return first.gravity < 0 ? first.position.y < second.position.y : first.position.y > second.position.y
         }
         for index in order {
             let opponents = order.compactMap { other in
