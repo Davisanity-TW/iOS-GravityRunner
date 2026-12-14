@@ -596,13 +596,7 @@ private struct EditorView: View {
                                     .background(.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(PressFeedbackStyle(showGlow: false))
-                            Button {
-                                if objects.count > 50 {
-                                    showResetConfirmation = true
-                                } else {
-                                    resetMap()
-                                }
-                            } label: {
+                            Button(action: requestMapReset) {
                                 Label("重設", systemImage: "arrow.counterclockwise")
                                     .font(.caption.bold())
                                     .padding(.horizontal, 8)
@@ -613,18 +607,19 @@ private struct EditorView: View {
                             }
                             .buttonStyle(.plain)
                             .fixedSize(horizontal: true, vertical: false)
+                            .disabled(!storageReady)
+                            .alert("重設地圖？", isPresented: $showResetConfirmation) {
+                                Button("取消", role: .cancel) {}
+                                Button("清空方塊", role: .destructive, action: resetMap)
+                            } message: {
+                                Text("這會清空目前地圖的 \(objects.count) 個方塊並恢復初始視角。清空後可用「復原」取回方塊。")
+                            }
                         }
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .defaultScrollAnchor(.leading)
-                    .alert("重設地圖？", isPresented: $showResetConfirmation) {
-                        Button("取消", role: .cancel) { }
-                        Button("清空方塊", role: .destructive, action: resetMap)
-                    } message: {
-                        Text("這會清空目前地圖的所有方塊並恢復初始視角。清空後可用「復原」取回方塊。")
-                    }
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
@@ -840,7 +835,8 @@ private struct EditorView: View {
             guard !storageReady else { return }
             do {
                 savedMaps = try LocalMapStore.shared.load()
-                storageReady = true
+                // 草稿還原完成後才開放重設，避免用尚未載入的方塊數判斷。
+                defer { storageReady = true }
                 editorError = LocalMapStore.shared.recoveryNotice
                 if let draft = try LocalMapStore.shared.loadDraft(),
                    !savedMaps.contains(where: { $0.id == draft.id }) {
@@ -898,6 +894,15 @@ private struct EditorView: View {
             Text("請先刪除一張地圖，再建立新的地圖。")
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func requestMapReset() {
+        guard storageReady else { return }
+        if objects.count > 50 {
+            showResetConfirmation = true
+        } else {
+            resetMap()
+        }
     }
 
     private func resetMap() {
