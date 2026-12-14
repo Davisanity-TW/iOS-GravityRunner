@@ -131,10 +131,21 @@ struct MainMenuButtonLabel: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .frame(height: 44)
-            .background(Color(red: 0.050, green: 0.118, blue: 0.166), in: RoundedRectangle(cornerRadius: 6))
+            .modifier(GameButtonSurface())
+    }
+}
+
+private struct GameButtonSurface: ViewModifier {
+    var isSelected = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(isSelected ? Color(red: 0.08, green: 0.25, blue: 0.32)
+                                   : Color(red: 0.050, green: 0.118, blue: 0.166),
+                        in: RoundedRectangle(cornerRadius: 6))
             .overlay {
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(.cyan.opacity(0.7), lineWidth: 1)
+                    .strokeBorder(.cyan.opacity(isSelected ? 1 : 0.7), lineWidth: isSelected ? 2 : 1)
             }
             .contentShape(Rectangle())
     }
@@ -642,14 +653,8 @@ private struct EditorView: View {
                                 paintKind = nil
                                 selectedObjectID = nil
                             } label: {
-                                Label("橡皮擦", systemImage: isEraseMode ? "eraser.fill" : "eraser")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(isEraseMode ? .black : .white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(isEraseMode ? Color.yellow : Color.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("橡皮擦", icon: isEraseMode ? "eraser.fill" : "eraser", isSelected: isEraseMode)
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             .accessibilityLabel(isEraseMode ? "關閉橡皮擦" : "開啟橡皮擦")
                             Button {
                                 recordChangedEdit()
@@ -659,13 +664,8 @@ private struct EditorView: View {
                                 objects = previous
                                 selectedObjectID = nil
                             } label: {
-                                Label("復原", systemImage: "arrow.uturn.backward")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("復原", icon: "arrow.uturn.backward")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             .disabled(undoStack.isEmpty)
                             Button {
                                 recordChangedEdit()
@@ -675,20 +675,14 @@ private struct EditorView: View {
                                 objects = next
                                 selectedObjectID = nil
                             } label: {
-                                Label("重做", systemImage: "arrow.uturn.forward")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("重做", icon: "arrow.uturn.forward")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             .disabled(redoStack.isEmpty)
                             Button {
                                 let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
                                 analyzeMap(viewportWidth: width * mapHeight / screenHeight)
                             } label: {
-                                Label(analysisTask == nil ? "檢查可玩性" : "分析中", systemImage: analysisTask == nil ? "checkmark.shield" : "hourglass")
-                                    .labelStyle(.iconOnly)
+                                EditorToolbarLabel(analysisTask == nil ? "檢查可玩性" : "分析中", icon: analysisTask == nil ? "checkmark.shield" : "hourglass")
                             }
                             .disabled(analysisTask != nil)
                             .accessibilityLabel(analysisTask == nil ? "檢查可玩性" : "正在分析地圖")
@@ -699,30 +693,18 @@ private struct EditorView: View {
                                     playtestMap = map
                                 } catch { editorError = error.localizedDescription }
                             } label: {
-                                Label("試玩", systemImage: "play.fill")
-                                    .font(.caption.bold())
+                                EditorToolbarLabel("試玩", icon: "play.fill")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             Button {
                                 saveMap()
                             } label: {
-                                Label("儲存", systemImage: "square.and.arrow.down")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("儲存", icon: "square.and.arrow.down")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             Button {
                                 showMapLibrary = true
                             } label: {
-                                Label("地圖", systemImage: "folder")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("地圖", icon: "folder")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             Menu {
                                 ForEach(MapSizeOption.allCases) { option in
                                     Button {
@@ -734,24 +716,11 @@ private struct EditorView: View {
                                     }
                                 }
                             } label: {
-                                Label("長度 \(mapSizeOption.rawValue)", systemImage: "rectangle.resize")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
+                                EditorToolbarLabel("長度 \(mapSizeOption.rawValue)", icon: "rectangle.resize")
                             }
-                            .buttonStyle(PressFeedbackStyle(showGlow: false))
                             Button(action: requestMapReset) {
-                                Label("重設", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.12), in: Capsule())
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                                EditorToolbarLabel("重設", icon: "arrow.counterclockwise")
                             }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
                             .disabled(!storageReady)
                             .alert("重設地圖？", isPresented: $showResetConfirmation) {
                                 Button("取消", role: .cancel) {}
@@ -760,15 +729,19 @@ private struct EditorView: View {
                                 Text("這會清空目前地圖的 \(objects.count) 個方塊並恢復初始視角。清空後可用「復原」取回方塊。")
                             }
                         }
-                        .lineLimit(1)
+                        .buttonStyle(PressFeedbackStyle(showGlow: false))
                         .fixedSize(horizontal: true, vertical: false)
+                        .padding(.trailing, 4)
+                        .padding(.bottom, 4)
                     }
                     .fixedSize(horizontal: false, vertical: true)
+                    .scrollIndicators(.visible)
                     .defaultScrollAnchor(.leading)
+                    .accessibilityIdentifier("editor-toolbar")
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
-                .background(.ultraThinMaterial)
+                .background(Color(red: 0.026, green: 0.052, blue: 0.086))
                 .zIndex(1)
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1353,6 +1326,31 @@ extension EditorObjectKind {
         }
     }
 
+}
+
+private struct EditorToolbarLabel: View {
+    @Environment(\.isEnabled) private var isEnabled
+    let title: String
+    let icon: String
+    var isSelected: Bool
+
+    init(_ title: String, icon: String, isSelected: Bool = false) {
+        self.title = title
+        self.icon = icon
+        self.isSelected = isSelected
+    }
+
+    var body: some View {
+        Label(title, systemImage: icon)
+            .labelStyle(.titleAndIcon)
+            .font(.caption.monospaced().bold())
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .modifier(GameButtonSurface(isSelected: isSelected))
+            .opacity(isEnabled ? 1 : 0.45)
+    }
 }
 
 private struct MapLibraryView: View {
