@@ -77,6 +77,7 @@ private struct StartScreenView: View {
             let menuTop = max(0, artworkTop + artworkHeight * 0.405)
             let menuBottom = min(screen.height, artworkTop + artworkHeight * 0.995)
             let menuHeight = max(0, menuBottom - menuTop)
+            let menuCenterX = screen.width / 2 + artworkWidth * 0.015
 
             ZStack {
                 Image("StartScreen")
@@ -85,52 +86,112 @@ private struct StartScreenView: View {
                     .position(x: screen.width / 2, y: screen.height / 2)
                     .accessibilityHidden(true)
 
-                let compact = menuHeight < 236
+                // 主圖內嵌舊按鈕，遮住的範圍跟著主圖縮放。
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(red: 0.026, green: 0.052, blue: 0.086))
+                    .frame(width: artworkWidth * 0.27, height: artworkHeight * 0.47)
+                    .position(x: menuCenterX, y: artworkTop + artworkHeight * 0.718)
+                    .accessibilityHidden(true)
+
+                let compact = menuHeight < 240
                 let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: compact ? 2 : 1)
 
-                LazyVGrid(columns: columns, spacing: 2) {
+                LazyVGrid(columns: columns, spacing: 3) {
                     NavigationLink {
                         RandomRunView()
                     } label: {
-                        MainMenuButtonLabel("Single Run")
+                        StartMenuButtonLabel(title: "Single Run")
                     }
 
                     NavigationLink {
                         MultiplayerMenuView()
                     } label: {
-                        MainMenuButtonLabel("Multi Run")
+                        StartMenuButtonLabel(title: "Multi Run")
                     }
 
                     NavigationLink {
                         PracticeView()
                     } label: {
-                        MainMenuButtonLabel("Practice")
+                        StartMenuButtonLabel(title: "Practice")
                     }
 
                     NavigationLink {
                         EditorView()
                     } label: {
-                        MainMenuButtonLabel("Map Editor")
+                        StartMenuButtonLabel(title: "Map Editor")
                     }
 
                     NavigationLink {
                         SettingsView()
                     } label: {
-                        MainMenuButtonLabel("Settings")
+                        StartMenuButtonLabel(title: "Settings")
                     }
                 }
                 .buttonStyle(PressFeedbackStyle(showGlow: false))
-                .padding(4)
-                .frame(width: artworkWidth * (compact ? 0.50 : 0.30), height: menuHeight)
-                // 蓋住主圖原先的四個按鈕，保留上方標誌。
-                .background(Color(red: 0.026, green: 0.052, blue: 0.086), in: RoundedRectangle(cornerRadius: 8))
-                .position(x: screen.width / 2 + artworkWidth * 0.015, y: menuTop + menuHeight / 2)
+                .frame(width: artworkWidth * (compact ? 0.50 : 0.27), height: menuHeight)
+                .position(x: menuCenterX, y: menuTop + menuHeight / 2)
             }
             .clipped()
         }
         .ignoresSafeArea()
     }
 
+}
+
+private struct StartMenuButtonLabel: View {
+    let title: String
+
+    var body: some View {
+        let outline = StartMenuButtonOutline()
+        Text(title)
+            .textCase(.uppercase)
+            .font(.system(size: 16, weight: .bold))
+            .tracking(0.6)
+            .minimumScaleFactor(0.7)
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 26)
+            .frame(maxWidth: .infinity)
+            .frame(height: 39)
+            .background {
+                outline.fill(LinearGradient(colors: [
+                    Color(red: 0.055, green: 0.12, blue: 0.16),
+                    Color(red: 0.025, green: 0.055, blue: 0.08)
+                ], startPoint: .top, endPoint: .bottom))
+            }
+            .overlay {
+                outline.stroke(.cyan.opacity(0.8), lineWidth: 1.5)
+                    .shadow(color: .cyan.opacity(0.4), radius: 3)
+            }
+            .overlay(alignment: .trailing) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color(red: 0.64, green: 0.91, blue: 0.28))
+                    .padding(.trailing, 11)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct StartMenuButtonOutline: Shape {
+    func path(in rect: CGRect) -> Path {
+        let cut: CGFloat = 8
+        return Path { path in
+            path.addLines([
+                CGPoint(x: rect.minX + cut, y: rect.minY),
+                CGPoint(x: rect.maxX - cut, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY + cut),
+                CGPoint(x: rect.maxX, y: rect.maxY - cut),
+                CGPoint(x: rect.maxX - cut, y: rect.maxY),
+                CGPoint(x: rect.minX + cut, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY - cut),
+                CGPoint(x: rect.minX, y: rect.minY + cut)
+            ])
+            path.closeSubpath()
+        }
+    }
 }
 
 struct MainMenuButtonLabel: View {
