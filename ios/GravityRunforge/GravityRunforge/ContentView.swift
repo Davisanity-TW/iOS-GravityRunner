@@ -875,6 +875,7 @@ private struct EditorView: View {
             MapLibraryView(
                 maps: $savedMaps,
                 currentMapID: currentMapID,
+                viewportRatio: gameViewportSize.height > 0 ? gameViewportSize.width / gameViewportSize.height : 0,
                 onLoad: { loadMap($0) },
                 onCreateNew: createNewMap,
                 onDelete: deleteMap,
@@ -1213,6 +1214,7 @@ private struct MapLibraryView: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var maps: [SavedMap]
     let currentMapID: UUID?
+    let viewportRatio: CGFloat
     let onLoad: (SavedMap) -> Void
     let onCreateNew: () -> Void
     let onDelete: (SavedMap) -> Void
@@ -1220,15 +1222,24 @@ private struct MapLibraryView: View {
     @State private var renameTarget: SavedMap?
     @State private var renameDraft = ""
     @State private var showRenamePrompt = false
+    @State private var capacityLabels: [UUID: String] = [:]
+
+    private struct CapacityRequest: Equatable {
+        let revisions: [UUID: Date]
+        let viewportRatio: CGFloat
+    }
 
     var body: some View {
+        let orderedMaps = maps.sorted { $0.updatedAt > $1.updatedAt }
+        let request = CapacityRequest(revisions: Dictionary(uniqueKeysWithValues: maps.map { ($0.id, $0.updatedAt) }),
+                                      viewportRatio: viewportRatio)
         NavigationStack {
             Group {
                 if maps.isEmpty {
                     ContentUnavailableView("尚未儲存地圖", systemImage: "map", description: Text("在編輯器中按下儲存即可建立地圖。"))
                 } else {
                     List {
-                        ForEach(maps.sorted { $0.updatedAt > $1.updatedAt }) { map in
+                        ForEach(orderedMaps) { map in
                             HStack(spacing: 12) {
                                 Button {
                                     onLoad(map)
@@ -1239,6 +1250,9 @@ private struct MapLibraryView: View {
                                             .foregroundStyle(.primary)
                                         Text("更新於 \(map.updatedAt.formatted(date: .abbreviated, time: .shortened)) · \(map.objects.count) 個方塊")
                                             .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(capacityLabels[map.id] ?? "檢查遊玩人數中…")
+                                            .font(.caption.weight(.medium))
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -1287,6 +1301,38 @@ private struct MapLibraryView: View {
                 }
                 Button("取消", role: .cancel) { }
             }
+        }
+        .task(id: request) { await refreshCapacities(for: orderedMaps, viewportRatio: request.viewportRatio) }
+    }
+
+    private func refreshCapacities(for maps: [SavedMap], viewportRatio: CGFloat) async {
+        capacityLabels = [:]
+        guard viewportRatio.isFinite, viewportRatio > 0 else { return }
+
+        // 逐張在背景驗證，關閉清單或地圖版本變動時取消舊結果。
+        for map in maps {
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .utility) {
+                let width = viewportRatio * map.canvasHeight
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil)
+                switch report.verdict {
+                case .unplayable: return "無法遊玩"
+                case .inconclusive: return "尚未確認遊玩人數"
+                case .playable:
+                    guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled })
+                    else { return "尚未確認遊玩人數" }
+                    let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
+                                                                     viewportWidth: width, report: report)
+                    return LevelDocument.playerCapacityLabel(LevelDocument.supportedStarts(from: verified).count)
+                }
+            }
+            let label = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            capacityLabels[map.id] = label
         }
     }
 }
