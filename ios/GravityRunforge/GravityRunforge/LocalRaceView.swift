@@ -115,10 +115,11 @@ struct LocalRaceView: View {
     let level: LevelDocument
     let participants: [LocalRaceParticipant]
 
-    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]) {
+    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant],
+         parameters: GameParameters = .load()) {
         self.level = level
         self.participants = participants
-        let race = try? LocalRace(level: level, starts: starts, participants: participants)
+        let race = try? LocalRace(level: level, starts: starts, participants: participants, parameters: parameters)
         _ready = State(initialValue: race?.ready ?? [])
         _scene = State(initialValue: race.map(LocalRaceScene.init))
     }

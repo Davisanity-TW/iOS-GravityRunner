@@ -80,13 +80,16 @@ final class GameScene: SKScene {
     private let practiceSection: RunSimulation.PracticeSection?
     private var usePracticeSection = true
     private let start: StartConfiguration?
+    private let parameters: GameParameters
     private var document: LevelDocument?
 
     init(level: LevelDocument? = nil, isPractice: Bool = false,
-         practiceSection: RunSimulation.PracticeSection? = nil, start: StartConfiguration? = nil) {
+         practiceSection: RunSimulation.PracticeSection? = nil, start: StartConfiguration? = nil,
+         parameters: GameParameters = .init()) {
         self.isPractice = isPractice
         self.practiceSection = practiceSection
         self.start = start
+        self.parameters = parameters
         super.init(size: CGSize(width: 850, height: level?.canvasHeight ?? 480))
         scaleMode = .resizeFill
         backgroundColor = SKColor(red: 0.02, green: 0.05, blue: 0.09, alpha: 1)
@@ -101,6 +104,7 @@ final class GameScene: SKScene {
         isPractice = false
         practiceSection = nil
         start = nil
+        parameters = .init()
         super.init(coder: coder)
     }
 
@@ -135,7 +139,7 @@ final class GameScene: SKScene {
         if run == nil {
             do {
                 run = try RunSimulation(level: document, isPractice: isPractice, section: practiceSection,
-                                        start: start, initialViewportWidth: size.width)
+                                        start: start, initialViewportWidth: size.width, parameters: parameters)
             } catch { message.text = error.localizedDescription }
         } else {
             run?.setViewportWidth(size.width)
@@ -177,7 +181,7 @@ final class GameScene: SKScene {
         if !keepingPracticeSection { usePracticeSection = false }
         let section = usePracticeSection ? practiceSection : nil
         run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start,
-                                 initialViewportWidth: size.width)
+                                 initialViewportWidth: size.width, parameters: parameters)
         lastUpdate = nil
         runningFramePhase = 0
         render()

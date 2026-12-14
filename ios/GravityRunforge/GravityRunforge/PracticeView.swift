@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PracticeView: View {
     @Environment(\.dismiss) private var dismiss
+    private let parameters = GameParameters.load()
     @State private var maps: [LevelDocument] = []
     @State private var sectionsByMap = [UUID: [RunSimulation.PracticeSection]]()
     @State private var capacitiesByMap: [UUID: Int] = [:]
@@ -50,7 +51,8 @@ struct PracticeView: View {
 
                             NavigationLink {
                                 GameView(level: selected, isPractice: true,
-                                         practiceSection: sections.first(where: { $0.id == selectedSectionID }))
+                                         practiceSection: sections.first(where: { $0.id == selectedSectionID }),
+                                         parameters: parameters)
                             } label: {
                                 Label("Play", systemImage: "play.fill")
                                     .font(.callout.bold())
@@ -170,15 +172,15 @@ struct PracticeView: View {
             let worker = Task.detached(priority: .utility) {
                 let viewportWidth = viewportRatio * map.canvasHeight
                 let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewportWidth,
-                                                                bundledMapID: bundledMapID)
+                                                                bundledMapID: bundledMapID, parameters: parameters)
                 var sections: [RunSimulation.PracticeSection]?
                 if report.verdict == .playable {
                     sections = practiceSections(for: map, viewportWidth: viewportWidth, report: report)
                 }
                 let runway = sections == nil ? [] :
-                    (try? map.runwayStarts(viewportWidth: viewportWidth, isCancelled: { Task.isCancelled })) ?? []
+                    (try? map.runwayStarts(viewportWidth: viewportWidth, parameters: parameters, isCancelled: { Task.isCancelled })) ?? []
                 let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
-                                                                 report: report)
+                                                                 report: report, parameters: parameters)
                 let capacity = sections == nil ? nil : LevelDocument.supportedStarts(from: starts).count
                 return (report.verdict, sections, capacity)
             }
@@ -204,13 +206,14 @@ struct PracticeView: View {
                                               report: PlayabilityAnalyzer.Report) -> [RunSimulation.PracticeSection]? {
         func replay(_ witnesses: [PlayabilityAnalyzer.Witness]) -> [RunSimulation.PracticeSection]? {
             RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
-                witnesses: witnesses.map { ($0.flipTicks, $0.finishTick) }, isCancelled: { Task.isCancelled })
+                witnesses: witnesses.map { ($0.flipTicks, $0.finishTick) }, parameters: parameters, isCancelled: { Task.isCancelled })
         }
         if let sections = replay(report.witnesses) { return sections }
         guard !Task.isCancelled else { return nil }
         // 練習模式沒有遊戲世界的追速限制，翻轉時間可能不同。
         let practice = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
-                limits: .forMap(map, compact: true), startingWitnesses: report.witnesses, isPractice: true)
+                limits: .forMap(map, compact: true), startingWitnesses: report.witnesses, isPractice: true,
+                parameters: parameters)
         return practice.verdict == .playable ? replay(practice.witnesses) : nil
     }
 
@@ -381,6 +384,7 @@ struct RunMapPicker: View {
     }
 
     var participants: [LocalRaceParticipant]? = nil
+    private let parameters = GameParameters.load()
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [Entry] = []
     @State private var selection: Entry?
@@ -394,9 +398,9 @@ struct RunMapPicker: View {
     var body: some View {
         if let selection {
             if let participants {
-                LocalRaceView(level: selection.map, starts: selection.starts, participants: participants)
+                LocalRaceView(level: selection.map, starts: selection.starts, participants: participants, parameters: parameters)
             } else {
-                GameView(level: selection.map, showsMapName: true, start: selection.starts.first)
+                GameView(level: selection.map, showsMapName: true, start: selection.starts.first, parameters: parameters)
             }
         } else {
             GeometryReader { screen in
@@ -502,16 +506,33 @@ struct RunMapPicker: View {
         let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
         notice = storageNotice
         let count = playerCount
+        let roster = participants
+        let validation = participants == nil ? parameters : parameters.multiplayerValidation
+        let needsComputerValidation = (roster?.contains(where: \.isComputer) ?? false)
+            && validation.playerSpeed != validation.computerSpeed
 
         for map in maps {
             let worker = Task.detached(priority: .userInitiated) { () -> [StartConfiguration] in
                 let width = viewportRatio * map.canvasHeight
-                guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }),
-                      LevelDocument.supportedStarts(from: runway).count >= count else { return [] }
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID)
+                guard let runway = try? map.runwayStarts(viewportWidth: width, parameters: validation, isCancelled: { Task.isCancelled }),
+                      LevelDocument.supportedStarts(from: runway).count >= (needsComputerValidation ? 1 : count)
+                else { return [] }
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID, parameters: validation)
                 let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
-                                                                  viewportWidth: width, report: report)
-                return LevelDocument.randomStarts(from: verified, playerCount: count)
+                                                                  viewportWidth: width, report: report, parameters: validation)
+                guard let roster, needsComputerValidation else {
+                    return LevelDocument.randomStarts(from: verified, playerCount: count)
+                }
+                guard !verified.isEmpty, !Task.isCancelled else { return [] }
+                var computerRules = validation
+                computerRules.playerSpeed = validation.computerSpeed
+                guard let computerRunway = try? map.runwayStarts(viewportWidth: width, parameters: computerRules,
+                                                               isCancelled: { Task.isCancelled }) else { return [] }
+                let computerReport = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width,
+                                                                       bundledMapID: bundledMapID, parameters: computerRules)
+                let computerStarts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: computerRunway,
+                    viewportWidth: width, report: computerReport, parameters: computerRules)
+                return LocalRaceParticipant.assignStarts(to: roster, human: verified, computer: computerStarts)
             }
             let starts = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard scanID == requestID, !Task.isCancelled else { return }

@@ -1,14 +1,57 @@
 import Foundation
 import CoreGraphics
 
+struct GameParameters: Codable, Equatable, Sendable {
+    static let storageKey = "runner.gameParameters.v1"
+    static let speedRange = 120...300
+    static let boostRange = 0...120
+    static let strengthRange = 1...5
+
+    var playerSpeed = 180
+    var computerSpeed = 180
+    var singleWorldSpeed = 185
+    var multiplayerWorldSpeed = 180
+    var computerStrength = 3
+    var boostIncrement = 60
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: storageKey),
+              var value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        value.playerSpeed = Self.clamp(value.playerSpeed, to: speedRange)
+        value.computerSpeed = Self.clamp(value.computerSpeed, to: speedRange)
+        value.singleWorldSpeed = Self.clamp(value.singleWorldSpeed, to: speedRange)
+        value.multiplayerWorldSpeed = Self.clamp(value.multiplayerWorldSpeed, to: speedRange)
+        value.computerStrength = Self.clamp(value.computerStrength, to: strengthRange)
+        value.boostIncrement = Self.clamp(value.boostIncrement, to: boostRange)
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.storageKey) }
+    }
+
+    static func clamp(_ value: Int, to range: ClosedRange<Int>) -> Int {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    var multiplayerValidation: Self {
+        var rules = self
+        rules.singleWorldSpeed = multiplayerWorldSpeed
+        return rules
+    }
+
+    var computerDecisionInterval: Int { 24 - computerStrength * 4 }
+    var computerLookaheadTicks: Int { 36 + computerStrength * 32 }
+}
+
 struct RunSimulation {
     enum Status { case running, dead, won }
     static let radius: CGFloat = 14
-    static let baseSpeed: CGFloat = 180
-    static let worldSpeed: CGFloat = 185
+    static let baseSpeed = CGFloat(GameParameters().playerSpeed)
+    static let worldSpeed = CGFloat(GameParameters().singleWorldSpeed)
     static let worldFollowSpeedOffset: CGFloat = 10
     static let rightEdgeFraction: CGFloat = 2.0 / 3.0
-    static let boostIncrement: CGFloat = 60
+    static let boostIncrement = CGFloat(GameParameters().boostIncrement)
     static let maximumSpeed: CGFloat = 300
     static let gravityAcceleration: CGFloat = 1000
     static let speedHalfLife: CGFloat = 0.5
@@ -22,6 +65,9 @@ struct RunSimulation {
 
     let level: LevelDocument
     private let isPractice: Bool
+    private let movementBaseSpeed: CGFloat
+    private let minimumWorldSpeed: CGFloat
+    private let boostPerContact: CGFloat
     private struct Solid {
         let bounds: CGRect
         let boostsSpeed: Bool
@@ -67,7 +113,7 @@ struct RunSimulation {
                      isBlocked: isBlocked, onSpeedSurface: onSpeedSurface)
     }
 
-    var speed: CGFloat { Self.baseSpeed + bonusSpeed }
+    var speed: CGFloat { movementBaseSpeed + bonusSpeed }
     var isAtRightEdge: Bool {
         !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
     }
@@ -78,13 +124,14 @@ struct RunSimulation {
     }
 
     var effectiveWorldSpeed: CGFloat {
-        isPractice ? 0 : Self.worldScrollSpeed(fastestPlayerSpeed: speed, rightEdgeReached: isAtRightEdge)
+        isPractice ? 0 : Self.worldScrollSpeed(fastestPlayerSpeed: speed, rightEdgeReached: isAtRightEdge,
+                                                  minimumSpeed: minimumWorldSpeed)
     }
 
     func travelSpeed(over dt: CGFloat) -> CGFloat {
         guard !onSpeedSurface else { return speed }
         let rate = log(2) / Self.speedHalfLife
-        return Self.baseSpeed + bonusSpeed * -expm1(-rate * dt) / (rate * dt)
+        return movementBaseSpeed + bonusSpeed * -expm1(-rate * dt) / (rate * dt)
     }
     var cameraCenterX: CGFloat {
         // 不在關卡右緣停住攝影機，避免末段被卡的玩家永遠不會離開畫面。
@@ -94,12 +141,15 @@ struct RunSimulation {
 
     init(level: LevelDocument, isPractice: Bool = false, section: PracticeSection? = nil,
          start singleStart: StartConfiguration? = nil, raceStart: StartConfiguration? = nil,
-         initialViewportWidth: CGFloat? = nil,
-         isCancelled: () -> Bool = { false }) throws {
+         initialViewportWidth: CGFloat? = nil, parameters: GameParameters = .init(),
+         isComputer: Bool = false, isCancelled: () -> Bool = { false }) throws {
         let startX = initialViewportWidth.map(LevelDocument.centeredStartX) ?? Self.radius
         let start = try raceStart ?? singleStart ?? level.validatedStartConfiguration(x: startX, isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
+        movementBaseSpeed = CGFloat(isComputer ? parameters.computerSpeed : parameters.playerSpeed)
+        minimumWorldSpeed = CGFloat(parameters.singleWorldSpeed)
+        boostPerContact = CGFloat(parameters.boostIncrement)
         solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
         markers = level.objects.filter { raceStart == nil ? $0.kind.isMarker : $0.kind == .finish }
         position = start.position
@@ -122,10 +172,11 @@ struct RunSimulation {
     }
 
     static func safeRunwayStarts(in level: LevelDocument, candidates: [StartConfiguration],
-                                 viewportWidth: CGFloat, isCancelled: () -> Bool) throws -> [StartConfiguration] {
+                                 viewportWidth: CGFloat, parameters: GameParameters = .init(),
+                                 isCancelled: () -> Bool) throws -> [StartConfiguration] {
         guard let first = candidates.first else { return [] }
-        var initial = try RunSimulation(level: level, start: first, isCancelled: isCancelled)
-        initial.setViewportWidth(viewportWidth)
+        let initial = try RunSimulation(level: level, start: first, initialViewportWidth: viewportWidth,
+                                        parameters: parameters, isCancelled: isCancelled)
         // 讓每個候選共用同一份碰撞索引，再以實際遊戲物理測量起跑緩衝。
         return try candidates.filter { start in
             var run = initial
@@ -162,11 +213,11 @@ struct RunSimulation {
     }
 
     static func verifiedPracticeSections(level: LevelDocument, viewportWidth: CGFloat,
-                                 witnesses: [(flipTicks: [Int], finishTick: Int)],
+                                 witnesses: [(flipTicks: [Int], finishTick: Int)], parameters: GameParameters = .init(),
                                  isCancelled: () -> Bool) -> [PracticeSection]? {
         let markers = level.objects.filter { $0.kind == .checkpoint }
         guard var initial = try? RunSimulation(level: level, isPractice: true, initialViewportWidth: viewportWidth,
-                                               isCancelled: isCancelled) else { return nil }
+                                               parameters: parameters, isCancelled: isCancelled) else { return nil }
         initial.setViewportWidth(viewportWidth)
         var sections = [UUID: PracticeSection]()
         var didFinish = false
@@ -282,7 +333,7 @@ struct RunSimulation {
 
     private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false) {
         if (supported || touchedDuringStep) && !onSpeedSurface {
-            bonusSpeed = min(Self.maximumSpeed - Self.baseSpeed, bonusSpeed + Self.boostIncrement)
+            bonusSpeed = min(Self.maximumSpeed - movementBaseSpeed, bonusSpeed + boostPerContact)
         }
         onSpeedSurface = supported
     }
@@ -343,7 +394,8 @@ struct RunSimulation {
         } else {
             if opponents == nil {
                 worldProgress += Self.worldScrollSpeed(fastestPlayerSpeed: stepSpeed,
-                                                       rightEdgeReached: isAtRightEdge) * dt
+                                                       rightEdgeReached: isAtRightEdge,
+                                                       minimumSpeed: minimumWorldSpeed) * dt
             }
             let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
             distance = min(desiredDistance, max(0, rightLimit - position.x))

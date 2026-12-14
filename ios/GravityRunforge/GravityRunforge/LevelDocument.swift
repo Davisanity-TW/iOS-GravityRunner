@@ -305,10 +305,11 @@ extension LevelDocument {
         return starts
     }
 
-    func runwayStarts(viewportWidth: CGFloat = 850, startX: CGFloat? = nil, isCancelled: () -> Bool) throws -> [StartConfiguration] {
+    func runwayStarts(viewportWidth: CGFloat = 850, startX: CGFloat? = nil,
+                       parameters: GameParameters = .init(), isCancelled: () -> Bool) throws -> [StartConfiguration] {
         let candidates = try startConfigurations(x: startX ?? Self.centeredStartX(viewportWidth: viewportWidth), isCancelled: isCancelled)
         return try RunSimulation.safeRunwayStarts(in: self, candidates: candidates, viewportWidth: viewportWidth,
-                                                  isCancelled: isCancelled)
+                                                  parameters: parameters, isCancelled: isCancelled)
     }
 
     static func supportedStarts(from candidates: [StartConfiguration]) -> [StartConfiguration] {

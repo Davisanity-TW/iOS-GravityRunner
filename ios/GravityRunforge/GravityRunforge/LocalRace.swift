@@ -27,10 +27,38 @@ struct LocalRaceParticipant {
     static func canStart(_ participants: [Self]) -> Bool {
         (2...4).contains(participants.count) && participants.contains { !$0.isComputer }
     }
+
+    static func assignStarts(to participants: [Self], human: [StartConfiguration],
+                             computer: [StartConfiguration]) -> [StartConfiguration] {
+        guard canStart(participants) else { return [] }
+        let full = (1 << participants.count) - 1
+        var placements: [Int: [Int: StartConfiguration]] = [0: [:]]
+        let candidates = (human + computer).sorted { $0.position.y < $1.position.y }
+        for start in candidates {
+            // 每組已分配人員只保留最低的結尾，讓後續起跑位有最大淨空。
+            for mask in stride(from: full - 1, through: 0, by: -1) {
+                guard let assigned = placements[mask] else { continue }
+                if let lastY = assigned.values.map(\.position.y).max(),
+                   start.position.y - lastY < 2 * RunSimulation.radius { continue }
+                for index in participants.indices {
+                    let bit = 1 << index
+                    let eligible = participants[index].isComputer ? computer : human
+                    guard mask & bit == 0, placements[mask | bit] == nil, eligible.contains(start) else { continue }
+                    var next = assigned
+                    next[index] = start
+                    placements[mask | bit] = next
+                }
+            }
+            if let complete = placements[full] {
+                return participants.indices.compactMap { complete[$0] }
+            }
+        }
+        return []
+    }
 }
 
 struct LocalRace {
-    static let minimumWorldSpeed: CGFloat = 180
+    static let minimumWorldSpeed = CGFloat(GameParameters().multiplayerWorldSpeed)
 
     enum Phase: Equatable {
         case waiting
@@ -41,6 +69,7 @@ struct LocalRace {
 
     let level: LevelDocument
     let participants: [LocalRaceParticipant]
+    private let parameters: GameParameters
     private(set) var players: [RunSimulation]
     private(set) var ready: Set<Int> = []
     private(set) var phase = Phase.waiting
@@ -49,7 +78,8 @@ struct LocalRace {
     private var accumulatedTime: TimeInterval = 0
     private var elapsedTicks = 0
 
-    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]? = nil) throws {
+    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]? = nil,
+         parameters: GameParameters = .init()) throws {
         if let start = starts.first { try level.validateForPlay(startX: start.position.x) }
         let participants = participants ?? starts.indices.map { LocalRaceParticipant(slot: $0) }
         guard participants.count == starts.count, LocalRaceParticipant.canStart(participants),
@@ -61,7 +91,11 @@ struct LocalRace {
         raceLevel.objects.removeAll { $0.kind == .checkpoint }
         self.level = raceLevel
         self.participants = participants
-        players = try starts.map { try RunSimulation(level: raceLevel, raceStart: $0) }
+        self.parameters = parameters
+        players = try zip(starts, participants).map { start, participant in
+            try RunSimulation(level: raceLevel, raceStart: start,
+                              parameters: parameters, isComputer: participant.isComputer)
+        }
         ready = Set(participants.indices.filter { participants[$0].isComputer })
     }
 
@@ -105,15 +139,15 @@ struct LocalRace {
     private mutating func advanceTick() {
         for index in players.indices where participants[index].isComputer
             && players[index].grounded && players[index].status == .running
-            && (elapsedTicks + index * 3) % 12 == 0 {
+            && (elapsedTicks + index * 3) % parameters.computerDecisionInterval == 0 {
             if shouldComputerFlip(at: index) { players[index].flip() }
         }
         elapsedTicks += 1
         let activePlayers = players.filter { $0.status == .running }
-        let fastest = activePlayers.map { $0.travelSpeed(over: RunSimulation.tick) }.max() ?? RunSimulation.baseSpeed
+        let fastest = activePlayers.map { $0.travelSpeed(over: RunSimulation.tick) }.max() ?? CGFloat(parameters.playerSpeed)
         let scrollSpeed = RunSimulation.worldScrollSpeed(fastestPlayerSpeed: fastest,
                                                        rightEdgeReached: activePlayers.contains(where: \.isAtRightEdge),
-                                                       minimumSpeed: Self.minimumWorldSpeed)
+                                                       minimumSpeed: CGFloat(parameters.multiplayerWorldSpeed))
         worldProgress += scrollSpeed * RunSimulation.tick
         // 前方角色先移動，後方角色依其更新後的位置碰撞，可貼緊但不能推穿。
         let order = players.indices.filter { players[$0].status == .running }.sorted {
@@ -145,24 +179,25 @@ struct LocalRace {
 
     private func shouldComputerFlip(at index: Int) -> Bool {
         let otherRunners = players.indices.filter { $0 != index && players[$0].status == .running }
-        let otherSpeed = otherRunners.map { players[$0].speed }.max() ?? RunSimulation.baseSpeed
+        let otherSpeed = otherRunners.map { players[$0].speed }.max() ?? CGFloat(parameters.playerSpeed)
         let otherAtEdge = otherRunners.contains { players[$0].isAtRightEdge }
         // 只預測近期地形，真正移動仍會與所有參賽者碰撞。
         func forecast(flips: Bool) -> (survival: Int, x: CGFloat) {
             var trial = players[index]
             var progress = worldProgress
             if flips { trial.flip() }
-            for tick in 1...132 {
+            let horizon = parameters.computerLookaheadTicks
+            for tick in 1...horizon {
                 let fastest = max(otherSpeed, trial.travelSpeed(over: RunSimulation.tick))
                 let scrollSpeed = RunSimulation.worldScrollSpeed(fastestPlayerSpeed: fastest,
                                                                 rightEdgeReached: otherAtEdge || trial.isAtRightEdge,
-                                                                minimumSpeed: Self.minimumWorldSpeed)
+                                                                minimumSpeed: CGFloat(parameters.multiplayerWorldSpeed))
                 progress += scrollSpeed * RunSimulation.tick
                 trial.advanceRaceTick(worldProgress: progress, opponents: [])
-                if trial.status == .won { return (134, trial.position.x) }
+                if trial.status == .won { return (horizon + 2, trial.position.x) }
                 if trial.status == .dead { return (tick, trial.position.x) }
             }
-            return (133, trial.position.x)
+            return (horizon + 1, trial.position.x)
         }
 
         let keep = forecast(flips: false)

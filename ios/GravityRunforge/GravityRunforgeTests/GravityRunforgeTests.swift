@@ -2,6 +2,46 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    func testCustomGameParametersReachSimulationAndPersist() throws {
+        let suite = "game-parameters-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(GameParameters.load(from: defaults), GameParameters())
+
+        var rules = GameParameters()
+        rules.playerSpeed = 210
+        rules.computerSpeed = 150
+        rules.singleWorldSpeed = 200
+        rules.multiplayerWorldSpeed = 170
+        rules.computerStrength = 5
+        rules.boostIncrement = 25
+        rules.save(to: defaults)
+        XCTAssertEqual(GameParameters.load(from: defaults), rules)
+        XCTAssertLessThan(rules.computerDecisionInterval, GameParameters().computerDecisionInterval)
+        XCTAssertGreaterThan(rules.computerLookaheadTicks, GameParameters().computerLookaheadTicks)
+
+        var level = makeLevel()
+        level.objects.removeAll { $0.position == CGPoint(x: 60, y: 220) }
+        level.objects.append(EditorObject(kind: .speed, position: CGPoint(x: 60, y: 220)))
+        let runner = try RunSimulation(level: level, parameters: rules)
+        XCTAssertEqual(runner.speed, 235)
+        XCTAssertEqual(runner.effectiveWorldSpeed, 225)
+        let roster = LocalRaceParticipant.configured(from: [.human, .computer, .empty, .empty])
+        let starts = Array(try level.startConfigurations().prefix(2))
+        let race = try LocalRace(level: level, starts: starts, participants: roster, parameters: rules)
+        XCTAssertEqual(race.players.map(\.speed), [210, 150])
+        XCTAssertEqual(rules.multiplayerValidation.singleWorldSpeed, 170)
+    }
+
+    func testDifferentHumanAndComputerSpeedsCanUseDifferentStarts() {
+        let low = StartConfiguration(position: CGPoint(x: 100, y: 35), gravity: 1)
+        let close = StartConfiguration(position: CGPoint(x: 100, y: 45), gravity: -1)
+        let high = StartConfiguration(position: CGPoint(x: 100, y: 80), gravity: -1)
+        let roster = LocalRaceParticipant.configured(from: [.computer, .human, .empty, .empty])
+        XCTAssertEqual(LocalRaceParticipant.assignStarts(to: roster, human: [low], computer: [close, high]), [high, low])
+        XCTAssertTrue(LocalRaceParticipant.assignStarts(to: roster, human: [low], computer: [close]).isEmpty)
+    }
+
     func testWorldScrollFloorOffsetAndRightEdgeOverride() throws {
         XCTAssertEqual(RunSimulation.baseSpeed, 180)
         XCTAssertEqual(RunSimulation.worldFollowSpeedOffset, 10)

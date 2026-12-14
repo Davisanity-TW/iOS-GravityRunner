@@ -59,24 +59,26 @@ struct PlayabilityAnalyzer {
         return min(level.dimensions.width, max(0, rightmostFinish + 2 * RunSimulation.radius))
     }
 
-    static func analyzeForPlay(_ map: LevelDocument, viewportWidth: CGFloat, bundledMapID: UUID?) -> Report {
+    static func analyzeForPlay(_ map: LevelDocument, viewportWidth: CGFloat, bundledMapID: UUID?,
+                               parameters: GameParameters = .init()) -> Report {
         let hints = map.id == bundledMapID ? bundledSampleWitnesses : []
         // 先用較小前緣搜尋，未確認時才用剩餘預算擴大搜尋。
         let compactLimits = Limits.forMap(map, compact: true)
         let started = ProcessInfo.processInfo.systemUptime
         let compact = analyze(level: map, viewportWidth: viewportWidth, limits: compactLimits,
-                              requiresStartRunway: true, startingWitnesses: hints)
+                              requiresStartRunway: true, startingWitnesses: hints, parameters: parameters)
         guard compact.verdict == .inconclusive, !Task.isCancelled else { return compact }
         var expandedLimits = compactLimits
         expandedLimits.maxFrontier = 256
         let remaining = max(24, compactLimits.timeLimit) - (ProcessInfo.processInfo.systemUptime - started)
         expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
         guard expandedLimits.timeLimit > 0 else { return compact }
-        return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true)
+        return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true,
+                       parameters: parameters)
     }
 
     static func verifiedStarts(in map: LevelDocument, runway: [StartConfiguration], viewportWidth: CGFloat,
-                               report: Report) -> [StartConfiguration] {
+                               report: Report, parameters: GameParameters = .init()) -> [StartConfiguration] {
         guard report.verdict == .playable, let primary = runway.first,
               primary == (try? map.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: viewportWidth),
                                                      isCancelled: { Task.isCancelled })) else { return [] }
@@ -89,7 +91,8 @@ struct PlayabilityAnalyzer {
             guard remaining > 0, !Task.isCancelled else { break }
             limits.timeLimit = remaining / Double(runway.count - index - 1)
             let alternateReport = analyze(level: map, viewportWidth: viewportWidth, limits: limits,
-                                          startingWitnesses: report.witnesses, continuingFrom: alternative)
+                                          startingWitnesses: report.witnesses, continuingFrom: alternative,
+                                          parameters: parameters)
             if alternateReport.verdict == .playable { verified.append(alternative) }
         }
         return verified
@@ -113,7 +116,7 @@ struct PlayabilityAnalyzer {
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
                         requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [],
                         continuingFrom start: StartConfiguration? = nil, startX: CGFloat? = nil, isPractice: Bool = false,
-                        isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+                        parameters: GameParameters = .init(), isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -156,7 +159,7 @@ struct PlayabilityAnalyzer {
                 try level.validatedStartConfiguration(x: x, isCancelled: { interruption() != nil })
             }
             initial = try RunSimulation(level: level, isPractice: isPractice, start: explicitStart, initialViewportWidth: viewportWidth,
-                                        isCancelled: { interruption() != nil })
+                                        parameters: parameters, isCancelled: { interruption() != nil })
         } catch {
             if let stopped = interruption() { return stopped }
             return Report(.unplayable, error.localizedDescription,
@@ -194,7 +197,8 @@ struct PlayabilityAnalyzer {
         }
 
         // 觸發終點時玩家右緣至多在最後終點右方一個身寬，且畫面左界每步至少推進世界基速。
-        let completeTicks = Int(ceil(finishSearchDistance(level) / (RunSimulation.worldSpeed * RunSimulation.tick))) + 2
+        let minimumProgressSpeed = isPractice ? parameters.playerSpeed : parameters.singleWorldSpeed
+        let completeTicks = Int(ceil(finishSearchDistance(level) / (CGFloat(minimumProgressSpeed) * RunSimulation.tick))) + 2
         let tickLimit = min(limits.maxTicks ?? completeTicks, completeTicks)
         let initialContact = supports.contact(initial, fromX: initial.position.x)
         var initialRoute = Route()

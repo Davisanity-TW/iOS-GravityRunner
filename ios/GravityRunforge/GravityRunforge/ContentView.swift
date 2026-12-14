@@ -248,6 +248,13 @@ private struct SettingsView: View {
                     .accessibilityLabel(RunnerPalette.computer.label)
             }
             .frame(maxWidth: 700)
+            NavigationLink {
+                GameParametersView()
+            } label: {
+                MainMenuButtonLabel("遊戲參數")
+            }
+            .buttonStyle(PressFeedbackStyle(showGlow: false))
+            .frame(width: 220)
             Spacer(minLength: 0)
         }
         .padding(16)
@@ -279,6 +286,115 @@ private struct SettingsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(selected ? .cyan : .white.opacity(0.2), lineWidth: selected ? 2 : 1)
         }
+    }
+}
+
+private struct GameParametersView: View {
+    private enum Parameter: String, CaseIterable, Identifiable {
+        case player = "玩家基本速度"
+        case computer = "電腦基本速度"
+        case singleWorld = "單人地圖基本速度"
+        case multiplayerWorld = "多人地圖基本速度"
+        case strength = "電腦強度"
+        case boost = "加速方塊增速"
+
+        var id: Self { self }
+
+        var key: WritableKeyPath<GameParameters, Int> {
+            switch self {
+            case .player: \.playerSpeed
+            case .computer: \.computerSpeed
+            case .singleWorld: \.singleWorldSpeed
+            case .multiplayerWorld: \.multiplayerWorldSpeed
+            case .strength: \.computerStrength
+            case .boost: \.boostIncrement
+            }
+        }
+
+        var range: ClosedRange<Int> {
+            switch self {
+            case .strength: GameParameters.strengthRange
+            case .boost: GameParameters.boostRange
+            default: GameParameters.speedRange
+            }
+        }
+
+        var unit: String { self == .strength ? "級" : "點/秒" }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var parameters = GameParameters.load()
+    @State private var editing: Parameter?
+    @State private var input = ""
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                BackButton { dismiss() }
+                Spacer()
+                Text("遊戲參數").font(.title2.bold())
+                Spacer()
+                Button("恢復預設") { parameters = .init() }
+                    .buttonStyle(.bordered)
+            }
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(Parameter.allCases) { parameter in
+                        parameterRow(parameter)
+                    }
+                }
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(16)
+        .foregroundStyle(.white)
+        .background { MapPickerBackdrop() }
+        .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: parameters) { _, value in value.save() }
+        .alert(editing?.rawValue ?? "輸入數值", isPresented: Binding(
+            get: { editing != nil }, set: { if !$0 { editing = nil } }
+        ), presenting: editing) { parameter in
+            TextField("數值", text: $input).keyboardType(.numberPad)
+            Button("取消", role: .cancel) {}
+            Button("套用") {
+                if let value = Int(input.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    parameters[keyPath: parameter.key] = GameParameters.clamp(value, to: parameter.range)
+                }
+            }
+        } message: { parameter in
+            Text("範圍 \(parameter.range.lowerBound)～\(parameter.range.upperBound) \(parameter.unit)")
+        }
+    }
+
+    private func parameterRow(_ parameter: Parameter) -> some View {
+        let current = parameters[keyPath: parameter.key]
+        let range = Double(parameter.range.lowerBound)...Double(parameter.range.upperBound)
+        return HStack(spacing: 12) {
+            Text(parameter.rawValue)
+                .font(.callout.bold())
+                .frame(width: 132, alignment: .leading)
+            Slider(value: Binding(
+                get: { Double(parameters[keyPath: parameter.key]) },
+                set: { parameters[keyPath: parameter.key] = Int($0) }
+            ), in: range, step: 1)
+            .tint(.cyan)
+            .accessibilityLabel(parameter.rawValue)
+            Button {
+                input = String(current)
+                editing = parameter
+            } label: {
+                Text("\(current) \(parameter.unit)")
+                    .font(.callout.monospacedDigit().bold())
+                    .frame(minWidth: 74)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("輸入\(parameter.rawValue)")
+            .accessibilityValue(String(current))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .modifier(MapPickerCardSurface(isSelected: false))
     }
 }
 
@@ -483,12 +599,12 @@ struct GameView: View {
 
     init(level: LevelDocument, isPractice: Bool = false,
          practiceSection: RunSimulation.PracticeSection? = nil, showsMapName: Bool = false,
-         start: StartConfiguration? = nil) {
+         start: StartConfiguration? = nil, parameters: GameParameters = .load()) {
         mapName = showsMapName ? level.name : nil
         self.isPractice = isPractice
         hasPracticeCheckpoint = practiceSection != nil
         _scene = State(initialValue: GameScene(level: level, isPractice: isPractice,
-                                              practiceSection: practiceSection, start: start))
+                                              practiceSection: practiceSection, start: start, parameters: parameters))
     }
 
     private var simulationActive: Bool { scenePhase == .active && pauseMode.isPlaying }
@@ -1070,10 +1186,11 @@ private struct EditorView: View {
         playerCapacity = nil
         verifiedPlayerCapacity = nil
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let parameters = GameParameters.load()
         let width = gameViewportWidth
         guard width > 0 else { return }
         let task = Task.detached(priority: .utility) { () -> (CGPoint?, Int)? in
-            guard let starts = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }) else { return nil }
+            guard let starts = try? map.runwayStarts(viewportWidth: width, parameters: parameters, isCancelled: { Task.isCancelled }) else { return nil }
             return (try? map.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: width),
                                                isCancelled: { Task.isCancelled }).position,
                     LevelDocument.supportedStarts(from: starts).count)
@@ -1090,15 +1207,16 @@ private struct EditorView: View {
 
     private func analyzeMap(viewportWidth: CGFloat) {
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let parameters = GameParameters.load()
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
         let task = Task.detached(priority: .userInitiated) {
             let report = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .forMap(map),
-                                                      requiresStartRunway: true) { Task.isCancelled }
+                                                      requiresStartRunway: true, parameters: parameters) { Task.isCancelled }
             guard report.verdict == .playable,
-                  let runway = try? map.runwayStarts(viewportWidth: viewportWidth, isCancelled: { Task.isCancelled })
+                  let runway = try? map.runwayStarts(viewportWidth: viewportWidth, parameters: parameters, isCancelled: { Task.isCancelled })
             else { return (report, Optional<Int>.none) }
             let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
-                                                             report: report)
+                                                             report: report, parameters: parameters)
             return (report, LevelDocument.supportedStarts(from: starts).count)
         }
         analysisTask = task
@@ -1420,20 +1538,21 @@ private struct MapLibraryView: View {
         capacityLabels = [:]
         guard viewportRatio.isFinite, viewportRatio > 0 else { return }
 
+        let parameters = GameParameters.load()
         // 逐張在背景驗證，關閉清單或地圖版本變動時取消舊結果。
         for map in maps {
             guard !Task.isCancelled else { return }
             let worker = Task.detached(priority: .utility) {
                 let width = viewportRatio * map.canvasHeight
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil)
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil, parameters: parameters)
                 switch report.verdict {
                 case .unplayable: return "無法遊玩"
                 case .inconclusive: return "尚未確認遊玩人數"
                 case .playable:
-                    guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled })
+                    guard let runway = try? map.runwayStarts(viewportWidth: width, parameters: parameters, isCancelled: { Task.isCancelled })
                     else { return "尚未確認遊玩人數" }
                     let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
-                                                                     viewportWidth: width, report: report)
+                                                                     viewportWidth: width, report: report, parameters: parameters)
                     return LevelDocument.playerCapacityLabel(LevelDocument.supportedStarts(from: verified).count)
                 }
             }
