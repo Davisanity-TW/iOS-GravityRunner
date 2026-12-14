@@ -90,14 +90,36 @@ final class GravityRunforgeTests: XCTestCase {
             CGPoint(x: 100, y: 50), CGPoint(x: 300, y: 50),
             CGPoint(x: 100, y: 150), CGPoint(x: 300, y: 150)
         ]
-        let two = LocalRaceTouchLayout(size: size, playerCount: 2)
+        func humans(_ count: Int) -> [LocalRaceParticipant] {
+            (0..<count).map { LocalRaceParticipant(slot: $0) }
+        }
+        let two = LocalRaceTouchLayout(size: size, participants: humans(2))
         XCTAssertEqual(two.players(at: Array(points.prefix(2))), [0, 1])
         XCTAssertEqual(two.players(at: points), [0, 0, 1, 1])
-        XCTAssertEqual(LocalRaceTouchLayout(size: size, playerCount: 3).players(at: points), [0, 1, 2])
-        let four = LocalRaceTouchLayout(size: size, playerCount: 4)
+        XCTAssertEqual(LocalRaceTouchLayout(size: size, participants: humans(3)).players(at: points), [0, 1, 2])
+        let four = LocalRaceTouchLayout(size: size, participants: humans(4))
         XCTAssertEqual(four.players(at: points), [0, 1, 2, 3])
         XCTAssertEqual(four.players(at: [points[0], points[0], CGPoint(x: 200, y: 100)]), [0, 0, 3])
         XCTAssertEqual(four.players(at: [CGPoint(x: -1, y: 30), CGPoint(x: 400, y: 50)]), [])
+    }
+
+    func testComputerPlayersNeverReserveTouchZones() {
+        let size = CGSize(width: 400, height: 200)
+        let corners = [CGPoint(x: 20, y: 20), CGPoint(x: 380, y: 20),
+                       CGPoint(x: 20, y: 180), CGPoint(x: 380, y: 180)]
+        let mixed = LocalRaceParticipant.configured(from: [.computer, .human, .computer, .human])
+        let halves = LocalRaceTouchLayout(size: size, participants: mixed)
+        XCTAssertEqual(halves.slotCount, 2)
+        XCTAssertEqual(halves.rect(for: 0), CGRect(x: 0, y: 0, width: 200, height: 200))
+        XCTAssertEqual(halves.rect(for: 1), CGRect(x: 200, y: 0, width: 200, height: 200))
+        XCTAssertEqual(corners.map { halves.players(at: [$0]) }, [[1], [3], [1], [3]])
+
+        let solo = LocalRaceParticipant.configured(from: [.computer, .computer, .empty, .human])
+        let full = LocalRaceTouchLayout(size: size, participants: solo)
+        XCTAssertEqual(full.slotCount, 1)
+        XCTAssertEqual(full.rect(for: 0), CGRect(origin: .zero, size: size))
+        XCTAssertEqual(corners.map { full.players(at: [$0]) }, [[2], [2], [2], [2]])
+        XCTAssertEqual(full.players(at: [CGPoint(x: 401, y: 50)]), [])
     }
 
     func testAllPlayersReadyBeforeCountdownAndEachFlipIsIndependent() throws {

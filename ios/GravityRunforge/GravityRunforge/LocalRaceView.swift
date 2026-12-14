@@ -114,7 +114,6 @@ struct LocalRaceView: View {
     @State private var ready: Set<Int> = []
     let level: LevelDocument
     let participants: [LocalRaceParticipant]
-    private var playerCount: Int { participants.count }
 
     init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]) {
         self.level = level
@@ -219,12 +218,13 @@ struct LocalRaceView: View {
 
     private func touchBoard(_ scene: LocalRaceScene) -> some View {
         GeometryReader { proxy in
-            let layout = LocalRaceTouchLayout(size: proxy.size, playerCount: playerCount)
+            let layout = LocalRaceTouchLayout(size: proxy.size, participants: participants)
             ZStack(alignment: .topLeading) {
                 if phase != .running {
-                    ForEach(0..<layout.slotCount, id: \.self) { index in
-                        let rect = layout.rect(for: index)
-                        zone(index, rect: rect)
+                    ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
+                        let index = layout.playerIndex(for: zoneIndex)
+                        zone(index, rect: layout.rect(for: zoneIndex),
+                             upsideDown: layout.humanPlayerIndices.count == 4 && zoneIndex < 2)
                             .accessibilityHidden(true)
                             .allowsHitTesting(false)
                     }
@@ -234,11 +234,9 @@ struct LocalRaceView: View {
         }
     }
 
-    private func zone(_ index: Int, rect: CGRect) -> some View {
-        let active = index < playerCount
+    private func zone(_ index: Int?, rect: CGRect, upsideDown: Bool) -> some View {
         let colors: [Color] = [.cyan, .red, .yellow, .green]
-        let computer = active && participants[index].isComputer
-        let color = active && !computer ? colors[participants[index].slot] : Color.gray
+        let color = index.map { colors[participants[$0].slot] } ?? .gray
         let waiting = phase == .waiting
         return ZStack(alignment: waiting ? .center : .bottomLeading) {
             Rectangle()
@@ -246,7 +244,7 @@ struct LocalRaceView: View {
                 .overlay {
                     Rectangle().strokeBorder(color.opacity(waiting ? 0.7 : 0.32), lineWidth: 1)
                 }
-            if active {
+            if let index {
                 VStack(spacing: 4) {
                     Text(participants[index].title)
                         .font(waiting ? .headline : .caption.bold())
@@ -259,7 +257,7 @@ struct LocalRaceView: View {
                 .padding(.vertical, waiting ? 8 : 3)
                 .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
                 .foregroundStyle(color)
-                .rotationEffect(.degrees(playerCount == 4 && index < 2 ? 180 : 0))
+                .rotationEffect(.degrees(upsideDown ? 180 : 0))
                 .padding(5)
             }
         }
@@ -281,11 +279,22 @@ private extension LocalRaceParticipant {
 
 struct LocalRaceTouchLayout {
     let size: CGSize
-    let playerCount: Int
+    let humanPlayerIndices: [Int]
 
-    var slotCount: Int { playerCount == 2 ? 2 : 4 }
+    init(size: CGSize, participants: [LocalRaceParticipant]) {
+        self.size = size
+        // 版面壓縮空位及電腦格，但保留實際比賽的玩家索引。
+        humanPlayerIndices = participants.indices.filter { !participants[$0].isComputer }
+    }
+
+    var slotCount: Int { humanPlayerIndices.count <= 2 ? humanPlayerIndices.count : 4 }
+
+    func playerIndex(for zoneIndex: Int) -> Int? {
+        humanPlayerIndices.indices.contains(zoneIndex) ? humanPlayerIndices[zoneIndex] : nil
+    }
 
     func rect(for index: Int) -> CGRect {
+        if slotCount <= 1 { return CGRect(origin: .zero, size: size) }
         let width = size.width / 2
         let height = size.height / CGFloat(slotCount / 2)
         return CGRect(x: CGFloat(index % 2) * width, y: CGFloat(index / 2) * height,
@@ -294,7 +303,12 @@ struct LocalRaceTouchLayout {
 
     func players(at points: [CGPoint]) -> [Int] {
         // 每根手指依落點分派；就緒及空中翻轉各自由遊戲規則判斷。
-        points.compactMap { point in (0..<playerCount).first { rect(for: $0).contains(point) } }.sorted()
+        points.compactMap { point in
+            guard let zoneIndex = humanPlayerIndices.indices.first(where: { rect(for: $0).contains(point) }) else {
+                return nil
+            }
+            return humanPlayerIndices[zoneIndex]
+        }.sorted()
     }
 }
 
@@ -325,8 +339,8 @@ private struct LocalRaceTouchView: UIViewRepresentable {
         var onPress: (([Int]) -> Void)?
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: participants.count)
-            let players = layout.players(at: touches.map { $0.location(in: self) }).filter { !participants[$0].isComputer }
+            let layout = LocalRaceTouchLayout(size: bounds.size, participants: participants)
+            let players = layout.players(at: touches.map { $0.location(in: self) })
             guard !players.isEmpty else { return }
             onPress?(players)
         }
@@ -337,8 +351,8 @@ private struct LocalRaceTouchView: UIViewRepresentable {
         }
 
         func updateAccessibility() {
-            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: participants.count)
-            accessibilityElements = participants.indices.filter { !participants[$0].isComputer }.map { index in
+            let layout = LocalRaceTouchLayout(size: bounds.size, participants: participants)
+            accessibilityElements = layout.humanPlayerIndices.enumerated().map { zoneIndex, index in
                 let element = PlayerControl(accessibilityContainer: self)
                 element.accessibilityLabel = participants[index].title
                 element.accessibilityValue = phase == .waiting
@@ -346,7 +360,7 @@ private struct LocalRaceTouchView: UIViewRepresentable {
                     : (phase == .running ? "翻轉重力" : nil)
                 element.accessibilityIdentifier = "local-race-player-\(index + 1)"
                 element.accessibilityTraits = .button
-                element.accessibilityFrameInContainerSpace = layout.rect(for: index)
+                element.accessibilityFrameInContainerSpace = layout.rect(for: zoneIndex)
                 element.activate = { [weak self] in self?.onPress?([index]) }
                 return element
             }
