@@ -2,6 +2,28 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    func testCenteredStartIgnoresLeftEdgeAndUsesActualViewportWidth() throws {
+        var level = makeLevel()
+        level.objects.removeAll { $0.kind == .finish }
+        level.objects.append(EditorObject(kind: .finish, position: CGPoint(x: 580, y: 120), spansMapHeight: true))
+        for width: CGFloat in [400, 480] {
+            let starts = try level.runwayStarts(viewportWidth: width, isCancelled: { false })
+            XCTAssertFalse(starts.isEmpty)
+            XCTAssertTrue(starts.allSatisfy { $0.position.x == width / 2 })
+            let run = try RunSimulation(level: level, initialViewportWidth: width)
+            XCTAssertEqual(run.position.x, width / 2)
+            XCTAssertEqual(run.visibleLeft, 0)
+            let practice = try RunSimulation(level: level, isPractice: true, initialViewportWidth: width)
+            XCTAssertEqual(practice.position.x, width / 2)
+            XCTAssertEqual(practice.visibleLeft, 0)
+        }
+        let leftOnly = LevelDocument(name: "Left", objects: level.objects.filter {
+            $0.kind == .finish || $0.position.x < 100
+        }, canvasHeight: level.canvasHeight)
+        XCTAssertFalse(try leftOnly.startConfigurations().isEmpty)
+        XCTAssertThrowsError(try RunSimulation(level: leftOnly, initialViewportWidth: 480))
+    }
+
     func testMultiplayerSlotsAndComputerReadiness() throws {
         XCTAssertEqual(LocalRaceSlot.human.next.next.next, .human)
         let participants = LocalRaceParticipant.configured(from: [.human, .empty, .computer, .empty])
@@ -158,7 +180,7 @@ final class GravityRunforgeTests: XCTestCase {
     func testSingleSurfaceCannotBeUsedForMultiplayer() throws {
         let platform = EditorObject(kind: .platform, position: CGPoint(x: 135, y: 120), size: 90)
         let map = LevelDocument(name: "Compact", objects: [platform], canvasHeight: 175)
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 1)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 1)
         XCTAssertTrue(try drawStarts(in: map, count: 2).isEmpty)
     }
 
@@ -174,7 +196,7 @@ final class GravityRunforgeTests: XCTestCase {
         let map = LevelDocument(name: "Exact gap", objects: [floor, ceiling, extensionFloor, extensionCeiling],
                                 canvasHeight: 130)
         XCTAssertEqual(try map.startConfigurations().count, 2)
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 1)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 1)
     }
 
     func testStartingOnSpeedBlockDoesNotPreBoostOnePlayer() throws {
@@ -191,7 +213,7 @@ final class GravityRunforgeTests: XCTestCase {
     func testTwoPlatformsProvideFourSeparateFaces() throws {
         let level = makeLevel()
         XCTAssertEqual(try level.startConfigurations().count, 4)
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try level.runwayStarts(isCancelled: { false })).count, 4)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try level.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 4)
         for count in 2...4 {
             let race = try makeRace(level, count: count)
             XCTAssertEqual(race.players.count, count)
@@ -216,7 +238,7 @@ final class GravityRunforgeTests: XCTestCase {
         let map = LevelDocument(name: "Overlapping starts", objects: platforms, canvasHeight: 200)
         let candidates = try map.startConfigurations()
         XCTAssertEqual(candidates.count, 3)
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 2)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 2)
         for _ in 0..<20 {
             let solo = try XCTUnwrap(drawStarts(in: map, count: 1).first)
             XCTAssertTrue(candidates.contains(solo))
@@ -234,7 +256,7 @@ final class GravityRunforgeTests: XCTestCase {
         let wall = EditorObject(kind: .hazard, position: CGPoint(x: 42, y: 114), size: 28)
         let map = makeLevel(extra: [lowerFace, wall])
         XCTAssertTrue(try map.startConfigurations().contains { $0.position.y == 114 })
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 3)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 3)
         for count in 1...3 {
             XCTAssertTrue(try drawStarts(in: map, count: count).allSatisfy { $0.position.y != 114 })
         }
@@ -251,8 +273,13 @@ final class GravityRunforgeTests: XCTestCase {
             EditorObject(kind: .platform, position: CGPoint(x: 150, y: 50), size: 100),
             EditorObject(kind: .hazard, position: CGPoint(x: 350, y: 200), size: 200)
         ]
-        let map = LevelDocument(name: "Trapped", objects: objects, mapSize: .xs, canvasHeight: 600)
-        let runway = try map.runwayStarts(isCancelled: { false })
+        let centeredObjects = objects.map { object in
+            var shifted = object
+            shifted.position.x += LevelDocument.centeredStartX(viewportWidth: 850) - RunSimulation.radius
+            return shifted
+        }
+        let map = LevelDocument(name: "Trapped", objects: centeredObjects, mapSize: .xs, canvasHeight: 600)
+        let runway = try map.runwayStarts(viewportWidth: 850, isCancelled: { false })
         XCTAssertEqual(runway.count, 4)
         let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: 850, bundledMapID: nil)
         XCTAssertEqual(report.verdict, .playable)
@@ -265,7 +292,7 @@ final class GravityRunforgeTests: XCTestCase {
         var map = makeLevel(extra: [offMap])
         map.mapSize = .xs
         XCTAssertThrowsError(try map.validateForPlay())
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 4)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 4)
     }
 
     func testSingleRunKeepsSelectedUpsideDownStartOnRetry() throws {
@@ -284,13 +311,13 @@ final class GravityRunforgeTests: XCTestCase {
     func testStartCapacityMatchesRaceWithMarkersNearTheLeftEdge() throws {
         let checkpoint = EditorObject(kind: .checkpoint, position: CGPoint(x: 14, y: 46), size: 28)
         let map = makeLevel(extra: [checkpoint])
-        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(isCancelled: { false })).count, 3)
+        XCTAssertEqual(LevelDocument.supportedStarts(from: try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).count, 3)
         XCTAssertEqual(try drawStarts(in: map, count: 3).count, 3)
         XCTAssertTrue(try drawStarts(in: map, count: 4).isEmpty)
 
         let finish = EditorObject(kind: .finish, position: CGPoint(x: 20, y: 120), spansMapHeight: true)
         let shortMap = makeLevel(extra: [finish])
-        XCTAssertTrue(LevelDocument.supportedStarts(from: try shortMap.runwayStarts(isCancelled: { false })).isEmpty)
+        XCTAssertTrue(LevelDocument.supportedStarts(from: try shortMap.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).isEmpty)
         XCTAssertTrue(try drawStarts(in: shortMap, count: 2).isEmpty)
     }
 
@@ -305,7 +332,7 @@ final class GravityRunforgeTests: XCTestCase {
     }
 
     private func drawStarts(in map: LevelDocument, count: Int) throws -> [StartConfiguration] {
-        let runway = try map.runwayStarts(isCancelled: { false })
+        let runway = try map.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })
         return LevelDocument.randomStarts(from: runway, playerCount: count)
     }
 

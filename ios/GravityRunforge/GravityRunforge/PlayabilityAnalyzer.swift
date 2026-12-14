@@ -78,7 +78,8 @@ struct PlayabilityAnalyzer {
     static func verifiedStarts(in map: LevelDocument, runway: [StartConfiguration], viewportWidth: CGFloat,
                                report: Report) -> [StartConfiguration] {
         guard report.verdict == .playable, let primary = runway.first,
-              primary == (try? map.startConfiguration(isCancelled: { Task.isCancelled })) else { return [] }
+              primary == (try? map.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: viewportWidth),
+                                                     isCancelled: { Task.isCancelled })) else { return [] }
         // 地圖仍須從預設起點證明有兩條分路。額外起點各自證明至少能通關一次。
         var verified = [primary]
         var limits = Limits.forMap(map, compact: true)
@@ -111,7 +112,8 @@ struct PlayabilityAnalyzer {
     // 同步、可取消的核心；由呼叫端在背景 Task 執行。
     static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits = .init(),
                         requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [],
-                        continuingFrom start: StartConfiguration? = nil, isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+                        continuingFrom start: StartConfiguration? = nil, startX: CGFloat? = nil, isPractice: Bool = false,
+                        isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -150,7 +152,11 @@ struct PlayabilityAnalyzer {
 
         var initial: RunSimulation
         do {
-            initial = try RunSimulation(level: level, start: start, isCancelled: { interruption() != nil })
+            let explicitStart = try start ?? startX.map { x in
+                try level.validatedStartConfiguration(x: x, isCancelled: { interruption() != nil })
+            }
+            initial = try RunSimulation(level: level, isPractice: isPractice, start: explicitStart, initialViewportWidth: viewportWidth,
+                                        isCancelled: { interruption() != nil })
         } catch {
             if let stopped = interruption() { return stopped }
             return Report(.unplayable, error.localizedDescription,

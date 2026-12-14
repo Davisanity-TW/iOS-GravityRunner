@@ -80,6 +80,7 @@ final class GameScene: SKScene {
     private let practiceSection: RunSimulation.PracticeSection?
     private var usePracticeSection = true
     private let start: StartConfiguration?
+    private var document: LevelDocument?
 
     init(level: LevelDocument? = nil, isPractice: Bool = false,
          practiceSection: RunSimulation.PracticeSection? = nil, start: StartConfiguration? = nil) {
@@ -91,7 +92,7 @@ final class GameScene: SKScene {
         backgroundColor = SKColor(red: 0.02, green: 0.05, blue: 0.09, alpha: 1)
         do {
             let document = try level ?? LevelDocument.sampleLevel()
-            run = try RunSimulation(level: document, isPractice: isPractice, section: practiceSection, start: start)
+            self.document = document
             size.height = document.canvasHeight
         } catch { message.text = error.localizedDescription }
     }
@@ -111,11 +112,11 @@ final class GameScene: SKScene {
         message.fontColor = .white
         message.zPosition = 20
         followCamera.addChild(message)
+        resizeViewport(view.bounds.size)
         guard let run else { return }
         physicsWorld.gravity = .zero
         addLevelGeometry(run.level)
         addChild(player)
-        resizeViewport(view.bounds.size)
         render()
     }
 
@@ -126,12 +127,19 @@ final class GameScene: SKScene {
     }
 
     func resizeViewport(_ viewport: CGSize) {
-        guard let run, viewport.width > 0, viewport.height > 0 else { return }
+        guard let document, viewport.width > 0, viewport.height > 0 else { return }
         // 地圖高度決定遊戲尺度，裝置比例只改可視寬度，不改世界座標。
-        size = CGSize(width: viewport.width * run.level.canvasHeight / viewport.height,
-                      height: run.level.canvasHeight)
+        size = CGSize(width: viewport.width * document.canvasHeight / viewport.height,
+                      height: document.canvasHeight)
         scaleMode = .aspectFit
-        self.run?.setViewportWidth(size.width)
+        if run == nil {
+            do {
+                run = try RunSimulation(level: document, isPractice: isPractice, section: practiceSection,
+                                        start: start, initialViewportWidth: size.width)
+            } catch { message.text = error.localizedDescription }
+        } else {
+            run?.setViewportWidth(size.width)
+        }
         message.position = CGPoint(x: 0, y: -size.height / 2 + 24)
         render()
     }
@@ -168,8 +176,8 @@ final class GameScene: SKScene {
         guard let level = run?.level else { return }
         if !keepingPracticeSection { usePracticeSection = false }
         let section = usePracticeSection ? practiceSection : nil
-        run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start)
-        run?.setViewportWidth(size.width)
+        run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start,
+                                 initialViewportWidth: size.width)
         lastUpdate = nil
         runningFramePhase = 0
         render()

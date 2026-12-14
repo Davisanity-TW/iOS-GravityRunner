@@ -60,7 +60,7 @@ struct PracticeView: View {
                             .foregroundStyle(.black)
 
                             NavigationLink {
-                                PracticePreview(level: selected)
+                                PracticePreview(level: selected, viewportWidth: ratio * selected.canvasHeight)
                             } label: {
                                 Label("Preview", systemImage: "map")
                                     .font(.callout.bold())
@@ -171,11 +171,10 @@ struct PracticeView: View {
                 let viewportWidth = viewportRatio * map.canvasHeight
                 let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewportWidth,
                                                                 bundledMapID: bundledMapID)
-                let sections = report.verdict == .playable
-                    ? RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
-                                                     witnesses: report.witnesses.map { ($0.flipTicks, $0.finishTick) },
-                                                     isCancelled: { Task.isCancelled })
-                    : nil
+                var sections: [RunSimulation.PracticeSection]?
+                if report.verdict == .playable {
+                    sections = practiceSections(for: map, viewportWidth: viewportWidth, report: report)
+                }
                 let runway = sections == nil ? [] :
                     (try? map.runwayStarts(viewportWidth: viewportWidth, isCancelled: { Task.isCancelled })) ?? []
                 let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
@@ -201,6 +200,20 @@ struct PracticeView: View {
         }
         scanComplete = true
     }
+    nonisolated private func practiceSections(for map: LevelDocument, viewportWidth: CGFloat,
+                                              report: PlayabilityAnalyzer.Report) -> [RunSimulation.PracticeSection]? {
+        func replay(_ witnesses: [PlayabilityAnalyzer.Witness]) -> [RunSimulation.PracticeSection]? {
+            RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
+                witnesses: witnesses.map { ($0.flipTicks, $0.finishTick) }, isCancelled: { Task.isCancelled })
+        }
+        if let sections = replay(report.witnesses) { return sections }
+        guard !Task.isCancelled else { return nil }
+        // 練習模式沒有遊戲世界的追速限制，翻轉時間可能不同。
+        let practice = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
+                limits: .forMap(map, compact: true), startingWitnesses: report.witnesses, isPractice: true)
+        return practice.verdict == .playable ? replay(practice.witnesses) : nil
+    }
+
 }
 
 struct MapPreviewTheme {
@@ -299,9 +312,9 @@ private struct PracticePreview: View {
     let level: LevelDocument
     private let startPosition: CGPoint?
 
-    init(level: LevelDocument) {
+    init(level: LevelDocument, viewportWidth: CGFloat) {
         self.level = level
-        startPosition = try? level.startPosition()
+        startPosition = try? level.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: viewportWidth)).position
     }
 
     var body: some View {

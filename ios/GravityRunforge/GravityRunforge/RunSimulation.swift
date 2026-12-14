@@ -80,8 +80,10 @@ struct RunSimulation {
 
     init(level: LevelDocument, isPractice: Bool = false, section: PracticeSection? = nil,
          start singleStart: StartConfiguration? = nil, raceStart: StartConfiguration? = nil,
+         initialViewportWidth: CGFloat? = nil,
          isCancelled: () -> Bool = { false }) throws {
-        let start = try raceStart ?? singleStart ?? level.validatedStartConfiguration(isCancelled: isCancelled)
+        let startX = initialViewportWidth.map(LevelDocument.centeredStartX) ?? Self.radius
+        let start = try raceStart ?? singleStart ?? level.validatedStartConfiguration(x: startX, isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
         solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
@@ -91,7 +93,7 @@ struct RunSimulation {
         worldProgress = 0
         checkpoint = position
         checkpointGravity = gravity
-        setViewportWidth(viewportWidth)
+        setViewportWidth(initialViewportWidth ?? viewportWidth)
         if raceStart == nil {
             let onSpeed = try initialSpeedSupport {
                 if isCancelled() { throw CancellationError() }
@@ -149,7 +151,7 @@ struct RunSimulation {
                                  witnesses: [(flipTicks: [Int], finishTick: Int)],
                                  isCancelled: () -> Bool) -> [PracticeSection]? {
         let markers = level.objects.filter { $0.kind == .checkpoint }
-        guard var initial = try? RunSimulation(level: level, isPractice: true,
+        guard var initial = try? RunSimulation(level: level, isPractice: true, initialViewportWidth: viewportWidth,
                                                isCancelled: isCancelled) else { return nil }
         initial.setViewportWidth(viewportWidth)
         var sections = [UUID: PracticeSection]()
@@ -197,7 +199,7 @@ struct RunSimulation {
             followPracticePlayer()
             return
         }
-        if !hasAdvanced { worldProgress = max(0, position.x - width * 0.3) }
+        if !hasAdvanced { worldProgress = max(0, position.x - width / 2) }
         // 縮窄視窗只重框攝影機，不傳送玩家穿過地圖實體。
         worldProgress = max(worldProgress, position.x + Self.radius - width * Self.rightEdgeFraction)
     }
@@ -240,7 +242,7 @@ struct RunSimulation {
     }
 
     private mutating func followPracticePlayer() {
-        worldProgress = max(0, position.x - viewportWidth * 0.3)
+        worldProgress = max(0, position.x - viewportWidth / 2)
     }
 
     var playerBounds: CGRect {

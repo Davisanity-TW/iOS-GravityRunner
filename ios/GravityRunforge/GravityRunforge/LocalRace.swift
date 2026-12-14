@@ -48,7 +48,7 @@ struct LocalRace {
     private var elapsedTicks = 0
 
     init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]? = nil) throws {
-        try level.validateForPlay()
+        if let start = starts.first { try level.validateForPlay(startX: start.position.x) }
         let participants = participants ?? starts.indices.map { LocalRaceParticipant(slot: $0) }
         guard participants.count == starts.count, LocalRaceParticipant.canStart(participants),
               participants.allSatisfy({ (0..<4).contains($0.slot) }),

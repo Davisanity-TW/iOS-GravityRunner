@@ -232,6 +232,8 @@ extension LevelDocument {
         }
     }
 
+    static func centeredStartX(viewportWidth: CGFloat) -> CGFloat { viewportWidth / 2 }
+
     func startPosition(isCancelled: () -> Bool = { false }) throws -> CGPoint {
         try startConfiguration(isCancelled: isCancelled).position
     }
@@ -303,8 +305,8 @@ extension LevelDocument {
         return starts
     }
 
-    func runwayStarts(viewportWidth: CGFloat = 850, isCancelled: () -> Bool) throws -> [StartConfiguration] {
-        let candidates = try startConfigurations(isCancelled: isCancelled)
+    func runwayStarts(viewportWidth: CGFloat = 850, startX: CGFloat? = nil, isCancelled: () -> Bool) throws -> [StartConfiguration] {
+        let candidates = try startConfigurations(x: startX ?? Self.centeredStartX(viewportWidth: viewportWidth), isCancelled: isCancelled)
         return try RunSimulation.safeRunwayStarts(in: self, candidates: candidates, viewportWidth: viewportWidth,
                                                   isCancelled: isCancelled)
     }
@@ -367,11 +369,11 @@ extension LevelDocument {
         }
     }
 
-    func validateForPlay(isCancelled: () -> Bool = { false }) throws {
-        _ = try validatedStartConfiguration(isCancelled: isCancelled)
+    func validateForPlay(startX: CGFloat = RunSimulation.radius, isCancelled: () -> Bool = { false }) throws {
+        _ = try validatedStartConfiguration(x: startX, isCancelled: isCancelled)
     }
 
-    func validatedStartConfiguration(isCancelled: () -> Bool) throws -> StartConfiguration {
+    func validatedStartConfiguration(x: CGFloat = RunSimulation.radius, isCancelled: () -> Bool) throws -> StartConfiguration {
         try validateStorage(isCancelled: isCancelled)
         let hasFinish = try objects.contains {
             if isCancelled() { throw CancellationError() }
@@ -387,7 +389,7 @@ extension LevelDocument {
                 throw LevelError.outOfBounds(object)
             }
         }
-        return try startConfiguration(isCancelled: isCancelled)
+        return try startConfiguration(x: x, isCancelled: isCancelled)
     }
 }
 

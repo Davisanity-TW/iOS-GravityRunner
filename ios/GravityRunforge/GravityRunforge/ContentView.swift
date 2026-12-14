@@ -651,7 +651,7 @@ private struct EditorView: View {
                             Button {
                                 let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
                                 do {
-                                    try map.validateForPlay()
+                                    try map.validateForPlay(startX: LevelDocument.centeredStartX(viewportWidth: gameViewportWidth))
                                     playtestMap = map
                                 } catch { editorError = error.localizedDescription }
                             } label: {
@@ -758,6 +758,7 @@ private struct EditorView: View {
                                 zoom: zoom * fitScale * canvasPinch,
                                 mapSize: mapSizeOption.canvasSize(height: mapHeight),
                                 startPosition: displayedStart,
+                                startLineX: gameViewportWidth > 0 ? LevelDocument.centeredStartX(viewportWidth: gameViewportWidth) : nil,
                                 selectionScale: pinchZoom,
                                 onEditStart: beginEdit
                             )
@@ -899,7 +900,7 @@ private struct EditorView: View {
                 analysisTask?.cancel()
                 analysisTask = nil
                 analysisMessage = nil
-                verifiedPlayerCapacity = nil
+                updateDisplayedStart()
             }
         }
         .background(Color.black)
@@ -1054,6 +1055,11 @@ private struct EditorView: View {
         } catch { editorError = error.localizedDescription; return false }
     }
 
+    private var gameViewportWidth: CGFloat {
+        guard gameViewportSize.height > 0 else { return 0 }
+        return gameViewportSize.width * mapHeight / gameViewportSize.height
+    }
+
     private func updateDisplayedStart() {
         analysisTask?.cancel()
         analysisTask = nil
@@ -1064,9 +1070,12 @@ private struct EditorView: View {
         playerCapacity = nil
         verifiedPlayerCapacity = nil
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let width = gameViewportWidth
+        guard width > 0 else { return }
         let task = Task.detached(priority: .utility) { () -> (CGPoint?, Int)? in
-            guard let starts = try? map.runwayStarts(isCancelled: { Task.isCancelled }) else { return nil }
-            return (try? map.startPosition(isCancelled: { Task.isCancelled }),
+            guard let starts = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }) else { return nil }
+            return (try? map.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: width),
+                                               isCancelled: { Task.isCancelled }).position,
                     LevelDocument.supportedStarts(from: starts).count)
         }
         startTask = task
@@ -1122,7 +1131,7 @@ private struct EditorView: View {
         switch target {
         case .start:
             selectedObjectID = nil
-            analysisFocus = displayedStart ?? CGPoint(x: 0, y: mapHeight / 2)
+            analysisFocus = displayedStart ?? CGPoint(x: LevelDocument.centeredStartX(viewportWidth: gameViewportWidth), y: mapHeight / 2)
         case .object(let id):
             guard let object = objects.first(where: { $0.id == id }) else { return }
             selectedObjectID = id
@@ -1655,6 +1664,7 @@ private struct EditorGrid: View {
     let zoom: CGFloat
     let mapSize: CGSize
     let startPosition: CGPoint?
+    let startLineX: CGFloat?
     let selectionScale: CGFloat
     let onEditStart: () -> Void
 
@@ -1677,6 +1687,17 @@ private struct EditorGrid: View {
                 )
                 .offset(x: bounds.minX, y: bounds.minY)
                 .zIndex(object.isFullHeightMarker ? 1 : 0)
+            }
+            if let startLineX, (0...mapSize.width).contains(startLineX) {
+                Canvas { context, _ in
+                    var line = Path()
+                    line.move(to: CGPoint(x: startLineX, y: 0))
+                    line.addLine(to: CGPoint(x: startLineX, y: mapSize.height))
+                    context.stroke(line, with: .color(.green.opacity(0.82)), lineWidth: 1 / max(zoom, 0.01))
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .zIndex(2)
             }
         }
         .frame(width: mapSize.width, height: mapSize.height, alignment: .topLeading)
