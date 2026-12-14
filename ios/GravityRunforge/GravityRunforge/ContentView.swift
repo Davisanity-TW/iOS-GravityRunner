@@ -67,9 +67,24 @@ struct ContentView: View {
 
 private struct StartScreenView: View {
     var body: some View {
-        ScreenImage(name: "StartScreen") {
-            GeometryReader { proxy in
-                let menuHeight = proxy.size.height * 0.59
+        GeometryReader { proxy in
+            let screen = proxy.size
+            let artworkAspect = 1672.0 / 941.0
+            let artworkWidth = max(screen.width, screen.height * artworkAspect)
+            let artworkHeight = artworkWidth / artworkAspect
+            let artworkTop = (screen.height - artworkHeight) / 2
+            // 選單沿用原圖的位置，裁到畫面底端時保留上方標誌。
+            let menuTop = max(0, artworkTop + artworkHeight * 0.405)
+            let menuBottom = min(screen.height, artworkTop + artworkHeight * 0.995)
+            let menuHeight = max(0, menuBottom - menuTop)
+
+            ZStack {
+                Image("StartScreen")
+                    .resizable()
+                    .frame(width: artworkWidth, height: artworkHeight)
+                    .position(x: screen.width / 2, y: screen.height / 2)
+                    .accessibilityHidden(true)
+
                 let compact = menuHeight < 236
                 let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: compact ? 2 : 1)
 
@@ -106,12 +121,14 @@ private struct StartScreenView: View {
                 }
                 .buttonStyle(PressFeedbackStyle(showGlow: false))
                 .padding(4)
-                .frame(width: proxy.size.width * (compact ? 0.50 : 0.30), height: menuHeight)
+                .frame(width: artworkWidth * (compact ? 0.50 : 0.30), height: menuHeight)
                 // 蓋住主圖原先的四個按鈕，保留上方標誌。
                 .background(Color(red: 0.026, green: 0.052, blue: 0.086), in: RoundedRectangle(cornerRadius: 8))
-                .position(x: proxy.size.width * 0.515, y: proxy.size.height * 0.70)
+                .position(x: screen.width / 2 + artworkWidth * 0.015, y: menuTop + menuHeight / 2)
             }
+            .clipped()
         }
+        .ignoresSafeArea()
     }
 
 }
@@ -283,38 +300,6 @@ struct PressFeedbackStyle: ButtonStyle {
                 guard isPressed else { return }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
-    }
-}
-
-private struct ScreenImage<Overlay: View>: View {
-    let name: String
-    @ViewBuilder let overlay: () -> Overlay
-
-    var body: some View {
-        GeometryReader { proxy in
-            let scale = min(
-                proxy.size.width / 1669,
-                proxy.size.height / 938
-            )
-            let imageSize = CGSize(
-                width: 1669 * scale,
-                height: 938 * scale
-            )
-
-            ZStack {
-                Color.black
-
-                ZStack(alignment: .topLeading) {
-                    Image(name)
-                        .resizable()
-                        .scaledToFit()
-
-                    overlay()
-                }
-                .frame(width: imageSize.width, height: imageSize.height)
-            }
-        }
-        .ignoresSafeArea()
     }
 }
 
