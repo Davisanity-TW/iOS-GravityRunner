@@ -96,18 +96,7 @@ struct PracticeView: View {
             .task(id: ratio) { await checkMaps(viewportRatio: ratio) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            GeometryReader { screen in
-                Image("PracticeBackground")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: screen.size.width, height: screen.size.height)
-                    .clipped()
-                    .overlay(.black.opacity(0.35))
-            }
-            .ignoresSafeArea()
-            .background(.black)
-        }
+        .background { MapPickerBackdrop() }
         .foregroundStyle(.white)
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -123,8 +112,8 @@ struct PracticeView: View {
                         selectedID = map.id
                     } label: {
                         VStack(alignment: .leading, spacing: 9) {
-                            PracticeMapThumbnail(level: map)
-                                .frame(height: 58)
+                            MapThumbnail(level: map)
+                                .frame(height: 72)
                                 .clipShape(.rect(cornerRadius: 6))
                                 .accessibilityHidden(true)
                             Text(map.name)
@@ -141,12 +130,7 @@ struct PracticeView: View {
                         }
                         .padding(12)
                         .frame(width: 198, alignment: .leading)
-                        .background(Color(red: 0.03, green: 0.08, blue: 0.13).opacity(0.95),
-                                    in: .rect(cornerRadius: 10))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10)
-                                .strokeBorder(.cyan.opacity(isSelected ? 1 : 0.35), lineWidth: isSelected ? 2 : 1)
-                        }
+                        .modifier(MapPickerCardSurface(isSelected: isSelected))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(map.name)
@@ -219,21 +203,93 @@ struct PracticeView: View {
     }
 }
 
-private struct PracticeMapThumbnail: View {
+struct MapPreviewTheme {
+    var backgroundAsset = "PracticeBackground"
+    var tileAssets: [EditorObjectKind: String] = [:]
+
+    func image(for kind: EditorObjectKind) -> Image {
+        if let asset = tileAssets[kind] { return Image(asset) }
+        return kind.editorImage
+    }
+}
+
+struct MapPickerBackdrop: View {
+    var asset = "PracticeBackground"
+
+    var body: some View {
+        GeometryReader { screen in
+            Image(asset)
+                .resizable()
+                .scaledToFill()
+                .frame(width: screen.size.width, height: screen.size.height)
+                .clipped()
+                .overlay(.black.opacity(0.35))
+        }
+        .ignoresSafeArea()
+        .background(.black)
+        .accessibilityHidden(true)
+    }
+}
+
+struct MapPickerCardSurface: ViewModifier {
+    let isSelected: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .background(Color(red: 0.025, green: 0.075, blue: 0.115).opacity(0.97),
+                        in: .rect(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(.cyan.opacity(isSelected ? 1 : 0.5), lineWidth: isSelected ? 2 : 1)
+            }
+    }
+}
+
+struct MapThumbnail: View {
     let level: LevelDocument
+    var theme = MapPreviewTheme()
+
+    var body: some View {
+        GeometryReader { viewport in
+            let scale = viewport.size.height / level.canvasHeight
+            ZStack {
+                Image(theme.backgroundAsset)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: viewport.size.width, height: viewport.size.height)
+                    .overlay(.black.opacity(0.32))
+                MapPreviewTiles(level: level, scale: scale, theme: theme)
+            }
+            .clipped()
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct MapPreviewTiles: View {
+    let level: LevelDocument
+    let scale: CGFloat
+    var shift: CGFloat = 0
+    var theme = MapPreviewTheme()
 
     var body: some View {
         Canvas { context, size in
-            let scale = size.height / level.canvasHeight
-            for object in level.objects where object.kind != .spawn && object.bounds.minX * scale < size.width {
+            guard scale.isFinite, scale > 0 else { return }
+            let visible = CGRect(x: shift / scale, y: 0, width: size.width / scale, height: level.canvasHeight)
+            var drawing = context
+            drawing.translateBy(x: -shift, y: 0)
+            drawing.scaleBy(x: scale, y: scale)
+            for object in level.objects where object.kind != .spawn {
                 let bounds = object.bounds(inMapHeight: level.canvasHeight)
-                let area = CGRect(x: bounds.minX * scale, y: bounds.minY * scale,
-                                  width: bounds.width * scale, height: bounds.height * scale)
-                context.fill(Path(area), with: .color(object.kind.color))
+                guard visible.intersects(bounds) else { continue }
+                if object.isFullHeightMarker {
+                    object.kind.drawBeam(in: bounds, context: drawing)
+                } else {
+                    drawing.draw(theme.image(for: object.kind), in: bounds)
+                }
             }
         }
-        .background(Color(red: 0.06, green: 0.12, blue: 0.18))
-        .clipped()
+        .accessibilityHidden(true)
     }
 }
 
@@ -288,7 +344,7 @@ private struct PracticePreview: View {
                         MapGrid(mapSize: level.dimensions, startPosition: startPosition)
                             .scaleEffect(scale, anchor: .topLeading)
                             .offset(x: -shift)
-                        mapTiles(scale: scale, shift: shift)
+                        MapPreviewTiles(level: level, scale: scale, shift: shift)
                     }
                     .frame(width: viewport.size.width, height: canvasHeight, alignment: .topLeading)
                     .clipped()
@@ -301,24 +357,4 @@ private struct PracticePreview: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func mapTiles(scale: CGFloat, shift: CGFloat) -> some View {
-        Canvas { context, size in
-            guard scale > 0 else { return }
-            let visible = CGRect(x: shift / scale, y: 0, width: size.width / scale, height: level.canvasHeight)
-            var drawing = context
-            drawing.translateBy(x: -shift, y: 0)
-            drawing.scaleBy(x: scale, y: scale)
-
-            for object in level.objects where object.kind != .spawn {
-                let bounds = object.bounds(inMapHeight: level.canvasHeight)
-                guard visible.intersects(bounds) else { continue }
-                if object.isFullHeightMarker {
-                    object.kind.drawBeam(in: bounds, context: drawing)
-                } else {
-                    drawing.draw(object.kind.editorImage, in: bounds)
-                }
-            }
-        }
-        .accessibilityHidden(true)
-    }
 }
