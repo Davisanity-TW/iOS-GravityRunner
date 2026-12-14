@@ -41,12 +41,27 @@ let connectedEditorTiles: [String: UIImage] = {
     return tiles
 }()
 
+private struct ReturnToMainScreenKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var returnToMainScreen: (() -> Void)? {
+        get { self[ReturnToMainScreenKey.self] }
+        set { self[ReturnToMainScreenKey.self] = newValue }
+    }
+}
+
 struct ContentView: View {
+    @State private var navigationID = UUID()
+
     var body: some View {
         NavigationStack {
             StartScreenView()
-            .toolbar(.hidden, for: .navigationBar)
+                .toolbar(.hidden, for: .navigationBar)
         }
+        .id(navigationID)
+        .environment(\.returnToMainScreen, { navigationID = UUID() })
     }
 }
 
@@ -376,18 +391,139 @@ struct RandomRunView: View {
     }
 }
 
+enum RunPauseMode: Equatable {
+    case playing, menu, restartOptions, countdown(Int)
+
+    var isPlaying: Bool { self == .playing }
+}
+
+struct RunPauseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("暫停", systemImage: "pause.fill")
+                .font(.caption.bold())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.65), in: Capsule())
+                .overlay { Capsule().strokeBorder(.cyan.opacity(0.7), lineWidth: 1) }
+                .frame(minHeight: 44)
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(PressFeedbackStyle(showGlow: false))
+    }
+}
+
+struct RunPauseOverlay: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Binding var mode: RunPauseMode
+    var restartCheckpoint: (() -> Void)? = nil
+    var checkpointTitle = "從檢查點開始"
+    let restartFromStart: () -> Void
+    let returnHome: () -> Void
+    var countdownCompleted: () -> Void = {}
+
+    var body: some View {
+        if !mode.isPlaying {
+            ZStack {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ignoresSafeArea()
+                    .accessibilityHidden(true)
+                switch mode {
+                case .playing:
+                    EmptyView()
+                case .menu, .restartOptions:
+                    menu
+                case .countdown(let seconds):
+                    Text("\(seconds)")
+                        .font(.system(size: 76, weight: .black, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 28)
+                        .background(.black.opacity(0.5), in: Capsule())
+                        .accessibilityIdentifier("run-pause-countdown")
+                        .task(id: scenePhase) {
+                            guard scenePhase == .active else { return }
+                            do { try await Task.sleep(for: .seconds(1)) }
+                            catch { return }
+                            guard !Task.isCancelled, mode == .countdown(seconds) else { return }
+                            if seconds > 1 {
+                                mode = .countdown(seconds - 1)
+                            } else {
+                                countdownCompleted()
+                                mode = .playing
+                            }
+                        }
+                        .id(seconds)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var menu: some View {
+        VStack(spacing: 8) {
+            if mode == .restartOptions, let restartCheckpoint {
+                button(checkpointTitle) { restart(restartCheckpoint) }
+                button("從頭開始") { restart(restartFromStart) }
+                button("返回暫停選單") { mode = .menu }
+            } else {
+                button("繼續") { mode = .countdown(3) }
+                button("重新開始") {
+                    if restartCheckpoint != nil { mode = .restartOptions }
+                    else { restart(restartFromStart) }
+                }
+                button("返回主畫面", action: returnHome)
+            }
+        }
+        .padding(14)
+        .frame(width: 238)
+        .background(.black, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.cyan, lineWidth: 1) }
+        .compositingGroup()
+        .opacity(0.5)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private func button(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { MainMenuButtonLabel(title) }
+            .buttonStyle(PressFeedbackStyle(showGlow: false))
+    }
+
+    private func restart(_ action: () -> Void) {
+        action()
+        mode = .countdown(3)
+    }
+}
+
 struct GameView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.returnToMainScreen) private var returnToMainScreen
     @AppStorage("runner.palette") private var palette = RunnerPalette.blue
     @State private var scene: GameScene
+    @State private var pauseMode = RunPauseMode.playing
     private let mapName: String?
+    private let isPractice: Bool
+    private let hasPracticeCheckpoint: Bool
 
     init(level: LevelDocument, isPractice: Bool = false,
          practiceSection: RunSimulation.PracticeSection? = nil, showsMapName: Bool = false,
          start: StartConfiguration? = nil) {
         mapName = showsMapName ? level.name : nil
+        self.isPractice = isPractice
+        hasPracticeCheckpoint = practiceSection != nil
         _scene = State(initialValue: GameScene(level: level, isPractice: isPractice,
                                               practiceSection: practiceSection, start: start))
+    }
+
+    private var simulationActive: Bool { scenePhase == .active && pauseMode.isPlaying }
+
+    private var restartCheckpoint: (() -> Void)? {
+        if !isPractice { return scene.restartFromCheckpoint }
+        if hasPracticeCheckpoint { return scene.restartFromPracticeCheckpoint }
+        return nil
     }
 
     var body: some View {
@@ -400,11 +536,16 @@ struct GameView: View {
                     }
                     .onChange(of: proxy.size) { _, size in scene.resizeViewport(size) }
                     .background(.black)
+                    .accessibilityLabel("遊戲畫面")
+                    .accessibilityAction(named: Text("翻轉重力／重試"), scene.activate)
             }
             .ignoresSafeArea()
 
             HStack {
-                BackButton { dismiss() }
+                RunPauseButton {
+                    scene.setActive(false)
+                    pauseMode = .menu
+                }
                 if let mapName {
                     Text(mapName)
                         .font(.caption.bold())
@@ -415,15 +556,19 @@ struct GameView: View {
                         .background(.black.opacity(0.65), in: Capsule())
                         .accessibilityIdentifier("run-map-name")
                 }
-                Spacer()
-                Button("重新開始") { scene.restartFromBeginning() }
-                Button("翻轉／重試") { scene.activate() }
             }
-            .buttonStyle(.borderedProminent)
-            .padding(.trailing, 16)
-            .padding(.top, 12)
-            .padding(.leading, 16)
+            .padding(12)
         }
+        .allowsHitTesting(pauseMode.isPlaying)
+        .accessibilityHidden(!pauseMode.isPlaying)
+        .overlay {
+            RunPauseOverlay(mode: $pauseMode, restartCheckpoint: restartCheckpoint,
+                            checkpointTitle: isPractice ? "從練習檢查點開始" : "從檢查點開始",
+                            restartFromStart: { scene.restartFromBeginning(keepingPracticeSection: false) },
+                            returnHome: { if let returnToMainScreen { returnToMainScreen() } else { dismiss() } })
+        }
+        .onChange(of: simulationActive, initial: true) { _, active in scene.setActive(active) }
+        .onDisappear { scene.setActive(false) }
         .toolbar(.hidden, for: .navigationBar)
     }
 }

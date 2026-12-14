@@ -98,6 +98,8 @@ private var raceMenuBackground: some View {
 struct LocalRaceView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.returnToMainScreen) private var returnToMainScreen
+    @State private var pauseMode = RunPauseMode.playing
     @State private var scene: LocalRaceScene?
     @State private var phase = LocalRace.Phase.waiting
     @State private var ready: Set<Int> = []
@@ -109,6 +111,8 @@ struct LocalRaceView: View {
         self.playerCount = starts.count
         _scene = State(initialValue: (try? LocalRace(level: level, starts: starts)).map(LocalRaceScene.init))
     }
+
+    private var simulationActive: Bool { scenePhase == .active && pauseMode.isPlaying }
 
     var body: some View {
         ZStack {
@@ -124,7 +128,10 @@ struct LocalRaceView: View {
 
                 VStack(spacing: 6) {
                     HStack {
-                        BackButton { dismiss() }
+                        RunPauseButton {
+                            scene.setActive(false)
+                            pauseMode = .menu
+                        }
                         Text(level.name)
                             .font(.caption.bold())
                             .lineLimit(1)
@@ -149,6 +156,7 @@ struct LocalRaceView: View {
                         .padding(.horizontal, 28)
                         .background(.black.opacity(0.8), in: Capsule())
                         .allowsHitTesting(false)
+                        .opacity(pauseMode.isPlaying ? 1 : 0)
                 case .finished(let winners):
                     VStack(spacing: 12) {
                         Text(resultTitle(winners)).font(.title2.bold())
@@ -172,6 +180,14 @@ struct LocalRaceView: View {
                 .padding(16)
             }
         }
+        .allowsHitTesting(pauseMode.isPlaying)
+        .accessibilityHidden(!pauseMode.isPlaying)
+        .overlay {
+            RunPauseOverlay(mode: $pauseMode,
+                            restartFromStart: { scene?.restart(readyToStart: true) },
+                            returnHome: { if let returnToMainScreen { returnToMainScreen() } else { dismiss() } },
+                            countdownCompleted: { scene?.completeStartCountdown() })
+        }
         .foregroundStyle(.white)
         .toolbar(.hidden, for: .navigationBar)
         .defersSystemGestures(on: phase == .running ? .bottom : [])
@@ -180,9 +196,9 @@ struct LocalRaceView: View {
                 self.phase = phase
                 self.ready = ready
             }
-            scene?.setActive(scenePhase == .active)
+            scene?.setActive(simulationActive)
         }
-        .onChange(of: scenePhase) { _, newPhase in scene?.setActive(newPhase == .active) }
+        .onChange(of: simulationActive) { _, active in scene?.setActive(active) }
         .onDisappear {
             scene?.onChange = nil
             scene?.setActive(false)
@@ -391,11 +407,21 @@ private final class LocalRaceScene: SKScene {
         render()
     }
 
-    func restart() {
+    func restart(readyToStart: Bool = false) {
         race = initialRace
+        if readyToStart {
+            for player in race.players.indices { race.press(player: player) }
+        }
         race.setViewportWidth(size.width)
         animationPhases = Array(repeating: 0, count: runners.count)
         lastUpdate = nil
+        onChange?(race.phase, race.ready)
+        render()
+    }
+
+    func completeStartCountdown() {
+        guard case .countdown = race.phase else { return }
+        race.advance(3)
         onChange?(race.phase, race.ready)
         render()
     }

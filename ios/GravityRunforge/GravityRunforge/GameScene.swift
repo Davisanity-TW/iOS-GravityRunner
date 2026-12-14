@@ -74,9 +74,11 @@ final class GameScene: SKScene {
     private let message = SKLabelNode(fontNamed: "Menlo-Bold")
     private var lastUpdate: TimeInterval?
     private var runningFramePhase: TimeInterval = 0
+    private var active = false
 
     private let isPractice: Bool
     private let practiceSection: RunSimulation.PracticeSection?
+    private var usePracticeSection = true
     private let start: StartConfiguration?
 
     init(level: LevelDocument? = nil, isPractice: Bool = false,
@@ -136,7 +138,13 @@ final class GameScene: SKScene {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { activate() }
 
+    func setActive(_ value: Bool) {
+        active = value
+        lastUpdate = nil
+    }
+
     func activate() {
+        guard active else { return }
         let wasRunning = run?.status == .running
         // 輸入與畫面共用單調時鐘，先補跑到點擊時刻再判斷能否翻轉。
         advance(to: CACurrentMediaTime())
@@ -145,24 +153,35 @@ final class GameScene: SKScene {
             // 補跑時若剛好結束，保留終局畫面，下一次點擊才重試。
             if run.status == .running { self.run?.flip() }
         } else if run.status == .won { restartFromBeginning() }
-        else {
-            self.run?.restart()
-            lastUpdate = nil
-            runningFramePhase = 0
-        }
+        else { restartFromCheckpoint() }
         render()
     }
 
-    func restartFromBeginning() {
+    func restartFromCheckpoint() {
+        run?.restart()
+        lastUpdate = nil
+        runningFramePhase = 0
+        render()
+    }
+
+    func restartFromBeginning(keepingPracticeSection: Bool = true) {
         guard let level = run?.level else { return }
-        run = try? RunSimulation(level: level, isPractice: isPractice, section: practiceSection, start: start)
+        if !keepingPracticeSection { usePracticeSection = false }
+        let section = usePracticeSection ? practiceSection : nil
+        run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start)
         run?.setViewportWidth(size.width)
         lastUpdate = nil
         runningFramePhase = 0
         render()
     }
 
+    func restartFromPracticeCheckpoint() {
+        usePracticeSection = true
+        restartFromBeginning()
+    }
+
     override func update(_ currentTime: TimeInterval) {
+        guard active else { return }
         advance(to: CACurrentMediaTime())
         render()
     }
