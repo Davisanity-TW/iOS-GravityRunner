@@ -3,45 +3,87 @@ import SwiftUI
 import UIKit
 
 struct MultiplayerMenuView: View {
-    @Environment(\.dismiss) private var dismiss
-
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            raceMenuBackground
-            VStack(spacing: 12) {
-                Text("Multi Run").font(.title2.monospaced().bold())
-                Button("VS CPU") {}
-                    .disabled(true)
-                    .accessibilityHint("尚未開放")
-                NavigationLink("VS Local Player") {
-                    LocalPlayerCountView()
-                }
+        MultiplayerMenu(title: "Multi Run") {
+            Button {} label: {
+                MainMenuButtonLabel("VS CPU")
+                    .opacity(0.5)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .buttonStyle(.borderedProminent)
-            BackButton { dismiss() }.padding(16)
+            .disabled(true)
+            .accessibilityHint("尚未開放")
+
+            NavigationLink {
+                LocalPlayerCountView()
+            } label: {
+                MainMenuButtonLabel("VS Local Player")
+            }
         }
-        .foregroundStyle(.white)
-        .toolbar(.hidden, for: .navigationBar)
     }
 }
 
 private struct LocalPlayerCountView: View {
+    var body: some View {
+        MultiplayerMenu(title: "選擇玩家人數") {
+            ForEach(2...4, id: \.self) { playerCount in
+                NavigationLink {
+                    RandomRunView(localPlayerCount: playerCount)
+                } label: {
+                    MainMenuButtonLabel("\(playerCount) 人")
+                }
+            }
+        }
+    }
+}
+
+private struct MultiplayerMenu<Actions: View>: View {
     @Environment(\.dismiss) private var dismiss
+    let title: String
+    @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            raceMenuBackground
-            VStack(spacing: 16) {
-                Text("選擇玩家人數").font(.title2.bold())
-                HStack(spacing: 16) {
-                    ForEach(2...4, id: \.self) { playerCount in
-                        NavigationLink("\(playerCount) 人") { RandomRunView(localPlayerCount: playerCount) }
+        GeometryReader { viewport in
+            let availableWidth = max(1, viewport.size.width - 32)
+            VStack(spacing: 8) {
+                Text(title)
+                    .font(.title2.monospaced().bold())
+                    .accessibilityAddTraits(.isHeader)
+
+                HStack(spacing: 4) {
+                    ForEach(RunnerPalette.allCases) { palette in
+                        RunnerPalettePreview(palette: palette)
+                            .background {
+                                if palette == .computer {
+                                    RadialGradient(colors: [.white.opacity(0.35), .clear],
+                                                   center: .center, startRadius: 4, endRadius: 56)
+                                }
+                            }
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .frame(width: min(560, availableWidth),
+                       height: min(145, viewport.size.height * 0.42))
+                .accessibilityHidden(true)
+
+                HStack(spacing: 8, content: actions)
+                    .buttonStyle(PressFeedbackStyle(showGlow: false))
+                    .frame(maxWidth: min(440, availableWidth))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background {
+            Color(red: 0.02, green: 0.05, blue: 0.09)
+                .overlay {
+                    GeometryReader { viewport in
+                        Image("PracticeBackground")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: viewport.size.width, height: viewport.size.height)
+                            .clipped()
+                            .overlay(.black.opacity(0.47))
+                    }
+                }
+                .ignoresSafeArea()
+        }
+        .overlay(alignment: .topLeading) {
             BackButton { dismiss() }.padding(16)
         }
         .foregroundStyle(.white)

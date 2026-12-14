@@ -62,31 +62,31 @@ private struct StartScreenView: View {
                     NavigationLink {
                         RandomRunView()
                     } label: {
-                        menuLabel("Single Run")
+                        MainMenuButtonLabel("Single Run")
                     }
 
                     NavigationLink {
                         MultiplayerMenuView()
                     } label: {
-                        menuLabel("Multi Run")
+                        MainMenuButtonLabel("Multi Run")
                     }
 
                     NavigationLink {
                         PracticeView()
                     } label: {
-                        menuLabel("Practice")
+                        MainMenuButtonLabel("Practice")
                     }
 
                     NavigationLink {
                         EditorView()
                     } label: {
-                        menuLabel("Map Editor")
+                        MainMenuButtonLabel("Map Editor")
                     }
 
                     NavigationLink {
                         SettingsView()
                     } label: {
-                        menuLabel("Settings")
+                        MainMenuButtonLabel("Settings")
                     }
                 }
                 .buttonStyle(PressFeedbackStyle(showGlow: false))
@@ -99,7 +99,16 @@ private struct StartScreenView: View {
         }
     }
 
-    private func menuLabel(_ title: String) -> some View {
+}
+
+struct MainMenuButtonLabel: View {
+    let title: String
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
         Text(title)
             .font(.system(size: 17, weight: .bold, design: .monospaced))
             .minimumScaleFactor(0.7)
@@ -180,7 +189,7 @@ private struct SettingsView: View {
     }
 }
 
-private struct RunnerPalettePreview: View {
+struct RunnerPalettePreview: View {
     @State private var scene: SKScene
 
     init(palette: RunnerPalette) {
@@ -227,7 +236,7 @@ struct BackButton: View {
     }
 }
 
-private struct PressFeedbackStyle: ButtonStyle {
+struct PressFeedbackStyle: ButtonStyle {
     var showGlow = true
 
     func makeBody(configuration: Configuration) -> some View {
