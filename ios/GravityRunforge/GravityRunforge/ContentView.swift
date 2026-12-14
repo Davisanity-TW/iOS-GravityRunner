@@ -131,21 +131,10 @@ struct MainMenuButtonLabel: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .frame(height: 44)
-            .modifier(GameButtonSurface())
-    }
-}
-
-private struct GameButtonSurface: ViewModifier {
-    var isSelected = false
-
-    func body(content: Content) -> some View {
-        content
-            .background(isSelected ? Color(red: 0.08, green: 0.25, blue: 0.32)
-                                   : Color(red: 0.050, green: 0.118, blue: 0.166),
-                        in: RoundedRectangle(cornerRadius: 6))
+            .background(Color(red: 0.050, green: 0.118, blue: 0.166), in: RoundedRectangle(cornerRadius: 6))
             .overlay {
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(.cyan.opacity(isSelected ? 1 : 0.7), lineWidth: isSelected ? 2 : 1)
+                    .strokeBorder(.cyan.opacity(0.7), lineWidth: 1)
             }
             .contentShape(Rectangle())
     }
@@ -248,17 +237,26 @@ struct BackButton: View {
     var body: some View {
         Button(action: action) {
             Label("返回", systemImage: "chevron.left")
-                .font(.caption.bold())
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.65), in: Capsule())
-                .overlay {
-                    Capsule()
-                        .stroke(.cyan.opacity(0.75), lineWidth: 1)
-                }
+                .modifier(CompactGameButtonSurface())
         }
         .buttonStyle(PressFeedbackStyle(showGlow: false))
         .accessibilityLabel("返回")
+    }
+}
+
+private struct CompactGameButtonSurface: ViewModifier {
+    var isSelected = false
+
+    func body(content: Content) -> some View {
+        content
+            .font(.caption.bold())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(isSelected ? Color(red: 0.08, green: 0.25, blue: 0.32) : .black.opacity(0.65), in: Capsule())
+            .overlay {
+                Capsule()
+                    .stroke(.cyan.opacity(isSelected ? 1 : 0.75), lineWidth: isSelected ? 2 : 1)
+            }
     }
 }
 
@@ -732,7 +730,7 @@ private struct EditorView: View {
                         .buttonStyle(PressFeedbackStyle(showGlow: false))
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.trailing, 4)
-                        .padding(.bottom, 4)
+                        .padding(.vertical, 4)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .scrollIndicators(.visible)
@@ -1343,12 +1341,9 @@ private struct EditorToolbarLabel: View {
     var body: some View {
         Label(title, systemImage: icon)
             .labelStyle(.titleAndIcon)
-            .font(.caption.monospaced().bold())
             .foregroundStyle(.white)
             .lineLimit(1)
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .modifier(GameButtonSurface(isSelected: isSelected))
+            .modifier(CompactGameButtonSurface(isSelected: isSelected))
             .opacity(isEnabled ? 1 : 0.45)
     }
 }
