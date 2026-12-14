@@ -56,7 +56,7 @@ struct MultiplayerMenuView: View {
                     Button("重新設定") { slots = Array(repeating: .human, count: 4) }
                         .buttonStyle(.bordered)
                     NavigationLink {
-                        RandomRunView(participants: participants)
+                        RunMapPicker(participants: participants)
                     } label: {
                         MainMenuButtonLabel("選地圖")
                     }

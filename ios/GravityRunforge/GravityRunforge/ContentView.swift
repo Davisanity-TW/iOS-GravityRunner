@@ -98,7 +98,7 @@ private struct StartScreenView: View {
 
                 LazyVGrid(columns: columns, spacing: 3) {
                     NavigationLink {
-                        RandomRunView()
+                        RunMapPicker()
                     } label: {
                         StartMenuButtonLabel(title: "Single Run")
                     }
@@ -361,89 +361,6 @@ struct PressFeedbackStyle: ButtonStyle {
                 guard isPressed else { return }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
-    }
-}
-
-struct RandomRunView: View {
-    var participants: [LocalRaceParticipant]? = nil
-    private var localPlayerCount: Int? { participants?.count }
-    @Environment(\.dismiss) private var dismiss
-    @State private var selection: (map: LevelDocument, starts: [StartConfiguration])?
-    @State private var finished = false
-    @State private var notice: String?
-
-    var body: some View {
-        GeometryReader { screen in
-            let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
-            let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
-            let ratio = height > 0 ? width / height : 0
-            if let selection {
-                if let participants {
-                    LocalRaceView(level: selection.map, starts: selection.starts, participants: participants)
-                } else {
-                    GameView(level: selection.map, showsMapName: true, start: selection.starts.first)
-                }
-            } else {
-                ZStack(alignment: .topLeading) {
-                    Color(red: 0.02, green: 0.05, blue: 0.09).ignoresSafeArea()
-                    VStack(spacing: 8) {
-                        if finished {
-                            Text(localPlayerCount == nil ? "目前沒有已通過驗證的地圖" : "目前沒有適合所選人數的可玩地圖")
-                                .font(.headline)
-                            if let notice { Text(notice).font(.caption) }
-                        } else {
-                            ProgressView("正在抽選可玩的地圖…")
-                                .tint(.cyan)
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .foregroundStyle(.white)
-                .task(id: ratio) { await chooseMap(viewportRatio: ratio) }
-            }
-        }
-        .overlay(alignment: .topLeading) {
-            // 讀取期間可返回並取消分析。
-            if selection == nil {
-                BackButton { dismiss() }
-                    .foregroundStyle(.white)
-                    .padding(16)
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private func chooseMap(viewportRatio: CGFloat) async {
-        guard viewportRatio.isFinite, viewportRatio > 0, !Task.isCancelled else { return }
-        finished = false
-        let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
-        // 先洗牌再驗證；第一張通過的地圖在所有可玩候選中等機會被選中。
-        let playerCount = localPlayerCount
-        let worker = Task.detached(priority: .userInitiated) { () -> (LevelDocument, [StartConfiguration])? in
-            let count = playerCount ?? 1
-            for map in maps.shuffled() {
-                guard !Task.isCancelled else { return nil }
-                let width = viewportRatio * map.canvasHeight
-                guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }),
-                      LevelDocument.supportedStarts(from: runway).count >= count else { continue }
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID)
-                let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: width,
-                                                                  report: report)
-                let starts = LevelDocument.randomStarts(from: verified, playerCount: count)
-                if starts.count == count { return (map, starts) }
-            }
-            return nil
-        }
-        let nextSelection = await withTaskCancellationHandler {
-            await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
-        guard !Task.isCancelled else { return }
-        notice = storageNotice
-        selection = nextSelection
-        finished = true
     }
 }
 

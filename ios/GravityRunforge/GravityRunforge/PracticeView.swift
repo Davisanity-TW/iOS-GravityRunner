@@ -358,3 +358,154 @@ private struct PracticePreview: View {
     }
 
 }
+
+struct RunMapPicker: View {
+    private struct Entry: Identifiable {
+        let map: LevelDocument
+        let starts: [StartConfiguration]
+
+        var id: UUID { map.id }
+    }
+
+    var participants: [LocalRaceParticipant]? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [Entry] = []
+    @State private var selection: Entry?
+    @State private var checkedRatio: CGFloat?
+    @State private var scanID = UUID()
+    @State private var finished = false
+    @State private var notice: String?
+
+    private var playerCount: Int { participants?.count ?? 1 }
+
+    var body: some View {
+        if let selection {
+            if let participants {
+                LocalRaceView(level: selection.map, starts: selection.starts, participants: participants)
+            } else {
+                GameView(level: selection.map, showsMapName: true, start: selection.starts.first)
+            }
+        } else {
+            GeometryReader { screen in
+                let width = screen.size.width + screen.safeAreaInsets.leading + screen.safeAreaInsets.trailing
+                let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
+                let ratio = height > 0 ? width / height : 0
+                let current = checkedRatio == ratio
+                let ready = current && finished
+
+                VStack(spacing: 12) {
+                    ZStack(alignment: .leading) {
+                        Text("選擇地圖 · \(playerCount) 人")
+                            .font(.title2.monospaced().bold())
+                            .frame(maxWidth: .infinity)
+                            .accessibilityAddTraits(.isHeader)
+                        BackButton { dismiss() }
+                    }
+                    Spacer(minLength: 0)
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 14) {
+                            let canDraw = ready && !entries.isEmpty
+                            Button {
+                                selection = entries.randomElement()
+                            } label: {
+                                mapCard(title: "隨機", subtitle: "抽選符合人數的地圖") {
+                                    Image(systemName: "questionmark")
+                                        .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.cyan)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        .background(.black.opacity(0.35))
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .disabled(!canDraw)
+                            .opacity(canDraw ? 1 : 0.55)
+                            .accessibilityIdentifier("run-map-random")
+
+                            if current {
+                                ForEach(entries) { entry in
+                                    Button {
+                                        selection = entry
+                                    } label: {
+                                        mapCard(title: entry.map.name, subtitle: entry.map.mapSize.label) {
+                                            MapThumbnail(level: entry.map)
+                                        }
+                                    }
+                                    .accessibilityIdentifier("run-map-choice")
+                                }
+                            }
+                        }
+                        .buttonStyle(PressFeedbackStyle(showGlow: false))
+                        .padding(.vertical, 4)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("run-map-picker")
+                    if !ready {
+                        ProgressView("確認符合人數的地圖…")
+                            .tint(.cyan)
+                    } else if entries.isEmpty {
+                        Text("目前沒有適合 \(playerCount) 人的可玩地圖")
+                            .font(.headline)
+                    }
+                    if let notice {
+                        Text(notice).font(.caption)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .task(id: ratio) { await checkMaps(viewportRatio: ratio) }
+            }
+            .background { MapPickerBackdrop() }
+            .foregroundStyle(.white)
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private func mapCard<Preview: View>(title: String, subtitle: String,
+                                        @ViewBuilder preview: () -> Preview) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            preview()
+                .frame(height: 72)
+                .clipShape(.rect(cornerRadius: 6))
+            Text(title)
+                .font(.headline)
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(1)
+        }
+        .padding(12)
+        .frame(width: 198, alignment: .leading)
+        .modifier(MapPickerCardSurface(isSelected: false))
+    }
+
+    private func checkMaps(viewportRatio: CGFloat) async {
+        guard viewportRatio.isFinite, viewportRatio > 0, !Task.isCancelled else { return }
+        let requestID = UUID()
+        scanID = requestID
+        checkedRatio = viewportRatio
+        entries = []
+        finished = false
+        let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
+        notice = storageNotice
+        let count = playerCount
+
+        for map in maps {
+            let worker = Task.detached(priority: .userInitiated) { () -> [StartConfiguration] in
+                let width = viewportRatio * map.canvasHeight
+                guard let runway = try? map.runwayStarts(viewportWidth: width, isCancelled: { Task.isCancelled }),
+                      LevelDocument.supportedStarts(from: runway).count >= count else { return [] }
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID)
+                let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
+                                                                  viewportWidth: width, report: report)
+                return LevelDocument.randomStarts(from: verified, playerCount: count)
+            }
+            let starts = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard scanID == requestID, !Task.isCancelled else { return }
+            if starts.count == count {
+                entries.append(Entry(map: map, starts: starts))
+            }
+        }
+        finished = true
+    }
+}
