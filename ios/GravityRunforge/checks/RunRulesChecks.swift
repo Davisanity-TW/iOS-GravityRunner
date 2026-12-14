@@ -193,27 +193,28 @@ import CoreGraphics
             try checkNarrowSupport(mirrored: mirrored)
         }
         var straight = fixture()
-        straight.objects[1].position.x = 1900
-        for x: CGFloat in [900, 1500] {
+        straight.mapSize = .small
+        straight.objects[1].position.x = 8200
+        for x in stride(from: CGFloat(900), through: 8100, by: 600) {
             straight.objects.append(EditorObject(kind: .platform, position: CGPoint(x: x, y: 380), size: 200))
         }
         var cruising = try RunSimulation(level: straight)
         let initialX = cruising.position.x, initialLeft = cruising.visibleLeft
         advance(&cruising, 60)
-        require(abs(cruising.visibleLeft - initialLeft - 82.5) < 0.000001, "世界以165等速從起跑捲動")
-        require(abs(cruising.position.x - cruising.visibleLeft - (initialX - initialLeft) - 7.5) < 0.000001, "玩家每秒以15追回畫面右方")
+        require(abs(cruising.visibleLeft - initialLeft - 92.5) < 0.000001, "世界以185下限從起跑捲動")
+        require(abs(cruising.position.x - cruising.visibleLeft - (initialX - initialLeft) + 2.5) < 0.000001, "基速玩家每秒比世界慢5點")
         var accelerated = straight
         accelerated.objects = straight.objects.map {
             $0.kind == .platform ? EditorObject(kind: .speed, position: $0.position, size: $0.size) : $0
         }
         var boosted = try RunSimulation(level: accelerated); advance(&boosted, 60)
-        require(abs(boosted.visibleLeft - cruising.visibleLeft) < 0.000001, "玩家加速不改變世界捲動速度")
-        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 165, "非右界即使加速仍為165")
-        require(RunSimulation.worldSpeed == 165 && RunSimulation.baseSpeed == 180, "世界基速165、玩家基速180")
-        require(boosted.position.x - boosted.visibleLeft > cruising.position.x - cruising.visibleLeft + 29.9, "加速時追回畫面右方更快")
+        require(abs(boosted.visibleLeft - 115) < 0.000001, "玩家速度240時世界半秒前進115點")
+        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 230, "非右界以玩家速度240扣除偏移量10")
+        require(RunSimulation.worldSpeed == 185 && RunSimulation.baseSpeed == 180, "世界基速185、玩家基速180")
+        require(boosted.position.x - boosted.visibleLeft > cruising.position.x - cruising.visibleLeft + 7.49, "加速時追回畫面右方更快")
         for width: CGFloat in [80, 200, 400] {
             boosted = try RunSimulation(level: accelerated); boosted.setViewportWidth(width)
-            advance(&boosted, 600)
+            advance(&boosted, width == 400 ? 3100 : width == 200 ? 1500 : 360)
             require(boosted.status == .running && abs(boosted.position.x + 14 - boosted.visibleLeft - width * RunSimulation.rightEdgeFraction) < 0.000001, "整個玩家最多到畫面2/3")
             let left = boosted.visibleLeft, x = boosted.position.x, speed = boosted.speed
             advance(&boosted, 60)
@@ -225,19 +226,19 @@ import CoreGraphics
             require(boosted.position == beforeResize && boosted.position.x + 14 - boosted.visibleLeft <= (80 * RunSimulation.rightEdgeFraction + 0.000001), "縮窄視窗重框攝影機，不傳送玩家")
         }
         var edgeWall = accelerated
-        edgeWall.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 200.9995, y: 260)))
+        edgeWall.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 780.9995, y: 260)))
         var blockedBoost = try RunSimulation(level: edgeWall); blockedBoost.setViewportWidth(80)
         var sawEdgeBoost = false
-        for _ in 0..<120 {
+        for _ in 0..<480 {
             sawEdgeBoost = sawEdgeBoost || blockedBoost.effectiveWorldSpeed == 240
             advance(&blockedBoost, 1)
             if blockedBoost.isBlocked { break }
         }
         require(sawEdgeBoost && blockedBoost.status == .running && blockedBoost.isBlocked, "加速玩家先到右界再側撞，保留原碰撞")
-        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 165, "側撞脫離右界後即恢復165，不清除玩家加速")
+        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 230, "側撞離開右界後採用230，不清除玩家加速")
         let blockedLeft = blockedBoost.visibleLeft
         advance(&blockedBoost, 1)
-        require(abs(blockedBoost.visibleLeft - blockedLeft - (165.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以165推進")
+        require(abs(blockedBoost.visibleLeft - blockedLeft - (230.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以230推進")
         var offsetStart = fixture()
         offsetStart.objects[0].position.x = 600
         offsetStart.objects[1].position.x = 1000
@@ -245,7 +246,7 @@ import CoreGraphics
             _ = try RunSimulation(level: offsetStart)
             require(false, "左端無支撐，不能跳過空白從右側起跑")
         } catch let error as LevelError {
-            require(error.localizedDescription.contains("左端"), "左端無支撐時應說明起點限制")
+            require(error.localizedDescription.contains("起跑線"), "左端無支撐時應說明起點限制")
         }
         var checkpointMap = straight
         checkpointMap.objects.append(EditorObject(kind: .checkpoint, position: CGPoint(x: 500, y: 260), size: 80))
@@ -254,10 +255,10 @@ import CoreGraphics
         advance(&saved, 600); let beforeRestart = saved.position.x
         require(saved.status == .dead, "取得checkpoint後被牆卡至畫面外")
         saved.restart()
-        require(saved.status == .running && saved.position.x > 400 && saved.position.x < beforeRestart && abs(saved.position.x - saved.visibleLeft - 60) < 0.000001, "checkpoint重試重框視野")
+        require(saved.status == .running && saved.position.x > 400 && saved.position.x < beforeRestart && abs(saved.position.x - saved.visibleLeft - 100) < 0.000001, "checkpoint重試重框視野")
         let restartedLeft = saved.visibleLeft
         advance(&saved, 60)
-        require(abs(saved.visibleLeft - restartedLeft - 82.5) < 0.000001, "checkpoint重試後世界仍等速")
+        require(abs(saved.visibleLeft - restartedLeft - 92.5) < 0.000001, "checkpoint重試後世界仍等速")
         var map = fixture()
         map.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 140, y: 260)))
         var run = try RunSimulation(level: map)
@@ -267,7 +268,7 @@ import CoreGraphics
 
         let blockedX = run.position.x, progress = run.worldProgress
         advance(&run, 10)
-        require(run.position.x == blockedX && abs(run.worldProgress - progress - (165.0 / 12.0)) < 0.000001, "卡住仍推進世界")
+        require(run.position.x == blockedX && abs(run.worldProgress - progress - (185.0 / 12.0)) < 0.000001, "卡住仍推進世界")
         run.setViewportWidth(200)
         while run.visibleLeft < run.position.x { advance(&run, 1) }
         require(run.status == .running, "玩家部分裁切仍可脫困")
@@ -277,16 +278,16 @@ import CoreGraphics
         require(run.status == .running && run.worldProgress == 0 && run.visibleLeft == 0, "重試重設世界進度")
         var escape = map
         escape.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 300, y: 100), size: 200))
-        run = try RunSimulation(level: escape); run.setViewportWidth(200)
-        advance(&run, 65)
+        run = try RunSimulation(level: escape, initialViewportWidth: 200)
+        advance(&run, 10)
         require(run.isBlocked && run.grounded, "先確認已側撞卡住")
         run.flip(); advance(&run, 45)
         require(run.status == .running && run.position.x > 120, "側撞後翻轉可脫困")
         let recovered = run.position.x - run.visibleLeft, scroll = run.visibleLeft
         advance(&run, 60)
-        require(run.status == .running && abs(run.position.x - run.visibleLeft - recovered - 7.5) < 0.000001,
-                "脫困後半秒追回 7.5 點")
-        require(abs(run.visibleLeft - scroll - 82.5) < 0.000001, "脫困不改世界速度")
+        require(run.status == .running && abs(run.position.x - run.visibleLeft - recovered + 2.5) < 0.000001,
+                "脫困後半秒基速比世界少 2.5 點")
+        require(abs(run.visibleLeft - scroll - 92.5) < 0.000001, "脫困不改世界速度")
         run.setViewportWidth(.nan)
         require(run.viewportWidth == 200, "拒絕非法視窗寬度")
 
@@ -352,11 +353,11 @@ import CoreGraphics
         ceilingOnly.objects[0] = EditorObject(kind: .speed, position: ceilingOnly.objects[0].position, size: 200)
         ceilingOnly.objects.append(EditorObject(kind: .checkpoint, position: CGPoint(x: 80, y: 214), size: 20))
         run = try RunSimulation(level: ceilingOnly)
-        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 165,
+        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 230,
                 "向上起跑應立即採用下表面的加速和世界速度")
         advance(&run, 1)
         require(run.gravity == -1 && run.grounded && run.forwardState.onSpeedSurface &&
-                run.speed == 240 && run.worldProgress == (165.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
+                run.speed == 240 && run.worldProgress == (230.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
         advance(&run, 35); run.flip(); run.restart()
         require(run.position.x > 60 && run.gravity == -1 && run.grounded && run.speed == 240,
                 "取得天花板 checkpoint 後重試恢復其向上附著和加速狀態")
@@ -429,7 +430,7 @@ import CoreGraphics
             require(run.status == .running && run.grounded && run.speed > 240 && run.speed <= RunSimulation.maximumSpeed, "多次翻轉仍運行且不超過上限")
         }
         require(reachedMaximum, "連續觸發可達300上限")
-        var maximumEdge = try RunSimulation(level: boost); maximumEdge.setViewportWidth(80)
+        var maximumEdge = try RunSimulation(level: boost); maximumEdge.setViewportWidth(20)
         var measuredMaximum = false
         for _ in 0..<8 {
             maximumEdge.flip(); advance(&maximumEdge, 45)
@@ -441,7 +442,7 @@ import CoreGraphics
                 require(abs(maximumEdge.visibleLeft - maximumLeft - 30) < 0.000001 && maximumEdge.effectiveWorldSpeed == 300, "右界300持續世界300，不反覆累加")
                 measuredMaximum = true
             }
-            require(maximumEdge.position.x + 14 - maximumEdge.visibleLeft <= (80 * RunSimulation.rightEdgeFraction + 0.000001), "最大加速仍不超過2/3右界")
+            require(maximumEdge.position.x + 14 - maximumEdge.visibleLeft <= (20 * RunSimulation.rightEdgeFraction + 0.000001), "最大加速仍不超過2/3右界")
         }
         require(measuredMaximum, "公開翻轉行為實際覆蓋右界300")
         var edgeFPS: RunSimulation?
@@ -480,7 +481,7 @@ import CoreGraphics
             let previousLeft = edgeDecay.visibleLeft
             advance(&edgeDecay, 1)
             require(abs(edgeDecay.effectiveWorldSpeed - edgeDecay.speed) < 0.000001 &&
-                    edgeDecay.visibleLeft - previousLeft > 165.0 / 120.0 &&
+                    edgeDecay.visibleLeft - previousLeft > 185.0 / 120.0 &&
                     abs(edgeDecay.position.x + 14 - edgeDecay.visibleLeft - 20 * RunSimulation.rightEdgeFraction) < 0.000001,
                     "右界衰減時世界跟玩家同走並維持接觸")
         }
@@ -489,7 +490,7 @@ import CoreGraphics
         require(edgeDecay.speed < 210 && edgeDecay.effectiveWorldSpeed == edgeDecay.speed, "右界衰減尾段跟隨當下速度")
         var baseEdge = try RunSimulation(level: straight); baseEdge.setViewportWidth(20)
         advance(&baseEdge, 12)
-        require(baseEdge.speed == 180 && baseEdge.effectiveWorldSpeed == 180, "在右界時世界跟隨玩家180基速")
+        require(baseEdge.speed == 180 && baseEdge.effectiveWorldSpeed == 185, "低速時世界保留185下限")
         for fps in [30, 60, 120] {
             var sample = try RunSimulation(level: air); sample.flip()
             for _ in 0..<(fps / 2) { sample.step(1.0 / Double(fps)) }

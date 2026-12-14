@@ -5,7 +5,8 @@ struct RunSimulation {
     enum Status { case running, dead, won }
     static let radius: CGFloat = 14
     static let baseSpeed: CGFloat = 180
-    static let worldSpeed: CGFloat = 165
+    static let worldSpeed: CGFloat = 185
+    static let worldFollowSpeedOffset: CGFloat = 10
     static let rightEdgeFraction: CGFloat = 2.0 / 3.0
     static let boostIncrement: CGFloat = 60
     static let maximumSpeed: CGFloat = 300
@@ -67,11 +68,23 @@ struct RunSimulation {
     }
 
     var speed: CGFloat { Self.baseSpeed + bonusSpeed }
-    private var followsPlayerSpeed: Bool {
+    var isAtRightEdge: Bool {
         !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
     }
 
-    var effectiveWorldSpeed: CGFloat { isPractice ? 0 : (followsPlayerSpeed ? speed : Self.worldSpeed) }
+    static func worldScrollSpeed(fastestPlayerSpeed: CGFloat, rightEdgeReached: Bool) -> CGFloat {
+        max(worldSpeed, fastestPlayerSpeed - (rightEdgeReached ? 0 : worldFollowSpeedOffset))
+    }
+
+    var effectiveWorldSpeed: CGFloat {
+        isPractice ? 0 : Self.worldScrollSpeed(fastestPlayerSpeed: speed, rightEdgeReached: isAtRightEdge)
+    }
+
+    func travelSpeed(over dt: CGFloat) -> CGFloat {
+        guard !onSpeedSurface else { return speed }
+        let rate = log(2) / Self.speedHalfLife
+        return Self.baseSpeed + bonusSpeed * -expm1(-rate * dt) / (rate * dt)
+    }
     var cameraCenterX: CGFloat {
         // 不在關卡右緣停住攝影機，避免末段被卡的玩家永遠不會離開畫面。
         worldProgress + viewportWidth / 2
@@ -319,21 +332,17 @@ struct RunSimulation {
     private mutating func advance(_ dt: CGFloat, opponents: [CGRect]? = nil) {
         hasAdvanced = true
         let old = playerBounds
-        let desiredDistance: CGFloat
-        if onSpeedSurface {
-            desiredDistance = speed * dt
-        } else {
-            let rate = log(2) / Self.speedHalfLife
-            desiredDistance = Self.baseSpeed * dt + bonusSpeed * -expm1(-rate * dt) / rate
-            bonusSpeed *= exp(-rate * dt)
-        }
-        // 貼右界時共用這一固定步的位移，避免加速衰減時攝影機比玩家先走。
+        let stepSpeed = travelSpeed(over: dt)
+        let desiredDistance = stepSpeed * dt
+        if !onSpeedSurface { bonusSpeed *= exp(-log(2) / Self.speedHalfLife * dt) }
+        // 世界與玩家共用同一步的平均速度，避免貼住右界時因衰減而抖動。
         let distance: CGFloat
         if isPractice {
             distance = desiredDistance
         } else {
             if opponents == nil {
-                worldProgress += followsPlayerSpeed ? desiredDistance : Self.worldSpeed * dt
+                worldProgress += Self.worldScrollSpeed(fastestPlayerSpeed: stepSpeed,
+                                                       rightEdgeReached: isAtRightEdge) * dt
             }
             let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
             distance = min(desiredDistance, max(0, rightLimit - position.x))

@@ -2,6 +2,33 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    func testWorldScrollFloorOffsetAndRightEdgeOverride() throws {
+        XCTAssertEqual(RunSimulation.baseSpeed, 180)
+        XCTAssertEqual(RunSimulation.worldFollowSpeedOffset, 10)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 180, rightEdgeReached: false), 185)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 180, rightEdgeReached: true), 185)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 190, rightEdgeReached: false), 185)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 240, rightEdgeReached: false), 230)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 240, rightEdgeReached: true), 240)
+
+        var solo = try RunSimulation(level: makeLevel())
+        solo.step(RunSimulation.tick)
+        XCTAssertEqual(solo.worldProgress, 185 * RunSimulation.tick, accuracy: 1e-8)
+        var practice = try RunSimulation(level: makeLevel(), isPractice: true)
+        practice.step(RunSimulation.tick)
+        XCTAssertEqual(practice.effectiveWorldSpeed, 0)
+
+        var map = makeLevel()
+        map.objects.removeAll { $0.position == CGPoint(x: 60, y: 220) }
+        map.objects.append(EditorObject(kind: .speed, position: CGPoint(x: 60, y: 220)))
+        var race = try startRace(map, count: 4)
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.players.map(\.speed).max(), 240)
+        let progress = race.worldProgress
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.worldProgress - progress, 230 * RunSimulation.tick, accuracy: 1e-8)
+    }
+
     func testCenteredStartIgnoresLeftEdgeAndUsesActualViewportWidth() throws {
         var level = makeLevel()
         level.objects.removeAll { $0.kind == .finish }

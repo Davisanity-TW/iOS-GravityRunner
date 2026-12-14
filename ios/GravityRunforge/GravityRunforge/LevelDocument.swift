@@ -185,7 +185,7 @@ enum LevelError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalid(let message): return message
-        case .missingStart: return "地圖左端需要可安全站立或懸掛的平台、危險物或加速方塊，並保留起跑空間。"
+        case .missingStart: return "起跑線需要可安全站立或懸掛的平台、危險物或加速方塊，並保留起跑空間。"
         case .outOfBounds: return "有物件超出地圖範圍，請移回範圍內。"
         case .unsupportedVersion: return "此地圖版本尚不支援，請保留原檔。"
         }
