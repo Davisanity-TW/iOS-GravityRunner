@@ -1,6 +1,34 @@
 import Foundation
 import CoreGraphics
 
+enum LocalRaceSlot: CaseIterable {
+    case human, computer, empty
+
+    var next: Self {
+        switch self {
+        case .human: .computer
+        case .computer: .empty
+        case .empty: .human
+        }
+    }
+}
+
+struct LocalRaceParticipant {
+    let slot: Int
+    var isComputer = false
+
+    static func configured(from slots: [LocalRaceSlot]) -> [Self] {
+        slots.enumerated().compactMap { index, state in
+            guard state != .empty else { return nil }
+            return Self(slot: index, isComputer: state == .computer)
+        }
+    }
+
+    static func canStart(_ participants: [Self]) -> Bool {
+        (2...4).contains(participants.count) && participants.contains { !$0.isComputer }
+    }
+}
+
 struct LocalRace {
     enum Phase: Equatable {
         case waiting
@@ -10,22 +38,29 @@ struct LocalRace {
     }
 
     let level: LevelDocument
+    let participants: [LocalRaceParticipant]
     private(set) var players: [RunSimulation]
     private(set) var ready: Set<Int> = []
     private(set) var phase = Phase.waiting
     private(set) var worldProgress: CGFloat = 0
     private var countdownLeft: TimeInterval = 3
     private var accumulatedTime: TimeInterval = 0
+    private var elapsedTicks = 0
 
-    init(level: LevelDocument, starts: [StartConfiguration]) throws {
+    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]? = nil) throws {
         try level.validateForPlay()
-        guard (2...4).contains(starts.count) else {
+        let participants = participants ?? starts.indices.map { LocalRaceParticipant(slot: $0) }
+        guard participants.count == starts.count, LocalRaceParticipant.canStart(participants),
+              participants.allSatisfy({ (0..<4).contains($0.slot) }),
+              Set(participants.map(\.slot)).count == participants.count else {
             throw LevelError.invalid("這張地圖沒有足夠的起跑位置。")
         }
         var raceLevel = level
         raceLevel.objects.removeAll { $0.kind == .checkpoint }
         self.level = raceLevel
+        self.participants = participants
         players = try starts.map { try RunSimulation(level: raceLevel, raceStart: $0) }
+        ready = Set(participants.indices.filter { participants[$0].isComputer })
     }
 
     mutating func setViewportWidth(_ width: CGFloat) {
@@ -33,7 +68,7 @@ struct LocalRace {
     }
 
     mutating func press(player index: Int) {
-        guard players.indices.contains(index) else { return }
+        guard players.indices.contains(index), !participants[index].isComputer else { return }
         switch phase {
         case .waiting:
             ready.insert(index)
@@ -66,6 +101,12 @@ struct LocalRace {
     }
 
     private mutating func advanceTick() {
+        for index in players.indices where participants[index].isComputer
+            && players[index].grounded && players[index].status == .running
+            && (elapsedTicks + index * 3) % 12 == 0 {
+            if shouldComputerFlip(players[index]) { players[index].flip() }
+        }
+        elapsedTicks += 1
         worldProgress += RunSimulation.worldSpeed * RunSimulation.tick
         // 前方角色先移動，後方角色依其更新後的位置碰撞，可貼緊但不能推穿。
         let order = players.indices.filter { players[$0].status == .running }.sorted {
@@ -93,5 +134,25 @@ struct LocalRace {
             // 步首仍存活的玩家共同撐到最後；同一步淘汰視為並列。
             phase = .finished(winners: order.sorted())
         }
+    }
+
+    private func shouldComputerFlip(_ player: RunSimulation) -> Bool {
+        // 只預測近期地形，真正移動仍會與所有參賽者碰撞。
+        func forecast(flips: Bool) -> (survival: Int, x: CGFloat) {
+            var trial = player
+            if flips { trial.flip() }
+            for tick in 1...132 {
+                let progress = worldProgress + CGFloat(tick) * RunSimulation.worldSpeed * RunSimulation.tick
+                trial.advanceRaceTick(worldProgress: progress, opponents: [])
+                if trial.status == .won { return (134, trial.position.x) }
+                if trial.status == .dead { return (tick, trial.position.x) }
+            }
+            return (133, trial.position.x)
+        }
+
+        let keep = forecast(flips: false)
+        let flip = forecast(flips: true)
+        return flip.survival > keep.survival ||
+            (flip.survival == keep.survival && flip.x > keep.x + RunSimulation.radius)
     }
 }

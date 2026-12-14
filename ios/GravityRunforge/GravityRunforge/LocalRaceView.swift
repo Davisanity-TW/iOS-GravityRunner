@@ -3,91 +3,100 @@ import SwiftUI
 import UIKit
 
 struct MultiplayerMenuView: View {
-    var body: some View {
-        MultiplayerMenu(title: "Multi Run") {
-            Button {} label: {
-                MainMenuButtonLabel("VS CPU")
-                    .opacity(0.5)
-            }
-            .disabled(true)
-            .accessibilityHint("尚未開放")
-
-            NavigationLink {
-                LocalPlayerCountView()
-            } label: {
-                MainMenuButtonLabel("VS Local Player")
-            }
-        }
-    }
-}
-
-private struct LocalPlayerCountView: View {
-    var body: some View {
-        MultiplayerMenu(title: "選擇玩家人數") {
-            ForEach(2...4, id: \.self) { playerCount in
-                NavigationLink {
-                    RandomRunView(localPlayerCount: playerCount)
-                } label: {
-                    MainMenuButtonLabel("\(playerCount) 人")
-                }
-            }
-        }
-    }
-}
-
-private struct MultiplayerMenu<Actions: View>: View {
     @Environment(\.dismiss) private var dismiss
-    let title: String
-    @ViewBuilder let actions: () -> Actions
+    @State private var slots = Array(repeating: LocalRaceSlot.human, count: 4)
 
     var body: some View {
         GeometryReader { viewport in
-            let availableWidth = max(1, viewport.size.width - 32)
-            VStack(spacing: 8) {
-                Text(title)
+            let participants = LocalRaceParticipant.configured(from: slots)
+            VStack(spacing: 12) {
+                Text("Multi Run")
                     .font(.title2.monospaced().bold())
                     .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 10) {
+                    ForEach(slots.indices, id: \.self) { index in
+                        let palette = RunnerPalette.playerChoices[index]
+                        let state = slots[index]
+                        let kind = switch state {
+                        case .human: palette.label
+                        case .computer: "電腦"
+                        case .empty: "空位"
+                        }
 
-                HStack(spacing: 4) {
-                    ForEach(RunnerPalette.allCases) { palette in
-                        RunnerPalettePreview(palette: palette)
-                            .background {
-                                if palette == .computer {
-                                    RadialGradient(colors: [.white.opacity(0.35), .clear],
-                                                   center: .center, startRadius: 4, endRadius: 56)
+                        Button {
+                            slots[index] = state.next
+                        } label: {
+                            VStack(spacing: 4) {
+                                Group {
+                                    if state == .empty {
+                                        EmptyRunnerOutline()
+                                    } else {
+                                        RunnerPalettePreview(palette: state == .computer ? .computer : palette)
+                                            .id(state)
+                                    }
                                 }
+                                .frame(height: min(94, viewport.size.height * 0.26))
+                                Text("P\(index + 1) · \(kind)")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
                             }
+                            .padding(8)
+                            .frame(maxWidth: .infinity)
+                            .modifier(MapPickerCardSurface(isSelected: state != .empty))
+                        }
+                        .accessibilityLabel("玩家 \(index + 1)")
+                        .accessibilityValue(kind)
+                        .accessibilityHint("切換真人、電腦或空位")
                     }
                 }
-                .frame(width: min(560, availableWidth),
-                       height: min(145, viewport.size.height * 0.42))
-                .accessibilityHidden(true)
+                .frame(maxWidth: 560)
 
-                HStack(spacing: 8, content: actions)
-                    .buttonStyle(PressFeedbackStyle(showGlow: false))
-                    .frame(maxWidth: min(440, availableWidth))
+                let valid = LocalRaceParticipant.canStart(participants)
+                HStack(spacing: 12) {
+                    Button("重新設定") { slots = Array(repeating: .human, count: 4) }
+                        .buttonStyle(.bordered)
+                    NavigationLink {
+                        RandomRunView(participants: participants)
+                    } label: {
+                        MainMenuButtonLabel("選地圖")
+                    }
+                    .disabled(!valid)
+                    .opacity(valid ? 1 : 0.45)
+                }
+                .frame(maxWidth: 390)
             }
+            .buttonStyle(PressFeedbackStyle(showGlow: false))
+            .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background {
-            Color(red: 0.02, green: 0.05, blue: 0.09)
-                .overlay {
-                    GeometryReader { viewport in
-                        Image("PracticeBackground")
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: viewport.size.width, height: viewport.size.height)
-                            .clipped()
-                            .overlay(.black.opacity(0.47))
-                    }
-                }
-                .ignoresSafeArea()
-        }
+        .background { MapPickerBackdrop() }
         .overlay(alignment: .topLeading) {
             BackButton { dismiss() }.padding(16)
         }
         .foregroundStyle(.white)
         .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+private struct EmptyRunnerOutline: View {
+    var body: some View {
+        let sprite = Image(uiImage: UIImage(cgImage: RunnerArt.runningFrames[0].cgImage()))
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .padding(6)
+
+        ZStack {
+            ForEach(0..<8) { index in
+                let angle = Double(index) * .pi / 4
+                sprite.offset(x: cos(angle) * 1.5, y: sin(angle) * 1.5)
+            }
+            sprite.blendMode(.destinationOut)
+        }
+        .compositingGroup()
+        .foregroundStyle(.white)
+        .opacity(0.8)
+        .accessibilityHidden(true)
     }
 }
 
@@ -104,12 +113,15 @@ struct LocalRaceView: View {
     @State private var phase = LocalRace.Phase.waiting
     @State private var ready: Set<Int> = []
     let level: LevelDocument
-    let playerCount: Int
+    let participants: [LocalRaceParticipant]
+    private var playerCount: Int { participants.count }
 
-    init(level: LevelDocument, starts: [StartConfiguration]) {
+    init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant]) {
         self.level = level
-        self.playerCount = starts.count
-        _scene = State(initialValue: (try? LocalRace(level: level, starts: starts)).map(LocalRaceScene.init))
+        self.participants = participants
+        let race = try? LocalRace(level: level, starts: starts, participants: participants)
+        _ready = State(initialValue: race?.ready ?? [])
+        _scene = State(initialValue: race.map(LocalRaceScene.init))
     }
 
     private var simulationActive: Bool { scenePhase == .active && pauseMode.isPlaying }
@@ -217,7 +229,7 @@ struct LocalRaceView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                LocalRaceTouchView(playerCount: playerCount, phase: phase, ready: ready, onPress: scene.press)
+                LocalRaceTouchView(participants: participants, phase: phase, ready: ready, onPress: scene.press)
             }
         }
     }
@@ -225,7 +237,8 @@ struct LocalRaceView: View {
     private func zone(_ index: Int, rect: CGRect) -> some View {
         let active = index < playerCount
         let colors: [Color] = [.cyan, .red, .yellow, .green]
-        let color = active ? colors[index] : Color.gray
+        let computer = active && participants[index].isComputer
+        let color = active && !computer ? colors[participants[index].slot] : Color.gray
         let waiting = phase == .waiting
         return ZStack(alignment: waiting ? .center : .bottomLeading) {
             Rectangle()
@@ -235,7 +248,7 @@ struct LocalRaceView: View {
                 }
             if active {
                 VStack(spacing: 4) {
-                    Text(playerTitle(index))
+                    Text(participants[index].title)
                         .font(waiting ? .headline : .caption.bold())
                     if waiting {
                         Text(ready.contains(index) ? "已就緒" : "點此準備")
@@ -256,13 +269,14 @@ struct LocalRaceView: View {
 
     private func resultTitle(_ winners: [Int]) -> String {
         if winners.isEmpty { return "全員淘汰" }
-        let names = winners.map(playerTitle).joined(separator: "、")
+        let names = winners.map { participants[$0].title }.joined(separator: "、")
         return winners.count == 1 ? "\(names) 獲勝" : "\(names) 並列獲勝"
     }
 }
 
-private func playerTitle(_ index: Int) -> String {
-    "P\(index + 1) \(RunnerPalette.playerChoices[index].label)"
+private extension LocalRaceParticipant {
+    var palette: RunnerPalette { isComputer ? .computer : RunnerPalette.playerChoices[slot] }
+    var title: String { "P\(slot + 1) \(palette.label)" }
 }
 
 struct LocalRaceTouchLayout {
@@ -285,7 +299,7 @@ struct LocalRaceTouchLayout {
 }
 
 private struct LocalRaceTouchView: UIViewRepresentable {
-    let playerCount: Int
+    let participants: [LocalRaceParticipant]
     let phase: LocalRace.Phase
     let ready: Set<Int>
     let onPress: ([Int]) -> Void
@@ -297,7 +311,7 @@ private struct LocalRaceTouchView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: TouchSurface, context: Context) {
-        view.playerCount = playerCount
+        view.participants = participants
         view.phase = phase
         view.ready = ready
         view.onPress = onPress
@@ -305,14 +319,14 @@ private struct LocalRaceTouchView: UIViewRepresentable {
     }
 
     final class TouchSurface: UIView {
-        var playerCount = 2
+        var participants: [LocalRaceParticipant] = []
         var phase = LocalRace.Phase.waiting
         var ready: Set<Int> = []
         var onPress: (([Int]) -> Void)?
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: playerCount)
-            let players = layout.players(at: touches.map { $0.location(in: self) })
+            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: participants.count)
+            let players = layout.players(at: touches.map { $0.location(in: self) }).filter { !participants[$0].isComputer }
             guard !players.isEmpty else { return }
             onPress?(players)
         }
@@ -323,10 +337,10 @@ private struct LocalRaceTouchView: UIViewRepresentable {
         }
 
         func updateAccessibility() {
-            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: playerCount)
-            accessibilityElements = (0..<playerCount).map { index in
+            let layout = LocalRaceTouchLayout(size: bounds.size, playerCount: participants.count)
+            accessibilityElements = participants.indices.filter { !participants[$0].isComputer }.map { index in
                 let element = PlayerControl(accessibilityContainer: self)
-                element.accessibilityLabel = playerTitle(index)
+                element.accessibilityLabel = participants[index].title
                 element.accessibilityValue = phase == .waiting
                     ? (ready.contains(index) ? "已就緒" : "點此準備")
                     : (phase == .running ? "翻轉重力" : nil)
@@ -378,7 +392,7 @@ private final class LocalRaceScene: SKScene {
         addLevelGeometry(race.level)
         for index in runners.indices {
             let runner = runners[index]
-            runner.setPalette(RunnerPalette.playerChoices[index])
+            runner.setPalette(race.participants[index].palette)
             addChild(runner)
         }
         resizeViewport(view.bounds.size)

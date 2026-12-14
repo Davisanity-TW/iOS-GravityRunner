@@ -2,6 +2,33 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    func testMultiplayerSlotsAndComputerReadiness() throws {
+        XCTAssertEqual(LocalRaceSlot.human.next.next.next, .human)
+        let participants = LocalRaceParticipant.configured(from: [.human, .empty, .computer, .empty])
+        XCTAssertEqual(participants.map(\.slot), [0, 2])
+        XCTAssertTrue(LocalRaceParticipant.canStart(participants))
+        XCTAssertFalse(LocalRaceParticipant.canStart(.init(participants.prefix(1))))
+        XCTAssertFalse(LocalRaceParticipant.canStart(
+            LocalRaceParticipant.configured(from: [.computer, .computer, .empty, .empty])))
+        XCTAssertTrue(LocalRaceParticipant.canStart(
+            LocalRaceParticipant.configured(from: [.human, .computer, .computer, .computer])))
+
+        let level = makeLevel()
+        let starts = Array(try level.startConfigurations().prefix(2))
+        var race = try LocalRace(level: level, starts: starts, participants: participants)
+        XCTAssertEqual(race.ready, [1])
+        race.press(player: 0)
+        XCTAssertEqual(race.phase, .countdown(3))
+        race.advance(3)
+        XCTAssertEqual(race.phase, .running)
+        let computerGravity = race.players[1].gravity
+        let computerX = race.players[1].position.x
+        race.press(player: 1)
+        XCTAssertEqual(race.players[1].gravity, computerGravity)
+        race.advance(0.1)
+        XCTAssertGreaterThan(race.players[1].position.x, computerX)
+    }
+
     func testTwoThroughFourPlayerTouchLayouts() {
         let size = CGSize(width: 400, height: 200)
         let points = [

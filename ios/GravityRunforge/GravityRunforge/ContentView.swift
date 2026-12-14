@@ -365,7 +365,8 @@ struct PressFeedbackStyle: ButtonStyle {
 }
 
 struct RandomRunView: View {
-    var localPlayerCount: Int? = nil
+    var participants: [LocalRaceParticipant]? = nil
+    private var localPlayerCount: Int? { participants?.count }
     @Environment(\.dismiss) private var dismiss
     @State private var selection: (map: LevelDocument, starts: [StartConfiguration])?
     @State private var finished = false
@@ -377,8 +378,8 @@ struct RandomRunView: View {
             let height = screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom
             let ratio = height > 0 ? width / height : 0
             if let selection {
-                if localPlayerCount != nil {
-                    LocalRaceView(level: selection.map, starts: selection.starts)
+                if let participants {
+                    LocalRaceView(level: selection.map, starts: selection.starts, participants: participants)
                 } else {
                     GameView(level: selection.map, showsMapName: true, start: selection.starts.first)
                 }
