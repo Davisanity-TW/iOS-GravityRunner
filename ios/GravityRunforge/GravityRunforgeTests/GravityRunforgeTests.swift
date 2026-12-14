@@ -18,6 +18,12 @@ final class GravityRunforgeTests: XCTestCase {
         practice.step(RunSimulation.tick)
         XCTAssertEqual(practice.effectiveWorldSpeed, 0)
 
+        var baseRace = try startRace(makeLevel(), count: 4)
+        baseRace.advance(RunSimulation.tick)
+        XCTAssertEqual(baseRace.worldProgress, 180 * RunSimulation.tick, accuracy: 1e-8)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 194, rightEdgeReached: false,
+                                                     minimumSpeed: LocalRace.minimumWorldSpeed), 184)
+
         var map = makeLevel()
         map.objects.removeAll { $0.position == CGPoint(x: 60, y: 220) }
         map.objects.append(EditorObject(kind: .speed, position: CGPoint(x: 60, y: 220)))

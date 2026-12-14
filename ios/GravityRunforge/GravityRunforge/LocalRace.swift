@@ -30,6 +30,8 @@ struct LocalRaceParticipant {
 }
 
 struct LocalRace {
+    static let minimumWorldSpeed: CGFloat = 180
+
     enum Phase: Equatable {
         case waiting
         case countdown(Int)
@@ -110,7 +112,8 @@ struct LocalRace {
         let activePlayers = players.filter { $0.status == .running }
         let fastest = activePlayers.map { $0.travelSpeed(over: RunSimulation.tick) }.max() ?? RunSimulation.baseSpeed
         let scrollSpeed = RunSimulation.worldScrollSpeed(fastestPlayerSpeed: fastest,
-                                                       rightEdgeReached: activePlayers.contains(where: \.isAtRightEdge))
+                                                       rightEdgeReached: activePlayers.contains(where: \.isAtRightEdge),
+                                                       minimumSpeed: Self.minimumWorldSpeed)
         worldProgress += scrollSpeed * RunSimulation.tick
         // 前方角色先移動，後方角色依其更新後的位置碰撞，可貼緊但不能推穿。
         let order = players.indices.filter { players[$0].status == .running }.sorted {
@@ -152,7 +155,8 @@ struct LocalRace {
             for tick in 1...132 {
                 let fastest = max(otherSpeed, trial.travelSpeed(over: RunSimulation.tick))
                 let scrollSpeed = RunSimulation.worldScrollSpeed(fastestPlayerSpeed: fastest,
-                                                                rightEdgeReached: otherAtEdge || trial.isAtRightEdge)
+                                                                rightEdgeReached: otherAtEdge || trial.isAtRightEdge,
+                                                                minimumSpeed: Self.minimumWorldSpeed)
                 progress += scrollSpeed * RunSimulation.tick
                 trial.advanceRaceTick(worldProgress: progress, opponents: [])
                 if trial.status == .won { return (134, trial.position.x) }

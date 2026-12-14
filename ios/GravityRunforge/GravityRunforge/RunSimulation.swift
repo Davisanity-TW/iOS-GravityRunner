@@ -72,8 +72,9 @@ struct RunSimulation {
         !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
     }
 
-    static func worldScrollSpeed(fastestPlayerSpeed: CGFloat, rightEdgeReached: Bool) -> CGFloat {
-        max(worldSpeed, fastestPlayerSpeed - (rightEdgeReached ? 0 : worldFollowSpeedOffset))
+    static func worldScrollSpeed(fastestPlayerSpeed: CGFloat, rightEdgeReached: Bool,
+                                 minimumSpeed: CGFloat = worldSpeed) -> CGFloat {
+        max(minimumSpeed, fastestPlayerSpeed - (rightEdgeReached ? 0 : worldFollowSpeedOffset))
     }
 
     var effectiveWorldSpeed: CGFloat {
