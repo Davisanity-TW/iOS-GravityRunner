@@ -138,7 +138,15 @@ struct LocalRaceView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-                VStack(spacing: 6) {
+                switch phase {
+                case .waiting, .countdown, .running:
+                    touchBoard(scene)
+                        .ignoresSafeArea()
+                case .finished:
+                    EmptyView()
+                }
+
+                VStack {
                     HStack {
                         RunPauseButton {
                             scene.setActive(false)
@@ -150,15 +158,11 @@ struct LocalRaceView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(.black.opacity(0.75), in: Capsule())
+                            .allowsHitTesting(false)
                         Spacer()
                     }
-                    if case .finished = phase {
-                        Spacer()
-                    } else {
-                        touchBoard(scene)
-                    }
+                    Spacer()
                 }
-                // 區域位於安全區內，並留出額外邊緣，避免遊戲點擊與 iOS 邊緣手勢重疊。
                 .padding(12)
 
                 switch phase {
@@ -221,7 +225,16 @@ struct LocalRaceView: View {
         GeometryReader { proxy in
             let layout = LocalRaceTouchLayout(size: proxy.size, participants: participants)
             ZStack(alignment: .topLeading) {
-                if phase != .running {
+                if phase == .running {
+                    ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
+                        if let index = layout.playerIndex(for: zoneIndex) {
+                            layout.perimeterPath(for: zoneIndex, inset: 1)
+                                .stroke(zoneColor(index).opacity(0.7), lineWidth: 2)
+                                .accessibilityHidden(true)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                } else {
                     ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
                         let index = layout.playerIndex(for: zoneIndex)
                         zone(index, rect: layout.rect(for: zoneIndex),
@@ -235,9 +248,13 @@ struct LocalRaceView: View {
         }
     }
 
-    private func zone(_ index: Int?, rect: CGRect, upsideDown: Bool) -> some View {
+    private func zoneColor(_ index: Int?) -> Color {
         let colors: [Color] = [.cyan, .red, .yellow, .green]
-        let color = index.map { colors[participants[$0].slot] } ?? .gray
+        return index.map { colors[participants[$0].slot] } ?? .gray
+    }
+
+    private func zone(_ index: Int?, rect: CGRect, upsideDown: Bool) -> some View {
+        let color = zoneColor(index)
         let waiting = phase == .waiting
         return ZStack(alignment: waiting ? .center : .bottomLeading) {
             Rectangle()
@@ -300,6 +317,33 @@ struct LocalRaceTouchLayout {
         let height = size.height / CGFloat(slotCount / 2)
         return CGRect(x: CGFloat(index % 2) * width, y: CGFloat(index / 2) * height,
                       width: width, height: height)
+    }
+
+    func perimeterPath(for index: Int, inset: CGFloat) -> Path {
+        let zone = rect(for: index)
+        let frame = CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset)
+        let visible = zone.intersection(frame)
+        guard !visible.isEmpty else { return Path() }
+
+        // 沿真人觸控區與螢幕外緣的交集畫線，中央分界不畫。
+        return Path { path in
+            if zone.minY == 0 {
+                path.move(to: CGPoint(x: visible.minX, y: frame.minY))
+                path.addLine(to: CGPoint(x: visible.maxX, y: frame.minY))
+            }
+            if zone.maxY == size.height {
+                path.move(to: CGPoint(x: visible.minX, y: frame.maxY))
+                path.addLine(to: CGPoint(x: visible.maxX, y: frame.maxY))
+            }
+            if zone.minX == 0 {
+                path.move(to: CGPoint(x: frame.minX, y: visible.minY))
+                path.addLine(to: CGPoint(x: frame.minX, y: visible.maxY))
+            }
+            if zone.maxX == size.width {
+                path.move(to: CGPoint(x: frame.maxX, y: visible.minY))
+                path.addLine(to: CGPoint(x: frame.maxX, y: visible.maxY))
+            }
+        }
     }
 
     func players(at points: [CGPoint]) -> [Int] {

@@ -162,6 +162,31 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(full.players(at: [CGPoint(x: 401, y: 50)]), [])
     }
 
+    func testRunningTouchBordersFollowOnlyTheOuterEdges() {
+        let size = CGSize(width: 400, height: 200)
+        let corners = [CGPoint(x: 1, y: 1), CGPoint(x: 399, y: 1),
+                       CGPoint(x: 1, y: 199), CGPoint(x: 399, y: 199)]
+        let humans = (0..<4).map { LocalRaceParticipant(slot: $0) }
+        let four = LocalRaceTouchLayout(size: size, participants: humans)
+        XCTAssertEqual(corners.map { four.players(at: [$0]) }, [[0], [1], [2], [3]])
+        for index in humans.indices {
+            let border = four.perimeterPath(for: index, inset: 1).strokedPath(.init(lineWidth: 2))
+            let area = four.rect(for: index)
+            XCTAssertTrue(border.contains(CGPoint(x: corners[index].x, y: area.midY)))
+            XCTAssertTrue(border.contains(CGPoint(x: area.midX, y: corners[index].y)))
+            XCTAssertFalse(border.contains(CGPoint(x: 200, y: area.midY)))
+            XCTAssertFalse(border.contains(CGPoint(x: area.midX, y: 100)))
+        }
+
+        let mixed = LocalRaceParticipant.configured(from: [.computer, .human, .computer, .human])
+        let two = LocalRaceTouchLayout(size: size, participants: mixed)
+        XCTAssertEqual(corners.map { two.players(at: [$0]) }, [[1], [3], [1], [3]])
+        let leftBorder = two.perimeterPath(for: 0, inset: 1).strokedPath(.init(lineWidth: 2))
+        XCTAssertTrue(leftBorder.contains(CGPoint(x: 1, y: 100)))
+        XCTAssertTrue(leftBorder.contains(CGPoint(x: 100, y: 199)))
+        XCTAssertFalse(leftBorder.contains(CGPoint(x: 200, y: 100)))
+    }
+
     func testAllPlayersReadyBeforeCountdownAndEachFlipIsIndependent() throws {
         var race = try makeRace(makeLevel(), count: 4)
         for index in [0, 0, 1, 2, 4] { race.press(player: index) }
