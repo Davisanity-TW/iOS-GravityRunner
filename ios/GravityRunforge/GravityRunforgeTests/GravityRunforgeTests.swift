@@ -79,6 +79,105 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    func testGeneratedTerrainMovesRunwaysAndKeepsClearChannels() throws {
+        // 正式入口先抽區段類型；各取一個固定種子覆蓋五種選項。
+        var seedsByChoice: [Int: UInt64] = [:]
+        for seed in UInt64(0)..<64 {
+            var rng = MapRNG(state: seed)
+            let choice = try XCTUnwrap((0..<5).randomElement(using: &rng))
+            if seedsByChoice[choice] == nil { seedsByChoice[choice] = seed }
+        }
+
+        var observed = Set<String>()
+        for choice in 0..<5 {
+            let seed = try XCTUnwrap(seedsByChoice[choice])
+            let players = choice.isMultiple(of: 2) ? 1 : 2
+            let viewport = CGSize(width: 874, height: choice == 1 ? 300 : 402)
+            let recipe = MapRecipe(name: "連續地形", players: players, size: .small, difficulty: .easy)
+            var rng = MapRNG(state: seed)
+            let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
+            let context = "seed=\(seed), \(players)人, \(viewport.height)pt"
+            assertNoSolidOverlap(in: map, context: context)
+            XCTAssertEqual(try map.startConfigurations(x: viewport.width / 2).count, players, context)
+
+            let ceilingStart = players == 1 ? viewport.width / 2 + RunSimulation.radius + 2 : 0
+            let shift = ceilingStart.truncatingRemainder(dividingBy: 120)
+            let upperOffset = shift > 60 ? shift - 120 : shift
+            let floor = viewport.height - 20
+            let tiles = Dictionary(grouping: map.objects.filter { $0.kind == .platform || $0.kind == .speed },
+                                   by: { $0.position.x })
+            let columns = 0..<Int(map.dimensions.width / 120)
+            func hasTile(_ column: Int, _ y: CGFloat, upper: Bool = false) -> Bool {
+                let x = CGFloat(column * 120 + 60) + (upper ? upperOffset : 0)
+                return tiles[x]?.contains { $0.position.y == y && $0.bounds.width == 120 } == true
+            }
+            func upperMoved(_ column: Int, to y: CGFloat) -> Bool {
+                hasTile(column, y, upper: true) && !hasTile(column, 20, upper: true)
+            }
+            func lowerMoved(_ column: Int, to y: CGFloat) -> Bool {
+                hasTile(column, y) && !hasTile(column, floor)
+            }
+            func assertConsecutive(_ run: [Int], count: ClosedRange<Int>) {
+                XCTAssertTrue(count.contains(run.count), context)
+                XCTAssertTrue(zip(run, run.dropFirst()).allSatisfy { $1 - $0 == 1 }, context)
+            }
+
+            let narrowed = columns.filter { upperMoved($0, to: 60) && lowerMoved($0, to: floor - 40) }
+            if !narrowed.isEmpty {
+                assertConsecutive(narrowed, count: 2...5)
+                observed.insert("縮窄")
+            }
+
+            let innerUpper = columns.filter { hasTile($0, 20, upper: true) && hasTile($0, 100, upper: true) }
+            let innerLower = columns.filter { hasTile($0, floor) && hasTile($0, floor - 80) }
+            if !innerUpper.isEmpty && !innerLower.isEmpty {
+                assertConsecutive(innerUpper, count: 2...4)
+                assertConsecutive(innerLower, count: 2...4)
+                XCTAssertEqual(innerUpper.map { $0 + 1 }, innerLower, context)
+                XCTAssertFalse(Set(innerUpper).isDisjoint(with: Set(innerLower)), context)
+                for column in Set(innerUpper + innerLower) {
+                    XCTAssertTrue(hasTile(column, 20, upper: true) && hasTile(column, floor), context)
+                }
+                XCTAssertGreaterThanOrEqual(viewport.height - 240, 40, context)
+                observed.insert("多通道")
+            }
+
+            for column in columns.dropLast(2) {
+                if upperMoved(column, to: 100) && upperMoved(column + 1, to: 60)
+                    && hasTile(column + 2, 20, upper: true)
+                    && (column...(column + 2)).allSatisfy({ hasTile($0, floor) }) {
+                    observed.insert("向上階梯")
+                }
+                if lowerMoved(column, to: floor - 80) && lowerMoved(column + 1, to: floor - 40)
+                    && hasTile(column + 2, floor)
+                    && (column...(column + 2)).allSatisfy({ hasTile($0, 20, upper: true) }) {
+                    observed.insert("向下階梯")
+                }
+            }
+
+            // 在兩個相鄰高度各找一對跑道：兩軌變動同號、同為 40pt。
+            let upperIn = columns.filter { upperMoved($0, to: 60) && hasTile($0, floor) }
+            let lowerIn = columns.filter { hasTile($0, 20, upper: true) && lowerMoved($0, to: floor - 40) }
+            if let upperStart = upperIn.first, let lowerStart = lowerIn.first {
+                let shifted = (upperIn + lowerIn).sorted()
+                assertConsecutive(shifted, count: 3...5)
+                XCTAssertTrue(upperIn.last == lowerStart - 1 || lowerIn.last == upperStart - 1, context)
+                observed.insert("同向偏移")
+            }
+        }
+        XCTAssertEqual(observed, ["縮窄", "多通道", "向上階梯", "向下階梯", "同向偏移"])
+    }
+
+    private func assertNoSolidOverlap(in map: LevelDocument, context: String) {
+        let solids = map.objects.filter { $0.kind.isSolid }.map(\.bounds).sorted { $0.minX < $1.minX }
+        for (index, a) in solids.enumerated() {
+            for b in solids.dropFirst(index + 1) {
+                if b.minX >= a.maxX { break }
+                XCTAssertTrue(a.intersection(b).isEmpty, "\(context): \(a) / \(b)")
+            }
+        }
+    }
+
     func testGeneratedMapSeedSweep() throws {
         let viewport = CGSize(width: 874, height: 402)
         @discardableResult
@@ -92,13 +191,7 @@ final class GravityRunforgeTests: XCTestCase {
                 XCTFail("\(context): \(error)")
                 throw error
             }
-            let solids = map.objects.filter { $0.kind != .finish }.map(\.bounds).sorted { $0.minX < $1.minX }
-            for (index, a) in solids.enumerated() {
-                for b in solids.dropFirst(index + 1) {
-                    if b.minX >= a.maxX { break }
-                    XCTAssertTrue(a.intersection(b).isEmpty, "\(context): \(a) / \(b)")
-                }
-            }
+            assertNoSolidOverlap(in: map, context: context)
             let xs = map.objects.filter { $0.kind == .speed }.map(\.position.x).sorted()
             XCTAssertFalse(xs.isEmpty, context)
             var run = 1

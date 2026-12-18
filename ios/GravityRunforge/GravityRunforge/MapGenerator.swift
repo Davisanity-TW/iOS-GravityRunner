@@ -14,6 +14,33 @@ struct MapRecipe: Sendable {
         }
     }
 
+    private struct TerrainSegment {
+        enum Pattern: CaseIterable {
+            case narrowing, channels, stairsUp, stairsDown, shift
+
+            var minimumColumns: Int { self == .narrowing ? 2 : 3 }
+        }
+
+        let pattern: Pattern
+        let columns: Range<Int>
+        let shiftsUp: Bool
+
+        func offsets(at column: Int) -> (upper: CGFloat, lower: CGFloat) {
+            let step = CGFloat((column - columns.lowerBound) * 40)
+            switch pattern {
+            case .narrowing: return (40, -40)
+            case .channels: return (0, 0)
+            // 階梯的對側保留平跑道；階梯本身沿重力方向逐階退讓。
+            case .stairsUp: return (80 - step, 0)
+            case .stairsDown: return (0, step - 80)
+            case .shift:
+                // 先把其中一軌移入場內，兩軌隨後一起平移一階，通道寬度不變。
+                let firstLevel = column - columns.lowerBound < columns.count / 2
+                return firstLevel == shiftsUp ? (40, 0) : (0, -40)
+            }
+        }
+    }
+
     var name: String
     var players = 2
     var size = MapSizeOption.small
@@ -44,9 +71,12 @@ struct MapRecipe: Sendable {
                 throw LevelError.invalid("生成逾時，無法確認通關路線及指定人數。")
             }
         }
+        var remainingPatterns = size == .xs ? [] : TerrainSegment.Pattern.allCases
         for attempt in 1...3 {
             try checkBudget()
-            let map = try candidate(viewport: viewport, using: &rng)
+            let terrain = remainingPatterns.randomElement(using: &rng)
+            remainingPatterns.removeAll { $0 == terrain }
+            let map = try candidate(viewport: viewport, terrain: terrain, using: &rng)
             do {
                 try verify(map, viewport: viewport, parameters: parameters, deadline: deadline)
             } catch {
@@ -60,7 +90,8 @@ struct MapRecipe: Sendable {
         throw LevelError.invalid("無法生成可通關的地圖。")
     }
 
-    private func candidate<R: RandomNumberGenerator>(viewport: CGSize, using rng: inout R) throws -> LevelDocument {
+    private func candidate<R: RandomNumberGenerator>(viewport: CGSize, terrain: TerrainSegment.Pattern?,
+                                                      using rng: inout R) throws -> LevelDocument {
         let height = viewport.height
         let start = LevelDocument.centeredStartX(viewportWidth: viewport.width)
         let length = size.canvasSize(height: height).width
@@ -120,22 +151,45 @@ struct MapRecipe: Sendable {
             onTop.toggle()
         }
 
-        var island = 0
+        // 先排完原有的缺口、加速帶與障礙，再抽區段，避免區段抽樣改變障礙配置。
+        var islandLayouts: [Int: (shallow: Bool, mirrored: Bool)] = [:]
         var shallowFirst = true
+        for (island, column) in gaps.keys.sorted().enumerated() {
+            if island.isMultiple(of: 2) { shallowFirst = Bool.random(using: &rng) }
+            islandLayouts[column] = (island.isMultiple(of: 2) == shallowFirst, Bool.random(using: &rng))
+        }
+
+        // 區段以上下最接近的欄配對；實際上軌仍在原本的 shift 網格。
+        let upperColumnOffset = shift > 60 ? 1 : 0
+        let segment = terrainSegment(in: first...last, gaps: gaps, boosts: boosts, shift: shift,
+                                     upperColumnOffset: upperColumnOffset, preferred: terrain, using: &rng)
+        func segmentCovering(_ column: Int) -> TerrainSegment? {
+            segment.flatMap { $0.columns.contains(column) ? $0 : nil }
+        }
         for column in 0..<columns {
             let x = CGFloat(column * 120 + 60)
-            if gaps[column] != false { tile(x, height - 20, boost: boosts[column] == false) }
+            let upperColumn = column + upperColumnOffset
+            let upperTerrain = segmentCovering(upperColumn)
+            let lowerTerrain = segmentCovering(column)
+            if gaps[column] != false {
+                tile(x, height - 20 + (lowerTerrain?.offsets(at: column).lower ?? 0), boost: boosts[column] == false)
+            }
             if gaps[column] != true && column >= Int(ceilingStart / 120) && x + shift + 60 <= length {
-                tile(x + shift, 20, boost: boosts[column] == true)
+                tile(x + shift, 20 + (upperTerrain?.offsets(at: upperColumn).upper ?? 0), boost: boosts[column] == true)
+            }
+            // 各層至少連續兩欄，起訖錯開一欄；300pt 高仍有至少 40pt 淨空。
+            if let upperTerrain, upperTerrain.pattern == .channels, upperColumn < upperTerrain.columns.upperBound - 1 {
+                tile(x + shift, 100)
+            }
+            if let lowerTerrain, lowerTerrain.pattern == .channels, column > lowerTerrain.columns.lowerBound {
+                tile(x, height - 100)
             }
             if players >= 3 && column <= launch + 1 { tile(x, height / 2) }
 
             // 朝缺口保留完整落腳面，柱與階梯只向背面延伸，對側留一個身位。
-            if let upperGap = gaps[column] {
+            if let upperGap = gaps[column], let layout = islandLayouts[column] {
                 let center = x + (upperGap ? shift : 0)
-                if island.isMultiple(of: 2) { shallowFirst = Bool.random(using: &rng) }
-                let shallow = island.isMultiple(of: 2) == shallowFirst
-                let mirrored = Bool.random(using: &rng)
+                let (shallow, mirrored) = layout
                 let depth: CGFloat = difficulty == .easy ? height / 2 : (shallow ? 100 : 140)
                 func y(_ distance: CGFloat) -> CGFloat { upperGap ? distance : height - distance }
                 tile(center, y(depth), boost: boosts[column] == upperGap)
@@ -160,13 +214,63 @@ struct MapRecipe: Sendable {
                 if difficulty != .easy && farEdge + clearance <= height - 120 {
                     tile(center, y(height - 100))
                 }
-                island += 1
             }
         }
         tiles.append(EditorObject(kind: .finish, position: CGPoint(x: finishX, y: height / 2),
                                   spansMapHeight: true))
         return LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                              objects: tiles, mapSize: size, canvasHeight: height)
+    }
+
+    private func terrainSegment<R: RandomNumberGenerator>(in bounds: ClosedRange<Int>, gaps: [Int: Bool],
+                                                           boosts: [Int: Bool],
+                                                           shift: CGFloat, upperColumnOffset: Int,
+                                                           preferred: TerrainSegment.Pattern?, using rng: inout R) -> TerrainSegment? {
+        var runs: [Range<Int>] = []
+        var start = bounds.lowerBound
+        let stagger = upperColumnOffset == 0 ? 1 : -1
+        for column in bounds {
+            // 奇數人兩軌網格交錯，缺口的浮台及柱也可能伸進對軌的相鄰欄。
+            let upperColumn = column - upperColumnOffset
+            let touchesGap = gaps[column] == false || gaps[upperColumn] == true
+                || (shift > 0 && (gaps[upperColumn - stagger] == true || gaps[column + stagger] == false))
+            if touchesGap {
+                if start < column { runs.append(start..<column) }
+                start = column + 1
+            }
+        }
+        if start <= bounds.upperBound { runs.append(start..<(bounds.upperBound + 1)) }
+
+        // XS 的缺口前後仍預留三欄換線空間；放不下完整區段時保留原地形。
+        if size == .xs {
+            runs = runs.filter { $0.count >= 8 }.map { ($0.lowerBound + 3)..<($0.upperBound - 3) }
+        }
+        let available = runs.map(\.count).max() ?? 0
+        let fitting = TerrainSegment.Pattern.allCases.filter { $0.minimumColumns <= available }
+        let pattern = preferred.flatMap { fitting.contains($0) ? $0 : nil } ?? fitting.randomElement(using: &rng)
+        guard let pattern else { return nil }
+        let count: Int
+        if pattern == .stairsUp || pattern == .stairsDown {
+            count = 3
+        } else {
+            count = Int.random(in: pattern.minimumColumns...min(5, available), using: &rng)
+        }
+        // 在最寬裕的空帶中避開加速帶，盡量保留原有速度下的落腳面。
+        let padding = available - count >= 2 ? 1 : 0
+        let starts = runs.filter { $0.count == available }.flatMap { run in
+            (run.lowerBound + padding)...(run.upperBound - count - padding)
+        }
+        let scoredStarts = starts.map { start in
+            let boostCount = (start..<(start + count)).filter { column in
+                boosts[column] == false || boosts[column - upperColumnOffset] == true
+            }.count
+            return (start: start, boostCount: boostCount)
+        }
+        guard let minimumBoostCount = scoredStarts.map({ $0.boostCount }).min(),
+              let start = scoredStarts.filter({ $0.boostCount == minimumBoostCount }).randomElement(using: &rng)?.start
+        else { return nil }
+        return TerrainSegment(pattern: pattern, columns: start..<(start + count),
+                              shiftsUp: pattern == .shift && Bool.random(using: &rng))
     }
 
     private func verify(_ map: LevelDocument, viewport: CGSize, parameters: GameParameters,
