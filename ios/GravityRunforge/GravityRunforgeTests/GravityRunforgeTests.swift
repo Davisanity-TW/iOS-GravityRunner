@@ -116,6 +116,315 @@ final class GravityRunforgeTests: XCTestCase {
                                   .stairs(upper: true), .stairs(upper: false)])
     }
 
+    func testGeneratedHazardMasksAndLocalPhysics() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        let radius = RunSimulation.radius
+        let glyphs: [[String]: [Bool]] = [
+            ["#.#", "###", "#.#"]: [true, false],
+            ["###", "#.#", "###", "#.."]: [],
+            ["###", "#.#", "###", "#.#"]: [false],
+            ["###", "#.#", "###"]: [],
+            ["####", "#..#", "####"]: []
+        ]
+        var observed = Set<[String]>()
+        var holes = Set<Bool>()
+        var stops = Set<EditorObjectKind>()
+        var stairs = Set<Bool>()
+        var columns = Set<Bool>()
+        var hasPurePlatform = false
+        let samples: [(MapSizeOption, MapRecipe.Difficulty, UInt64)] = [
+            (.small, .easy, 49), (.small, .normal, 49), (.small, .hard, 49), (.small, .easy, 56),
+            (.extraLarge, .normal, 49), (.extraLarge, .hard, 49), (.extraLarge, .easy, 49)
+        ]
+        for (size, difficulty, seed) in samples {
+            let recipe = MapRecipe(name: "危險物造型", players: 4, size: size, difficulty: difficulty)
+            var rng = MapRNG(state: seed)
+            let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
+            let context = "\(size) / \(difficulty) / seed=\(seed)"
+            assertNoSolidOverlap(in: map, context: context)
+            try assertTerrainGeometry(in: map, recipe: recipe, viewport: viewport, context: context)
+            let hazards = map.objects.filter { $0.kind == .hazard }
+            let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }
+            let rails = outerRails(in: map)
+
+            func start(on support: CGRect, x: CGFloat, upper: Bool, in level: LevelDocument? = nil) throws -> RunSimulation {
+                let y = upper ? support.maxY + radius : support.minY - radius
+                return try RunSimulation(level: level ?? map,
+                                         start: .init(position: CGPoint(x: x, y: y), gravity: upper ? -1 : 1),
+                                         initialViewportWidth: viewport.width)
+            }
+            func step(_ run: inout RunSimulation, until stop: (RunSimulation) -> Bool) {
+                for _ in 0..<480 where run.status == .running && !stop(run) { run.step(RunSimulation.tick) }
+            }
+            func rail(at x: CGFloat, upper: Bool) -> CGRect? {
+                rails[upper ? 0 : 1].first { $0.minX <= x && x < $0.maxX }
+            }
+            func attached(_ run: RunSimulation, to support: CGRect, upper: Bool) -> Bool {
+                let expectedY = upper ? support.maxY + radius : support.minY - radius
+                return run.status == .running && run.grounded && run.gravity == (upper ? -1 : 1) &&
+                    abs(run.position.y - expectedY) < 0.000001 &&
+                    run.playerBounds.minX < support.maxX && run.playerBounds.maxX > support.minX
+            }
+            func exits(_ run: RunSimulation, beyond x: CGFloat, upper: Bool) -> Bool {
+                run.playerBounds.minX >= x && rails[upper ? 0 : 1].contains {
+                    attached(run, to: $0, upper: upper)
+                }
+            }
+            func assertBypass(_ bounds: CGRect, upper: Bool) throws {
+                let x = bounds.minX - 50
+                let support = try XCTUnwrap(rail(at: x, upper: upper), "\(context): \(bounds) / upper=\(upper)")
+                var pass = try start(on: support, x: x, upper: upper)
+                step(&pass) { exits($0, beyond: bounds.maxX, upper: upper) }
+                XCTAssertTrue(exits(pass, beyond: bounds.maxX, upper: upper), "\(context): \(bounds) / upper=\(upper)")
+                let faces = rails[upper ? 0 : 1].filter { $0.maxX > x && $0.minX < pass.position.x }
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(faces.last).maxX, pass.position.x)
+                for (a, b) in zip(faces, faces.dropFirst()) {
+                    XCTAssertEqual(a.maxX, b.minX, accuracy: 0.000001, "對側外軌須全段連續")
+                }
+            }
+            func assertFlipAcross(_ span: CGRect, fromUpper upper: Bool) throws {
+                for lead in stride(from: CGFloat(50), through: 210, by: 10) {
+                    let x = span.minX - lead
+                    guard let support = rail(at: x, upper: upper) else { continue }
+                    let face = upper ? support.maxY : support.minY
+                    let body = CGRect(x: x - radius, y: upper ? face : face - 2 * radius,
+                                      width: 2 * radius, height: 2 * radius)
+                    guard !map.objects.contains(where: { $0.kind.isSolid && !body.intersection($0.bounds).isEmpty })
+                    else { continue }
+                    var run = try start(on: support, x: x, upper: upper)
+                    XCTAssertTrue(attached(run, to: support, upper: upper))
+                    run.flip()
+                    step(&run) { $0.isBlocked || exits($0, beyond: span.maxX, upper: !upper) }
+                    if !run.isBlocked && exits(run, beyond: span.maxX, upper: !upper) { return }
+                }
+                XCTFail("\(context): 無法從缺口前翻越 \(span)，upper=\(upper)")
+            }
+            func assertBay(_ bounds: CGRect, top: Bool, launch: EditorObjectKind?) throws {
+                let mouth = top ? bounds.minY : bounds.maxY
+                let shelf = CGRect(x: bounds.minX + 40, y: top ? mouth + 40 : mouth - 80, width: 40, height: 40)
+                let slot = (bounds.minX + 40 + radius - 0.000001)...(bounds.minX + 80 - radius + 0.000001)
+                for x in stride(from: bounds.minX + 80 - radius, through: bounds.minX - 210, by: -1) {
+                    guard let support = rail(at: x, upper: top) else { continue }
+                    let face = top ? support.maxY : support.minY
+                    guard (top ? mouth - face : face - mouth) > 2 * radius else { continue }
+                    let y = top ? face + radius : face - radius
+                    let body = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
+                    guard !map.objects.contains(where: { $0.kind.isSolid && !body.intersection($0.bounds).isEmpty })
+                    else { continue }
+                    var level = map
+                    if let launch {
+                        level.objects = map.objects.map { tile in
+                            tile.bounds == support ? EditorObject(kind: launch, position: tile.position) : tile
+                        }
+                    }
+                    var run = try start(on: support, x: x, upper: top, in: level)
+                    if let launch, (run.speed > RunSimulation.baseSpeed) != (launch == .speed) { continue }
+                    let outside = top ? run.playerBounds.maxY < mouth : run.playerBounds.minY > mouth
+                    XCTAssertTrue(outside)
+                    run.flip()
+                    step(&run) {
+                        $0.position.x > slot.upperBound || $0.grounded
+                    }
+                    guard slot.contains(run.position.x), attached(run, to: shelf, upper: !top) else { continue }
+                    if launch == .speed { XCTAssertGreaterThan(run.speed, RunSimulation.baseSpeed) }
+                    if launch == .platform { XCTAssertEqual(run.speed, RunSimulation.baseSpeed) }
+                    var wait = run
+                    step(&wait) { $0.isBlocked }
+                    XCTAssertTrue(wait.isBlocked && attached(wait, to: shelf, upper: !top))
+                    for landing in [run, wait] {
+                        var escape = landing
+                        escape.flip()
+                        step(&escape) { exits($0, beyond: bounds.maxX, upper: top) }
+                        XCTAssertTrue(exits(escape, beyond: bounds.maxX, upper: top), "須從實際進槽的狀態翻回外軌")
+                    }
+                    step(&wait) { _ in false }
+                    XCTAssertEqual(wait.status, .dead)
+                    XCTAssertLessThanOrEqual(wait.playerBounds.maxX, wait.visibleLeft)
+                    XCTAssertGreaterThanOrEqual(wait.playerBounds.minY, 0)
+                    XCTAssertLessThanOrEqual(wait.playerBounds.maxY, map.canvasHeight)
+                    return
+                }
+                XCTFail("未能從外部進入凹槽：\(bounds) / top=\(top) / \(String(describing: launch))")
+            }
+
+            // 缺軌決定浮台的側別；不能以柱貼到哪一面倒推出側別。
+            let islands = tracks.compactMap { track -> (track: EditorObject, upper: Bool)? in
+                let x = track.bounds.midX
+                guard track.bounds.width == 120 else { return nil }
+                let hasUpper = rail(at: x, upper: true) != nil
+                let hasLower = rail(at: x, upper: false) != nil
+                let middle = map.canvasHeight / 2
+                let onGapSide = hasLower ? track.position.y <= middle : track.position.y >= middle
+                guard hasUpper != hasLower, onGapSide else { return nil }
+                return (track, !hasUpper)
+            }
+            for component in hazardComponents(hazards) {
+                let bounds = component.reduce(CGRect.null) { $0.union($1.bounds) }
+                let rows = (0..<Int(bounds.height / 40)).map { row in
+                    (0..<Int(bounds.width / 40)).map { column in
+                        let center = CGPoint(x: bounds.minX + CGFloat(column * 40 + 20),
+                                             y: bounds.minY + CGFloat(row * 40 + 20))
+                        return component.contains { $0.position == center } ? "#" : "."
+                    }.joined()
+                }
+                if let bays = glyphs[rows] {
+                    observed.insert(rows)
+                    for upper in [true, false] {
+                        try assertBypass(bounds, upper: upper)
+                    }
+                    if rows[1].hasPrefix("#.") {
+                        XCTAssertTrue(MapRecipe.isSealedHazardPocket(
+                            at: CGPoint(x: bounds.midX, y: bounds.minY + 60), within: bounds,
+                            solids: map.objects.filter { $0.kind.isSolid }.map(\.bounds)), "\(rows)")
+                    }
+                    for top in bays {
+                        let kinds: [EditorObjectKind?] = [nil, .platform, .speed]
+                        for kind in kinds {
+                            try assertBay(bounds, top: top, launch: kind)
+                        }
+                    }
+                    if rows == ["###", "#.#", "###", "#.."] {
+                        let point = CGPoint(x: bounds.midX, y: bounds.minY + 120 + radius)
+                        var run = try RunSimulation(level: map, start: .init(position: point, gravity: -1),
+                                                     initialViewportWidth: viewport.width)
+                        step(&run) { $0.position.x >= bounds.maxX + radius }
+                        XCTAssertEqual(run.status, .running)
+                        XCTAssertGreaterThanOrEqual(run.position.x, bounds.maxX + radius)
+                    }
+                }
+                if rows == ["###"], !hasPurePlatform,
+                   !tracks.contains(where: { !$0.bounds.intersection(bounds.insetBy(dx: 1, dy: -1)).isEmpty }) {
+                    let upper = rail(at: bounds.midX, upper: true) == nil
+                    for lead in stride(from: CGFloat(48), through: 210, by: 6) {
+                        let x = bounds.midX - lead
+                        guard let support = rail(at: x, upper: !upper) else { continue }
+                        var run = try start(on: support, x: x, upper: !upper)
+                        run.flip()
+                        step(&run) {
+                            attached($0, to: bounds, upper: upper) &&
+                                (bounds.minX..<bounds.maxX).contains($0.position.x)
+                        }
+                        guard attached(run, to: bounds, upper: upper),
+                              (bounds.minX..<bounds.maxX).contains(run.position.x) else { continue }
+                        let gravity = run.gravity
+                        run.flip()
+                        XCTAssertEqual(run.gravity, -gravity)
+                        step(&run) { exits($0, beyond: bounds.maxX, upper: !upper) }
+                        XCTAssertTrue(exits(run, beyond: bounds.maxX, upper: !upper))
+                        try assertBypass(bounds, upper: !upper)
+                        hasPurePlatform = true
+                        break
+                    }
+                }
+                for (track, upper) in islands {
+                    let innerClearance = upper ? bounds.minY - track.bounds.maxY : track.bounds.minY - bounds.maxY
+                    let outerClearance = upper ? track.bounds.minY - bounds.maxY : bounds.minY - track.bounds.maxY
+                    let edgeDepth = upper ? track.bounds.minY : map.canvasHeight - track.bounds.maxY
+                    let depthRows = upper ? rows : Array(rows.reversed())
+                    let isStairs = depthRows == ["###", ".##", "..#"]
+                    let isColumn = depthRows == ["#", "#"]
+                    if bounds.midX == track.bounds.midX, isStairs || isColumn,
+                       innerClearance == 20 ||
+                        (outerClearance >= 0 && outerClearance == min(20, edgeDepth - bounds.height)) {
+                        try assertBypass(track.bounds, upper: !upper)
+                        try assertFlipAcross(track.bounds, fromUpper: upper)
+                        if isStairs { stairs.insert(upper) }
+                        if isColumn { columns.insert(upper) }
+                    }
+                    // 洞的右柱也可能貼到浮台，但貼的是外側。尾擋必須貼玩家走的內面。
+                    guard (rows == ["#", "#"] || rows == ["#"]),
+                           bounds.maxX == track.bounds.maxX,
+                           innerClearance == 0 else { continue }
+                    let approach = try start(on: track.bounds, x: track.bounds.minX + 16, upper: upper)
+                    var idle = approach
+                    step(&idle) { $0.isBlocked }
+                    XCTAssertTrue(idle.isBlocked && attached(idle, to: track.bounds, upper: upper))
+                    XCTAssertEqual(idle.playerBounds.maxX, bounds.minX, accuracy: 0.000001)
+                    XCTAssertEqual(approach.speed > RunSimulation.baseSpeed, track.kind == .speed)
+                    var escape = approach
+                    escape.flip()
+                    step(&escape) { $0.isBlocked || exits($0, beyond: track.bounds.maxX, upper: !upper) }
+                    XCTAssertFalse(escape.isBlocked, "\(context): 尾擋 \(bounds)")
+                    XCTAssertTrue(exits(escape, beyond: track.bounds.maxX, upper: !upper),
+                                  "\(context): 尾擋 \(bounds)")
+                    try assertBypass(track.bounds, upper: !upper)
+                    stops.insert(track.kind)
+                }
+            }
+            for upper in [true, false] {
+                let edge = upper ? 0 : viewport.height
+                for pillar in hazards where abs(pillar.position.y - edge) == 20 {
+                    let left = pillar.bounds.minX
+                    // 不能只找三個實心格：貼邊階梯也有這三格，但中間沒有洞。
+                    let edgeRows = [CGFloat(20), 60].map { depth in
+                        [CGFloat(20), 60, 100].map { offset in
+                            let cell = CGPoint(x: left + offset, y: edge + (upper ? depth : -depth))
+                            return hazards.contains { $0.position == cell } ? "#" : "."
+                        }.joined()
+                    }
+                    guard edgeRows == ["#.#", "..#"] else { continue }
+                    XCTAssertNil(rail(at: left + 60, upper: upper))
+                    let approach = try XCTUnwrap(rail(at: left - 50, upper: upper))
+                    var drop = try start(on: approach, x: left - 50, upper: upper)
+                    step(&drop) { $0.position.x > left + 120 }
+                    XCTAssertEqual(drop.status, .dead)
+                    XCTAssertLessThan(abs(drop.position.y - edge), radius)
+                    XCTAssertGreaterThanOrEqual(drop.position.x, left + 40 + radius)
+                    XCTAssertLessThanOrEqual(drop.position.x, left + 80 - radius + 0.000001)
+                    XCTAssertGreaterThan(drop.playerBounds.maxX, drop.visibleLeft)
+                    try assertBypass(CGRect(x: left, y: 0, width: 120, height: viewport.height), upper: !upper)
+                    holes.insert(upper)
+                }
+            }
+        }
+        XCTAssertEqual(observed, Set(glyphs.keys))
+        XCTAssertEqual(holes, [true, false])
+        XCTAssertEqual(stops, [.platform, .speed])
+        XCTAssertEqual(stairs, [true, false])
+        XCTAssertEqual(columns, [true, false])
+        XCTAssertTrue(hasPurePlatform)
+    }
+
+    func testHazardPocketConnectivityUsesCharacterWidthAndNeighboringSolids() {
+        let enclosure = CGRect(x: 100, y: 100, width: 120, height: 120)
+        let point = CGPoint(x: 160, y: 160)
+        let walls = [
+            CGRect(x: 100, y: 100, width: 120, height: 40),
+            CGRect(x: 100, y: 140, width: 40, height: 40),
+            CGRect(x: 100, y: 180, width: 120, height: 40)
+        ]
+        let rightWall = CGRect(x: 180, y: 140, width: 40, height: 40)
+        XCTAssertFalse(MapRecipe.isSealedHazardPocket(at: point, within: enclosure, solids: walls))
+        XCTAssertTrue(MapRecipe.isSealedHazardPocket(at: point, within: enclosure, solids: walls + [rightWall]))
+        for opening in [CGFloat(27), 28, 29] {
+            let neighbor = CGRect(x: 180, y: 140 + opening, width: 40, height: 40 - opening)
+            XCTAssertEqual(MapRecipe.isSealedHazardPocket(at: point, within: enclosure, solids: walls + [neighbor]),
+                           opening < 2 * RunSimulation.radius, "開口 \(opening)pt")
+        }
+    }
+
+    private func hazardComponents(_ hazards: [EditorObject]) -> [[EditorObject]] {
+        var remaining = Array(hazards.indices)
+        var components: [[EditorObject]] = []
+        while let seed = remaining.popLast() {
+            var component = [hazards[seed]]
+            var next = 0
+            while next < component.count {
+                let point = component[next].position
+                remaining.removeAll { index in
+                    let neighbor = hazards[index].position
+                    let touches = (neighbor.x == point.x && abs(neighbor.y - point.y) == 40) ||
+                        (neighbor.y == point.y && abs(neighbor.x - point.x) == 40)
+                    if touches { component.append(hazards[index]) }
+                    return touches
+                }
+                next += 1
+            }
+            components.append(component)
+        }
+        return components
+    }
+
     func testTerrainCoverageClipsShiftedRailsAndIgnoresEmptyOrHazardOnlySpace() {
         let height: CGFloat = 400
         let objects = [
@@ -311,6 +620,18 @@ final class GravityRunforgeTests: XCTestCase {
             let context = "\(configuration) 歷時 \(ProcessInfo.processInfo.systemUptime - started) 秒"
             assertNoSolidOverlap(in: map, context: context)
             try assertTerrainGeometry(in: map, recipe: recipe, viewport: view, context: context)
+            if recipe.size == .xs || view.height < 360 {
+                let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+                for mask in hazardComponents(map.objects.filter { $0.kind == .hazard }) {
+                    let bounds = mask.reduce(CGRect.null) { $0.union($1.bounds) }
+                    XCTAssertEqual(bounds.width, 120, context)
+                    XCTAssertLessThanOrEqual(bounds.height, 120, context)
+                    XCTAssertTrue(tracks.contains {
+                        $0.minX == bounds.minX && $0.maxX == bounds.maxX &&
+                            ($0.maxY == bounds.minY || $0.minY == bounds.maxY)
+                    }, "\(context)：短遮罩連在浮台上")
+                }
+            }
             if recipe.size == .xs && recipe.difficulty != .easy && view == viewport {
                 let key = "\(recipe.players) \(recipe.difficulty)"
                 var profiles = compactProfiles[key, default: [[], []]]
