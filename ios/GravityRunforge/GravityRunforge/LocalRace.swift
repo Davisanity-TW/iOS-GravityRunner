@@ -181,10 +181,12 @@ struct LocalRace {
     }
 
     private mutating func advanceTick() {
+        // 所有角色與 AI 預測共用步首排名；本步的超車或淘汰從下一步才影響名次。
+        let rankBonuses = rankBonusesAtTickStart()
         for index in players.indices where participants[index].isComputer
             && players[index].grounded && players[index].status == .running
             && (elapsedTicks + index * 3) % parameters.computerDecisionInterval == 0 {
-            if shouldComputerFlip(at: index) { players[index].flip() }
+            if shouldComputerFlip(at: index, rankBonus: rankBonuses[index]) { players[index].flip() }
         }
         elapsedTicks += 1
         let activePlayers = players.filter { $0.status == .running }
@@ -207,7 +209,8 @@ struct LocalRace {
             let opponents = order.compactMap { other in
                 other == index || players[other].status == .dead ? nil : players[other].playerBounds
             }
-            players[index].advanceRaceTick(worldProgress: worldProgress, opponents: opponents)
+            players[index].advanceRaceTick(worldProgress: worldProgress, opponents: opponents,
+                                           rankBonus: rankBonuses[index])
         }
         if let earliestFinish = players.compactMap(\.finishFraction).min() {
             let winners = players.indices.filter { index in
@@ -221,7 +224,17 @@ struct LocalRace {
         }
     }
 
-    private func shouldComputerFlip(at index: Int) -> Bool {
+    private func rankBonusesAtTickStart() -> [CGFloat] {
+        let positions = players.map { $0.status == .running ? $0.position.x : nil }
+        let activeX = positions.compactMap { $0 }
+        return positions.map { x in
+            guard let x else { return 0 }
+            let rank = 1 + activeX.filter { $0 > x }.count
+            return rank == 1 ? 0 : CGFloat(rank * 10)
+        }
+    }
+
+    private func shouldComputerFlip(at index: Int, rankBonus: CGFloat) -> Bool {
         let otherRunners = players.indices.filter { $0 != index && players[$0].status == .running }
         let otherSpeed = otherRunners.map { players[$0].speed }.max() ?? CGFloat(parameters.playerSpeed)
         let otherAtEdge = otherRunners.contains { players[$0].isAtRightEdge }
@@ -237,7 +250,7 @@ struct LocalRace {
                                                                 rightEdgeReached: otherAtEdge || trial.isAtRightEdge,
                                                                 minimumSpeed: CGFloat(parameters.multiplayerWorldSpeed))
                 progress += scrollSpeed * RunSimulation.tick
-                trial.advanceRaceTick(worldProgress: progress, opponents: [])
+                trial.advanceRaceTick(worldProgress: progress, opponents: [], rankBonus: rankBonus)
                 if trial.status == .won { return (horizon + 2, trial.position.x) }
                 if trial.status == .dead { return (tick, trial.position.x) }
             }

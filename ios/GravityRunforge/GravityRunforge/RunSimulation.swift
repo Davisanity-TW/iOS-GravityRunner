@@ -338,9 +338,10 @@ struct RunSimulation {
         }
     }
 
-    private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false) {
+    private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false,
+                                             rankBonus: CGFloat = 0) {
         if (supported || touchedDuringStep) && !onSpeedSurface {
-            bonusSpeed = min(Self.maximumSpeed - movementBaseSpeed, bonusSpeed + boostPerContact)
+            bonusSpeed = min(Self.maximumSpeed - movementBaseSpeed, bonusSpeed + boostPerContact + rankBonus)
         }
         onSpeedSurface = supported
     }
@@ -371,10 +372,10 @@ struct RunSimulation {
         ))
     }
 
-    mutating func advanceRaceTick(worldProgress: CGFloat, opponents: [CGRect]) {
+    mutating func advanceRaceTick(worldProgress: CGFloat, opponents: [CGRect], rankBonus: CGFloat = 0) {
         guard status == .running else { return }
         self.worldProgress = worldProgress
-        advance(CGFloat(Self.tick), opponents: opponents)
+        advance(CGFloat(Self.tick), opponents: opponents, rankBonus: rankBonus)
     }
 
     private func supportRightEdge(from old: CGRect, distance: CGFloat, solids: [Solid],
@@ -388,7 +389,7 @@ struct RunSimulation {
             .map(\.maxX).max() ?? edge
     }
 
-    private mutating func advance(_ dt: CGFloat, opponents: [CGRect]? = nil) {
+    private mutating func advance(_ dt: CGFloat, opponents: [CGRect]? = nil, rankBonus: CGFloat = 0) {
         hasAdvanced = true
         let old = playerBounds
         let stepSpeed = travelSpeed(over: dt)
@@ -538,7 +539,7 @@ struct RunSimulation {
             speedSupport = false
             touchedSpeed = false
         }
-        updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed)
+        updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed, rankBonus: rankBonus)
         if isPractice { followPracticePlayer() }
         guard isPractice || playerBounds.maxX > visibleLeft,
               playerBounds.minX >= 0, playerBounds.maxX <= level.dimensions.width,

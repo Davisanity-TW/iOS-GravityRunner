@@ -710,6 +710,95 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertTrue(race.players.allSatisfy { $0.speed == RunSimulation.baseSpeed })
         race.advance(RunSimulation.tick)
         XCTAssertEqual(race.players.filter { $0.speed > RunSimulation.baseSpeed }.count, 2)
+        XCTAssertEqual(race.players.map(\.speed).sorted(), [180, 180, 240, 240])
+    }
+
+    func testRaceSpeedContactAwardsFirstThroughFourthAndDoesNotRepeatWhileSupported() throws {
+        let lane: [EditorObjectKind] = [.platform, .speed, .speed]
+        let roster = LocalRaceParticipant.configured(from: [.computer, .human, .human, .computer])
+        // 四人的右緣都在第一步跨過 X=120，但步首 X 各異，且名次順序不同於座位。
+        var race = try startSpeedRace(Array(repeating: lane, count: 4),
+                                      startXs: [105.25, 104.75, 106, 105], participants: roster)
+        XCTAssertEqual(race.players.map(\.speed), [180, 180, 180, 180])
+        for _ in 0..<3 {
+            race.advance(RunSimulation.tick)
+            XCTAssertTrue(race.players.allSatisfy { $0.forwardState.onSpeedSurface })
+            XCTAssertEqual(race.players.map(\.speed), [210, 230, 190, 220])
+        }
+    }
+
+    func testRaceSpeedContactUsesTiedRanksFromBeforeAnyoneMoves() throws {
+        let lane: [EditorObjectKind] = [.platform, .speed]
+        var race = try startSpeedRace(Array(repeating: lane, count: 4), startXs: [106, 105, 106, 105])
+        race.advance(RunSimulation.tick)
+        XCTAssertTrue(race.players.allSatisfy { $0.forwardState.onSpeedSurface })
+        // 各組第二位移動時，同組第一位已往前，但兩組仍分別並列第 1、3 名。
+        XCTAssertEqual(race.players.map(\.speed), [190, 220, 190, 220])
+    }
+
+    func testRaceSpeedContactCountsNewlyEliminatedLeaderOnlyForThatTick() throws {
+        var race = try startSpeedRace([[.platform, .platform], [.platform, .speed], [.platform, .speed]],
+                                      startXs: [130, 105, 104])
+        // 最上層領先者翻轉後本步即越界；兩位追趕者分別在本步與下一步踩上加速面。
+        race.press(player: 0)
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.players[0].status, .dead)
+        XCTAssertEqual(race.players.map(\.speed), [180, 210, 180])
+
+        race.advance(RunSimulation.tick)
+        XCTAssertGreaterThan(race.players[0].position.x, race.players[1].position.x)
+        XCTAssertEqual(race.players.map(\.speed), [180, 210, 210])
+    }
+
+    func testRaceSpeedBonusDecaysOffSurfaceAndStacksOnRecontactUpToCap() throws {
+        let leaderLane = Array(repeating: EditorObjectKind.platform, count: 5)
+        var race = try startSpeedRace([leaderLane, [.speed, .platform, .speed]], startXs: [350, 80],
+                                      boostIncrement: 65)
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.players[1].speed, 265)
+
+        for _ in 0..<80 where race.players[1].forwardState.onSpeedSurface {
+            race.advance(RunSimulation.tick)
+        }
+        XCTAssertFalse(race.players[1].forwardState.onSpeedSurface)
+        XCTAssertTrue(race.players[1].grounded)
+        XCTAssertEqual(race.players[1].speed, 265)
+        race.advance(RunSimulation.tick)
+        let expected = CGFloat(180 + 85 * pow(0.5, RunSimulation.tick / 0.5))
+        XCTAssertEqual(race.players[1].speed, expected, accuracy: 1e-8)
+
+        for _ in 0..<80 where !race.players[1].forwardState.onSpeedSurface {
+            race.advance(RunSimulation.tick)
+        }
+        XCTAssertTrue(race.players[1].forwardState.onSpeedSurface)
+        XCTAssertGreaterThan(race.players[0].position.x, race.players[1].position.x)
+        XCTAssertEqual(race.players[1].speed, 300)
+        race.advance(RunSimulation.tick)
+        XCTAssertEqual(race.players[1].speed, 300)
+    }
+
+    func testSoloAndPracticeSpeedContactUseOnlyConfiguredBoost() throws {
+        let course = speedCourse([speedRunway], startXs: [105])
+        for isPractice in [false, true] {
+            var run = try RunSimulation(level: course.level, isPractice: isPractice, start: course.starts[0],
+                                        parameters: GameParameters(boostIncrement: 10))
+            XCTAssertEqual(run.speed, 180)
+            run.step(RunSimulation.tick)
+            XCTAssertTrue(run.forwardState.onSpeedSurface)
+            XCTAssertEqual(run.speed, 190)
+        }
+    }
+
+    func testPlayabilityValidatesSpeedContactWithoutRaceRankBonus() throws {
+        let course = speedCourse([speedRunway], startXs: [105])
+        let report = PlayabilityAnalyzer.analyze(level: course.level, viewportWidth: 850,
+                                                 continuingFrom: course.starts[0],
+                                                 parameters: GameParameters(boostIncrement: 10).multiplayerValidation)
+        XCTAssertEqual(report.verdict, .playable)
+        let witness = try XCTUnwrap(report.witnesses.first)
+        XCTAssertTrue(witness.flipTicks.isEmpty)
+        // 第一步以 180 跨入加速面，其餘以 190 前進，到第 301 步才碰到終點。
+        XCTAssertEqual(witness.finishTick, 301)
     }
 
     func testTwoPlatformsProvideFourSeparateFaces() throws {
@@ -826,6 +915,34 @@ final class GravityRunforgeTests: XCTestCase {
         let shortMap = makeLevel(extra: [finish])
         XCTAssertTrue(LevelDocument.supportedStarts(from: try shortMap.runwayStarts(startX: RunSimulation.radius, isCancelled: { false })).isEmpty)
         XCTAssertTrue(try drawStarts(in: shortMap, count: 2).isEmpty)
+    }
+
+    private var speedRunway: [EditorObjectKind] { [.platform, .speed, .speed, .speed, .speed] }
+
+    private func speedCourse(_ lanes: [[EditorObjectKind]], startXs: [CGFloat])
+        -> (level: LevelDocument, starts: [StartConfiguration]) {
+        // 共平面的 120 點方塊讓角色走上與離開加速面；垂直分層避免參賽者互相阻擋。
+        let objects = lanes.enumerated().flatMap { lane, tiles in
+            tiles.enumerated().map { tile, kind in
+                EditorObject(kind: kind, position: CGPoint(x: 60 + tile * 120, y: 49 + lane * 100))
+            }
+        }
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 600, y: 210), spansMapHeight: true)
+        let level = LevelDocument(name: "Speed course", objects: objects + [finish], mapSize: .xs, canvasHeight: 420)
+        let starts = startXs.enumerated().map { lane, x in
+            StartConfiguration(position: CGPoint(x: x, y: CGFloat(15 + lane * 100)), gravity: 1)
+        }
+        return (level, starts)
+    }
+
+    private func startSpeedRace(_ lanes: [[EditorObjectKind]], startXs: [CGFloat],
+                                participants: [LocalRaceParticipant]? = nil, boostIncrement: Int = 10) throws -> LocalRace {
+        let course = speedCourse(lanes, startXs: startXs)
+        var race = try LocalRace(level: course.level, starts: course.starts, participants: participants,
+                                 parameters: GameParameters(boostIncrement: boostIncrement))
+        for index in race.participants.indices { race.press(player: index) }
+        race.advance(3)
+        return race
     }
 
     private func makeLevel(extra: [EditorObject] = []) -> LevelDocument {
