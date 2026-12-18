@@ -66,6 +66,9 @@ struct ContentView: View {
 }
 
 private struct StartScreenView: View {
+    @ObservedObject private var generation = MapGeneration.shared
+    @State private var atHome = false
+
     var body: some View {
         GeometryReader { proxy in
             let screen = proxy.size
@@ -132,6 +135,24 @@ private struct StartScreenView: View {
                 .position(x: menuCenterX, y: menuTop + menuHeight / 2)
             }
             .clipped()
+            .overlay(alignment: .bottom) {
+                if atHome, let notice = generation.notices.first {
+                    Button {
+                        generation.notices.removeFirst()
+                    } label: {
+                        Label(notice, systemImage: "xmark.circle.fill")
+                            .font(.callout.bold())
+                            .foregroundStyle(.white)
+                            .padding(14)
+                            .modifier(MapPickerCardSurface(isSelected: true))
+                    }
+                    .padding(.horizontal, 60)
+                    .padding(.bottom, 24)
+                    .accessibilityHint("關閉通知")
+                }
+            }
+            .onAppear { atHome = true }
+            .onDisappear { atHome = false }
             .task(id: screen) {
                 guard screen.height > 0 else { return }
                 MapMetadataCache.shared.preload(ratio: screen.width / screen.height)
@@ -667,6 +688,9 @@ struct GameView: View {
 }
 
 private struct EditorView: View {
+    @ObservedObject private var generation = MapGeneration.shared
+    @State private var showGenerator = false
+    @State private var showGeneratorLimit = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var objects: [EditorObject] = []
@@ -730,6 +754,16 @@ private struct EditorView: View {
                             Text("\(Int((zoom * fitScale * 100).rounded()))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            Button {
+                                if savedMaps.count >= LocalMapStore.maxMapCount {
+                                    showGeneratorLimit = true
+                                } else {
+                                    showGenerator = true
+                                }
+                            } label: {
+                                EditorToolbarLabel(generation.running ? "生成中" : "自動生成", icon: "wand.and.stars")
+                            }
+                            .disabled(!storageReady || generation.running)
                             Button {
                                 isEraseMode.toggle()
                                 paintKind = nil
@@ -1072,6 +1106,14 @@ private struct EditorView: View {
         )) {
             Button("知道了", role: .cancel) { editorError = nil }
         } message: { Text(editorError ?? "") }
+        .onReceive(generation.saved) { maps in savedMaps = maps }
+        .fullScreenCover(isPresented: $showGenerator) {
+            MapGeneratorForm(recipe: MapRecipe(name: "星軌 " + String(UUID().uuidString.prefix(4))),
+                             viewport: gameViewportSize)
+        }
+        .alert("地圖數量已達上限", isPresented: $showGeneratorLimit) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(MapGeneration.fullMessage) }
         .sheet(isPresented: $showMapLibrary) {
             MapLibraryView(
                 maps: $savedMaps,

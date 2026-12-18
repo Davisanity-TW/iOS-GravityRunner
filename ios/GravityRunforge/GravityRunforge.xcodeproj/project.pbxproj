@@ -20,6 +20,7 @@
 		A00000010000000000000009 /* SampleLevel.json in Resources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000B /* SampleLevel.json */; };
 		A0000001000000000000000E /* LocalRace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000E /* LocalRace.swift */; };
 		A0000001000000000000000F /* LocalRaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000010000000000000000F /* LocalRaceView.swift */; };
+		A00000010000000000000010 /* MapGenerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000100000000000000010 /* MapGenerator.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,6 +39,7 @@
 		A0000010000000000000000B /* SampleLevel.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = SampleLevel.json; sourceTree = "<group>"; };
 		A0000010000000000000000E /* LocalRace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalRace.swift; sourceTree = "<group>"; };
 		A0000010000000000000000F /* LocalRaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalRaceView.swift; sourceTree = "<group>"; };
+		A00000100000000000000010 /* MapGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapGenerator.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXContainerItemProxy section */
@@ -85,6 +87,7 @@
 				A0000010000000000000000D /* PracticeView.swift */,
 				A00000100000000000000003 /* GameScene.swift */,
 				A0000010000000000000000F /* LocalRaceView.swift */,
+				A00000100000000000000010 /* MapGenerator.swift */,
 				A0000010000000000000000E /* LocalRace.swift */,
 				A0000010000000000000000B /* SampleLevel.json */,
 				A0000010000000000000000A /* RunSimulation.swift */,
@@ -217,6 +220,7 @@
 				A0000001000000000000000B /* PracticeView.swift in Sources */,
 				A00000010000000000000003 /* GameScene.swift in Sources */,
 				A0000001000000000000000F /* LocalRaceView.swift in Sources */,
+				A00000010000000000000010 /* MapGenerator.swift in Sources */,
 				A0000001000000000000000E /* LocalRace.swift in Sources */,
 				A00000010000000000000008 /* RunSimulation.swift in Sources */,
 				A0000001000000000000000A /* PlayabilityAnalyzer.swift in Sources */,

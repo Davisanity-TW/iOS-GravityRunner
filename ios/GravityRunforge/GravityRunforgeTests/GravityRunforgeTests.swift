@@ -2,6 +2,39 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    func testGeneratedMapsSupportRequestedPlayersAndTwoRoutes() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        for count in 1...4 {
+            for difficulty in MapRecipe.Difficulty.allCases {
+                let recipe = MapRecipe(name: "測試", players: count, size: .xs, difficulty: difficulty)
+                let map = try recipe.generate(viewport: viewport, parameters: .init())
+                XCTAssertEqual(try map.startConfigurations(x: 437).count, count)
+                XCTAssertEqual(map.mapSize, .xs)
+                XCTAssertEqual(map.objects.filter { $0.kind == .finish }.count, 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testGenerationRechecksStorageLimitAndKeepsEdits() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let maps = (0..<(LocalMapStore.maxMapCount - 1)).map { _ in makeLevel() }
+        try store.save(maps)
+        let added = makeLevel()
+        let saved = try MapGeneration.append(added, to: store)
+        XCTAssertEqual(saved.count, LocalMapStore.maxMapCount)
+        XCTAssertThrowsError(try MapGeneration.append(makeLevel(), to: store))
+        XCTAssertEqual(Set(try store.load().map(\.id)), Set(maps.map(\.id) + [added.id]))
+    }
+
+    func testLongGeneratedMap() throws {
+        let recipe = MapRecipe(name: "長距離", players: 4, size: .extraLarge, difficulty: .easy)
+        let map = try recipe.generate(viewport: CGSize(width: 874, height: 402), parameters: .init())
+        XCTAssertEqual(map.dimensions.width, 46000)
+    }
+
     @MainActor
     func testMapMetadataTracksSavedRevisionsAndRules() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
