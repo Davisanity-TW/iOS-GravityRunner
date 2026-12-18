@@ -392,19 +392,40 @@ private struct GameParametersView: View {
         }
     }
 
+    private func stepButton(_ parameter: Parameter, increasing: Bool) -> some View {
+        let current = parameters[keyPath: parameter.key]
+        let target = GameParameters.stepped(current, increasing: increasing, in: parameter.range)
+        return Button {
+            parameters[keyPath: parameter.key] = target
+        } label: {
+            Image(systemName: increasing ? "plus.circle.fill" : "minus.circle.fill")
+                .font(.title2)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.cyan)
+        .disabled(target == current)
+        .opacity(target == current ? 0.35 : 1)
+        .accessibilityLabel((increasing ? "增加" : "減少") + parameter.rawValue)
+        .accessibilityValue(String(target))
+    }
+
     private func parameterRow(_ parameter: Parameter) -> some View {
         let current = parameters[keyPath: parameter.key]
         let range = Double(parameter.range.lowerBound)...Double(parameter.range.upperBound)
-        return HStack(spacing: 12) {
+        return HStack(spacing: 4) {
             Text(parameter.rawValue)
                 .font(.callout.bold())
                 .frame(width: 132, alignment: .leading)
+            stepButton(parameter, increasing: false)
             Slider(value: Binding(
                 get: { Double(parameters[keyPath: parameter.key]) },
                 set: { parameters[keyPath: parameter.key] = Int($0) }
             ), in: range, step: 1)
             .tint(.cyan)
             .accessibilityLabel(parameter.rawValue)
+            stepButton(parameter, increasing: true)
             Button {
                 input = String(current)
                 editing = parameter

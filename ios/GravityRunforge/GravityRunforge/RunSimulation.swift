@@ -34,6 +34,13 @@ struct GameParameters: Codable, Hashable, Sendable {
         min(max(value, range.lowerBound), range.upperBound)
     }
 
+    static func stepped(_ value: Int, increasing: Bool, in range: ClosedRange<Int>) -> Int {
+        // 強度只有五級，逐級調整。其餘參數即使已對齊，也要移到下一格。
+        let step = range == strengthRange ? 1 : 5
+        let target = increasing ? (value / step + 1) * step : ((value - 1) / step) * step
+        return clamp(target, to: range)
+    }
+
     var multiplayerValidation: Self {
         var rules = self
         rules.singleWorldSpeed = multiplayerWorldSpeed

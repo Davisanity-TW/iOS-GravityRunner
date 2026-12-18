@@ -97,6 +97,19 @@ final class GravityRunforgeTests: XCTestCase {
         cache.warmup?.cancel()
     }
 
+    func testParameterButtonsMoveToAdjacentMultiplesAndRespectLimits() {
+        for (range, step) in [(GameParameters.speedRange, 5), (GameParameters.boostRange, 5),
+                              (GameParameters.strengthRange, 1)] {
+            let stops = range.filter { $0.isMultiple(of: step) }
+            for current in range {
+                XCTAssertEqual(GameParameters.stepped(current, increasing: false, in: range),
+                               stops.last { $0 < current } ?? range.lowerBound)
+                XCTAssertEqual(GameParameters.stepped(current, increasing: true, in: range),
+                               stops.first { $0 > current } ?? range.upperBound)
+            }
+        }
+    }
+
     func testCustomGameParametersReachSimulationAndPersist() throws {
         let suite = "game-parameters-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
