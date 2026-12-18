@@ -29,31 +29,75 @@ struct LocalRaceParticipant {
     }
 
     static func assignStarts(to participants: [Self], human: [StartConfiguration],
-                             computer: [StartConfiguration]) -> [StartConfiguration] {
+                              computer: [StartConfiguration]) -> [StartConfiguration] {
+        var generator = SystemRandomNumberGenerator()
+        return assignStarts(to: participants, human: human, computer: computer, using: &generator)
+    }
+
+    static func assignStarts<R: RandomNumberGenerator>(
+        to participants: [Self], human: [StartConfiguration],
+        computer: [StartConfiguration], using generator: inout R
+    ) -> [StartConfiguration] {
         guard canStart(participants) else { return [] }
         let full = (1 << participants.count) - 1
-        var placements: [Int: [Int: StartConfiguration]] = [0: [:]]
-        let candidates = (human + computer).sorted { $0.position.y < $1.position.y }
-        for start in candidates {
-            // 每組已分配人員只保留最低的結尾，讓後續起跑位有最大淨空。
-            for mask in stride(from: full - 1, through: 0, by: -1) {
-                guard let assigned = placements[mask] else { continue }
-                if let lastY = assigned.values.map(\.position.y).max(),
-                   start.position.y - lastY < 2 * RunSimulation.radius { continue }
-                for index in participants.indices {
-                    let bit = 1 << index
-                    let eligible = participants[index].isComputer ? computer : human
-                    guard mask & bit == 0, placements[mask | bit] == nil, eligible.contains(start) else { continue }
-                    var next = assigned
-                    next[index] = start
-                    placements[mask | bit] = next
+        var candidates: [StartConfiguration] = []
+        for start in (human + computer).sorted(by: { $0.position.y < $1.position.y }) {
+            if !candidates.contains(start) { candidates.append(start) }
+        }
+        let count = candidates.count
+        guard count > 0 else { return [] }
+        let eligible = candidates.map { start in
+            participants.map { ($0.isComputer ? computer : human).contains(start) }
+        }
+        // 所有候選共用起跑 X；選定一個位置後跳過垂直淨空不足的候選。
+        var next = Array(repeating: count, count: count)
+        var upper = 0
+        for index in candidates.indices {
+            upper = max(upper, index + 1)
+            while upper < count,
+                  candidates[upper].position.y - candidates[index].position.y < 2 * RunSimulation.radius {
+                upper += 1
+            }
+            next[index] = upper
+        }
+        // canFinish[i][mask] 保留所有可行分支，不只保留最早找到的配置。
+        // 最多四人，表格大小為 (候選數 + 1) × 16，不需隨機重試。
+        var canFinish = Array(repeating: Array(repeating: false, count: full + 1), count: count + 1)
+        canFinish[count][full] = true
+        for index in stride(from: count - 1, through: 0, by: -1) {
+            for mask in 0...full {
+                canFinish[index][mask] = canFinish[index + 1][mask]
+                for player in participants.indices where mask & (1 << player) == 0 && eligible[index][player] {
+                    if canFinish[next[index]][mask | (1 << player)] {
+                        canFinish[index][mask] = true
+                    }
                 }
             }
-            if let complete = placements[full] {
-                return participants.indices.compactMap { complete[$0] }
+        }
+        guard canFinish[0][0] else { return [] }
+        var assigned = Array<StartConfiguration?>(repeating: nil, count: participants.count)
+        var index = 0
+        var mask = 0
+        while mask != full {
+            // -1 表示略過候選；每個能完成配置的分支都有機會抽中，並非配置等機率。
+            var branches: [Int] = canFinish[index + 1][mask] ? [-1] : []
+            for player in participants.indices where mask & (1 << player) == 0 && eligible[index][player] {
+                if canFinish[next[index]][mask | (1 << player)] { branches.append(player) }
+            }
+            let bound = UInt64(branches.count)
+            let limit = UInt64.max - UInt64.max % bound
+            var draw = generator.next()
+            while draw >= limit { draw = generator.next() }
+            let player = branches[Int(draw % bound)]
+            if player < 0 {
+                index += 1
+            } else {
+                assigned[player] = candidates[index]
+                mask |= 1 << player
+                index = next[index]
             }
         }
-        return []
+        return assigned.compactMap { $0 }
     }
 }
 

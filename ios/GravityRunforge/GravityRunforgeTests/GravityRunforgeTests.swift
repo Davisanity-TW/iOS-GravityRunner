@@ -150,6 +150,123 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertTrue(LocalRaceParticipant.assignStarts(to: roster, human: [low], computer: [close]).isEmpty)
     }
 
+    private struct StartBranchRNG: RandomNumberGenerator {
+        var choices: [UInt64]
+        private var index = 0
+
+        init(_ choices: [UInt64]) { self.choices = choices }
+
+        mutating func next() -> UInt64 {
+            defer { index += 1 }
+            return index < choices.count ? choices[index] : 0
+        }
+    }
+
+    func testStartAssignmentAlwaysFindsTheOnlyFeasibleConfiguration() {
+        let low = StartConfiguration(position: CGPoint(x: 100, y: 35), gravity: 1)
+        let blocked = StartConfiguration(position: CGPoint(x: 100, y: 45), gravity: -1)
+        let high = StartConfiguration(position: CGPoint(x: 100, y: 80), gravity: -1)
+        let roster = LocalRaceParticipant.configured(from: [.computer, .human, .empty, .empty])
+        for choice: UInt64 in 0..<5 {
+            var rng = StartBranchRNG(Array(repeating: choice, count: 4))
+            // 電腦不能貪心拿低位附近的候選，否則真人將無處可放。
+            XCTAssertEqual(LocalRaceParticipant.assignStarts(to: roster, human: [low],
+                computer: [blocked, high], using: &rng), [high, low])
+        }
+        var rng = StartBranchRNG([0])
+        XCTAssertTrue(LocalRaceParticipant.assignStarts(to: roster, human: [low],
+            computer: [blocked], using: &rng).isEmpty)
+    }
+
+    func testEveryFeasibleStartAssignmentIsReachableWithoutRandomTrials() {
+        let starts = [35, 75, 115].map {
+            StartConfiguration(position: CGPoint(x: 100, y: $0), gravity: 1)
+        }
+        let roster = LocalRaceParticipant.configured(from: [.human, .human, .empty, .empty])
+        var observed: Set<[Int]> = []
+        // 三個候選最多走三層、每層最多三分支，窮舉注入的分支指令而非靠抽樣碰運氣。
+        for first: UInt64 in 0..<3 {
+            for second: UInt64 in 0..<3 {
+                for third: UInt64 in 0..<3 {
+                    var rng = StartBranchRNG([first, second, third])
+                    let assigned = LocalRaceParticipant.assignStarts(to: roster, human: starts,
+                                                                     computer: [], using: &rng)
+                    XCTAssertEqual(assigned.count, 2)
+                    observed.insert(assigned.map { starts.firstIndex(of: $0)! })
+                }
+            }
+        }
+        XCTAssertEqual(observed, Set([[0, 1], [1, 0], [0, 2], [2, 0], [1, 2], [2, 1]]))
+    }
+
+    func testRandomAssignmentExcludesOverlappingAndDuplicateCandidates() {
+        let starts = [35, 45, 80].map {
+            StartConfiguration(position: CGPoint(x: 100, y: $0), gravity: 1)
+        }
+        let roster = LocalRaceParticipant.configured(from: [.human, .computer, .empty, .empty])
+        var observed: Set<[Int]> = []
+        for first: UInt64 in 0..<3 {
+            for second: UInt64 in 0..<3 {
+                for third: UInt64 in 0..<3 {
+                    var rng = StartBranchRNG([first, second, third])
+                    let assigned = LocalRaceParticipant.assignStarts(to: roster,
+                        human: starts + [starts[0]], computer: starts, using: &rng)
+                    XCTAssertEqual(assigned.count, 2)
+                    guard assigned.count == 2 else { continue }
+                    XCTAssertGreaterThanOrEqual(abs(assigned[0].position.y - assigned[1].position.y),
+                                                2 * RunSimulation.radius)
+                    observed.insert(assigned.map { starts.firstIndex(of: $0)! })
+                }
+            }
+        }
+        XCTAssertEqual(observed, Set([[0, 2], [2, 0], [1, 2], [2, 1]]))
+    }
+
+    func testMixedSpeedCandidatesKeepAllAndOnlyEligibleAssignments() {
+        let starts = [35, 75, 115].map {
+            StartConfiguration(position: CGPoint(x: 100, y: $0), gravity: 1)
+        }
+        let roster = LocalRaceParticipant.configured(from: [.human, .computer, .empty, .empty])
+        // 代表分別以真人、AI 速度通過驗證的候選；共同位置只算一個淨空。
+        let human = Array(starts.prefix(2))
+        let computer = Array(starts.suffix(2))
+        var observed: Set<[Int]> = []
+        for first: UInt64 in 0..<3 {
+            for second: UInt64 in 0..<3 {
+                for third: UInt64 in 0..<3 {
+                    var rng = StartBranchRNG([first, second, third])
+                    let assigned = LocalRaceParticipant.assignStarts(to: roster, human: human,
+                                                                     computer: computer, using: &rng)
+                    XCTAssertEqual(assigned.count, 2)
+                    guard assigned.count == 2 else { continue }
+                    XCTAssertTrue(human.contains(assigned[0]))
+                    XCTAssertTrue(computer.contains(assigned[1]))
+                    observed.insert(assigned.map { starts.firstIndex(of: $0)! })
+                }
+            }
+        }
+        XCTAssertEqual(observed, Set([[0, 1], [0, 2], [1, 2]]))
+    }
+
+    func testFourPlayerAssignmentDoesNotLoseFeasibleMixedRoster() {
+        let starts = [35, 75, 115, 155, 195].map {
+            StartConfiguration(position: CGPoint(x: 100, y: $0), gravity: 1)
+        }
+        let roster = LocalRaceParticipant.configured(from: [.computer, .human, .computer, .human])
+        let human = [starts[0], starts[2]]
+        let computer = [starts[0], starts[1], starts[3], starts[4]]
+        for choice: UInt64 in 0..<5 {
+            var rng = StartBranchRNG(Array(repeating: choice, count: 5))
+            let assigned = LocalRaceParticipant.assignStarts(to: roster, human: human,
+                                                             computer: computer, using: &rng)
+            XCTAssertEqual(assigned.count, 4)
+            XCTAssertEqual(Set(assigned.map(\.position.y)).count, 4)
+            for (index, start) in assigned.enumerated() {
+                XCTAssertTrue((roster[index].isComputer ? computer : human).contains(start))
+            }
+        }
+    }
+
     func testWorldScrollFloorOffsetAndRightEdgeOverride() throws {
         XCTAssertEqual(RunSimulation.baseSpeed, 180)
         XCTAssertEqual(RunSimulation.worldFollowSpeedOffset, 10)

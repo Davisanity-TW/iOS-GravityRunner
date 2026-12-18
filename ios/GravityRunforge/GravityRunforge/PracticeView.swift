@@ -350,6 +350,8 @@ struct RunMapPicker: View {
     private struct Entry: Identifiable {
         let map: LevelDocument
         let starts: [StartConfiguration]
+        let humanCandidates: [StartConfiguration]
+        let computerCandidates: [StartConfiguration]
 
         var id: UUID { map.id }
     }
@@ -369,7 +371,9 @@ struct RunMapPicker: View {
     var body: some View {
         if let selection {
             if let participants {
-                LocalRaceView(level: selection.map, starts: selection.starts, participants: participants, parameters: parameters)
+                LocalRaceView(level: selection.map, humanCandidates: selection.humanCandidates,
+                              computerCandidates: selection.computerCandidates,
+                              participants: participants, parameters: parameters)
             } else {
                 GameView(level: selection.map, showsMapName: true, start: selection.starts.first, parameters: parameters)
             }
@@ -488,19 +492,25 @@ struct RunMapPicker: View {
             let human = await cache.metadata(for: map, ratio: viewportRatio,
                                              bundled: map.id == bundledMapID, parameters: validation)
             let starts: [StartConfiguration]
+            var computerStarts = human.starts
             if let roster, needsComputerValidation, !human.starts.isEmpty {
                 var computerRules = validation
                 computerRules.playerSpeed = validation.computerSpeed
                 let computer = await cache.metadata(for: map, ratio: viewportRatio,
                                                     bundled: map.id == bundledMapID, parameters: computerRules)
+                computerStarts = computer.starts
                 starts = LocalRaceParticipant.assignStarts(to: roster, human: human.starts, computer: computer.starts)
+            } else if let roster {
+                starts = LocalRaceParticipant.assignStarts(to: roster, human: human.starts, computer: human.starts)
             } else {
-                // 只快取通過驗證的候選位置，每次開局仍重新抽選。
+                // 單人沿用原本的起點抽選及重試行為。
                 starts = LevelDocument.randomStarts(from: human.starts, playerCount: count)
             }
             guard scanID == requestID, !Task.isCancelled else { return }
             if starts.count == count {
-                entries.append(Entry(map: map, starts: starts))
+                // 多人僅保留驗證候選，不把掃描時的分配固定成每局起點；單人沿用原行為。
+                entries.append(Entry(map: map, starts: roster == nil ? starts : [],
+                                     humanCandidates: human.starts, computerCandidates: computerStarts))
             }
         }
         finished = true

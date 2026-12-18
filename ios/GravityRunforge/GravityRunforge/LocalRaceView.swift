@@ -114,14 +114,32 @@ struct LocalRaceView: View {
     @State private var ready: Set<Int> = []
     let level: LevelDocument
     let participants: [LocalRaceParticipant]
+    private let makeScene: () -> LocalRaceScene?
 
     init(level: LevelDocument, starts: [StartConfiguration], participants: [LocalRaceParticipant],
          parameters: GameParameters = .load()) {
         self.level = level
         self.participants = participants
-        let race = try? LocalRace(level: level, starts: starts, participants: participants, parameters: parameters)
-        _ready = State(initialValue: race?.ready ?? [])
-        _scene = State(initialValue: race.map(LocalRaceScene.init))
+        makeScene = {
+            guard let race = try? LocalRace(level: level, starts: starts, participants: participants,
+                                            parameters: parameters) else { return nil }
+            return LocalRaceScene(race: race)
+        }
+    }
+
+    init(level: LevelDocument, humanCandidates: [StartConfiguration], computerCandidates: [StartConfiguration],
+         participants: [LocalRaceParticipant], parameters: GameParameters = .load()) {
+        self.level = level
+        self.participants = participants
+        makeScene = {
+            let makeRace = {
+                let starts = LocalRaceParticipant.assignStarts(to: participants, human: humanCandidates,
+                                                               computer: computerCandidates)
+                return try? LocalRace(level: level, starts: starts, participants: participants, parameters: parameters)
+            }
+            guard let race = makeRace() else { return nil }
+            return LocalRaceScene(race: race, makeRace: makeRace)
+        }
     }
 
     private var simulationActive: Bool { scenePhase == .active && pauseMode.isPlaying }
@@ -208,10 +226,15 @@ struct LocalRaceView: View {
         .toolbar(.hidden, for: .navigationBar)
         .defersSystemGestures(on: phase == .running ? .bottom : [])
         .onAppear {
+            // State 持有場景；View 初始化及 body 重繪都不抽選。
+            if scene == nil {
+                scene = makeScene()
+            }
             scene?.onChange = { phase, ready in
                 self.phase = phase
                 self.ready = ready
             }
+            ready = scene?.readyPlayers ?? []
             scene?.setActive(simulationActive)
         }
         .onChange(of: simulationActive) { _, active in scene?.setActive(active) }
@@ -425,15 +448,18 @@ private struct LocalRaceTouchView: UIViewRepresentable {
 private final class LocalRaceScene: SKScene {
     var onChange: ((LocalRace.Phase, Set<Int>) -> Void)?
     private let initialRace: LocalRace
+    private let makeRace: (() -> LocalRace?)?
     private var race: LocalRace
+    var readyPlayers: Set<Int> { race.ready }
     private let followCamera = SKCameraNode()
     private let runners: [RunnerNode]
     private var animationPhases: [TimeInterval]
     private var lastUpdate: TimeInterval?
     private var active = true
 
-    init(race: LocalRace) {
+    init(race: LocalRace, makeRace: (() -> LocalRace?)? = nil) {
         self.initialRace = race
+        self.makeRace = makeRace
         self.race = race
         runners = race.players.map { _ in RunnerNode() }
         animationPhases = Array(repeating: 0, count: race.players.count)
@@ -481,7 +507,12 @@ private final class LocalRaceScene: SKScene {
     }
 
     func restart(readyToStart: Bool = false) {
-        race = initialRace
+        if let makeRace {
+            guard let freshRace = makeRace() else { return }
+            race = freshRace
+        } else {
+            race = initialRace
+        }
         if readyToStart {
             for player in race.players.indices { race.press(player: player) }
         }
