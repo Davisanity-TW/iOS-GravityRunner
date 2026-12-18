@@ -60,17 +60,20 @@ struct PlayabilityAnalyzer {
     }
 
     static func analyzeForPlay(_ map: LevelDocument, viewportWidth: CGFloat, bundledMapID: UUID?,
-                               parameters: GameParameters = .init()) -> Report {
+                               parameters: GameParameters = .init(), deadline: TimeInterval? = nil) -> Report {
         let hints = map.id == bundledMapID ? bundledSampleWitnesses : []
         // 先用較小前緣搜尋，未確認時才用剩餘預算擴大搜尋。
-        let compactLimits = Limits.forMap(map, compact: true)
+        var compactLimits = Limits.forMap(map, compact: true)
         let started = ProcessInfo.processInfo.systemUptime
+        let end = min(deadline ?? .infinity, started + max(24, compactLimits.timeLimit))
+        compactLimits.timeLimit = min(compactLimits.timeLimit, end - started)
+        guard compactLimits.timeLimit > 0 else { return Report(.inconclusive, "分析逾時，無法確認通關路線。") }
         let compact = analyze(level: map, viewportWidth: viewportWidth, limits: compactLimits,
                               requiresStartRunway: true, startingWitnesses: hints, parameters: parameters)
         guard compact.verdict == .inconclusive, !Task.isCancelled else { return compact }
         var expandedLimits = compactLimits
         expandedLimits.maxFrontier = 256
-        let remaining = max(24, compactLimits.timeLimit) - (ProcessInfo.processInfo.systemUptime - started)
+        let remaining = end - ProcessInfo.processInfo.systemUptime
         expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
         guard expandedLimits.timeLimit > 0 else { return compact }
         return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true,
@@ -78,16 +81,20 @@ struct PlayabilityAnalyzer {
     }
 
     static func verifiedStarts(in map: LevelDocument, runway: [StartConfiguration], viewportWidth: CGFloat,
-                               report: Report, parameters: GameParameters = .init()) -> [StartConfiguration] {
-        guard report.verdict == .playable, let primary = runway.first,
+                               report: Report, parameters: GameParameters = .init(),
+                               deadline: TimeInterval? = nil) -> [StartConfiguration] {
+        func stopped() -> Bool {
+            Task.isCancelled || (deadline.map { ProcessInfo.processInfo.systemUptime >= $0 } ?? false)
+        }
+        guard report.verdict == .playable, !stopped(), let primary = runway.first,
               primary == (try? map.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: viewportWidth),
-                                                     isCancelled: { Task.isCancelled })) else { return [] }
+                                                     isCancelled: stopped)) else { return [] }
         // 地圖仍須從預設起點證明有兩條分路。額外起點各自證明至少能通關一次。
         var verified = [primary]
         var limits = Limits.forMap(map, compact: true)
-        let deadline = ProcessInfo.processInfo.systemUptime + limits.timeLimit
+        let end = min(deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + limits.timeLimit)
         for (index, alternative) in runway.dropFirst().enumerated() {
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            let remaining = end - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, !Task.isCancelled else { break }
             limits.timeLimit = remaining / Double(runway.count - index - 1)
             let alternateReport = analyze(level: map, viewportWidth: viewportWidth, limits: limits,
@@ -95,7 +102,7 @@ struct PlayabilityAnalyzer {
                                           parameters: parameters)
             if alternateReport.verdict == .playable { verified.append(alternative) }
         }
-        return verified
+        return stopped() ? [] : verified
     }
 
     static func firstPlayableMap(in candidates: [LevelDocument], viewportRatio: CGFloat,
@@ -253,7 +260,7 @@ struct PlayabilityAnalyzer {
             for tick in 0..<quickSteps {
                 guard takeStep() else { return stoppedReport! }
                 if simulation.grounded && strategy.shouldFlip(simulation, contact: contact, supports: supports,
-                                                               hasFlipped: !flips.isEmpty) {
+                                                               hasFlipped: !flips.isEmpty, startX: initial.position.x) {
                     simulation.flip()
                     flips.append(tick)
                 }
@@ -612,15 +619,19 @@ private extension PlayabilityAnalyzer {
     }
 
     enum QuickStrategy: CaseIterable {
-        case noFlip, firstSupport, blocked, supportEdge, outerEdge
+        case noFlip, firstSupport, blocked, supportEdge, outerEdge, switchAfterRunway
 
         func shouldFlip(_ simulation: RunSimulation, contact: SupportContact, supports: SupportMap,
-                        hasFlipped: Bool) -> Bool {
+                        hasFlipped: Bool, startX: CGFloat) -> Bool {
             switch self {
             case .noFlip: return false
             case .firstSupport: return !hasFlipped
             case .blocked: return simulation.isBlocked
-            case .supportEdge, .outerEdge:
+            case .supportEdge, .outerEdge, .switchAfterRunway:
+                // 離開多人起跑平台後先換線，再沿各支撐面的末端翻轉。
+                if self == .switchAfterRunway && !hasFlipped {
+                    return simulation.position.x >= startX + RunSimulation.startRunwayDistance
+                }
                 // 讓中央跳板自然離面，驗證可否沿另一側跑道繼續前進。
                 if self == .outerEdge {
                     let fraction = simulation.position.y / simulation.level.canvasHeight

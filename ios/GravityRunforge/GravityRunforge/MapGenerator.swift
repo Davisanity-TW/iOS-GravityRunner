@@ -20,17 +20,57 @@ struct MapRecipe: Sendable {
     var difficulty = Difficulty.normal
 
     func generate(viewport: CGSize, parameters: GameParameters) throws -> LevelDocument {
+        var rng = SystemRandomNumberGenerator()
+        return try generate(viewport: viewport, parameters: parameters, using: &rng)
+    }
+
+    static func boostLength<R: RandomNumberGenerator>(using rng: inout R) -> Int {
+        Int.random(in: 0..<5, using: &rng) == 0 ? 1 : Int.random(in: 2...4, using: &rng)
+    }
+
+    func generate<R: RandomNumberGenerator>(viewport: CGSize, parameters: GameParameters,
+                                             using rng: inout R) throws -> LevelDocument {
+        let budget: TimeInterval = switch size {
+        case .xs: 30
+        case .small: 40
+        case .medium: 50
+        case .large: 60
+        case .extraLarge: 75
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + budget
+        func checkBudget() throws {
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw LevelError.invalid("生成逾時，無法確認通關路線及指定人數。")
+            }
+        }
+        for attempt in 1...3 {
+            try checkBudget()
+            let map = try candidate(viewport: viewport, using: &rng)
+            do {
+                try verify(map, viewport: viewport, parameters: parameters, deadline: deadline)
+            } catch {
+                try checkBudget()
+                guard error is LevelError, attempt < 3 else { throw error }
+                continue
+            }
+            try checkBudget()
+            return map
+        }
+        throw LevelError.invalid("無法生成可通關的地圖。")
+    }
+
+    private func candidate<R: RandomNumberGenerator>(viewport: CGSize, using rng: inout R) throws -> LevelDocument {
         let height = viewport.height
         let start = LevelDocument.centeredStartX(viewportWidth: viewport.width)
         let length = size.canvasSize(height: height).width
-        guard height >= 300, start > 0, length - start >= 900, (1...4).contains(players) else {
+        guard height.isFinite, height >= 300, start > 0, length - start >= 900, (1...4).contains(players) else {
             throw LevelError.invalid("目前視窗無法容納這條賽道，請調整視窗或地圖尺寸。")
         }
         var tiles: [EditorObject] = []
         let columns = Int(length / 120)
         let launch = Int(start / 120)
         let spacing = difficulty.spacing
-        let phase = Int.random(in: 0..<spacing)
         func tile(_ x: CGFloat, _ y: CGFloat, boost: Bool = false) {
             tiles.append(EditorObject(kind: boost ? .speed : .platform, position: CGPoint(x: x, y: y)))
         }
@@ -40,58 +80,114 @@ struct MapRecipe: Sendable {
         let shift = ceilingStart.truncatingRemainder(dividingBy: 120)
         let ceilingEnd = ceilingStart + floor((length - ceilingStart) / 120) * 120
         let finishX = min(CGFloat(columns * 120), ceilingEnd) - 30
-        let lastGap = Int((finishX - 260 - shift) / 120)
-        let firstGap = min(launch + 5, lastGap - 4)
-        guard CGFloat(firstGap * 120) >= start + 260 else {
+        let runwayEnd = start + RunSimulation.startRunwayDistance
+        let first = Int(ceil((runwayEnd + 120) / 120))
+        let last = Int((finishX - 160) / 120)
+        // XS 通常只剩八欄，按實際空間分配 2 / 3 / 4 個缺口。
+        let compactCount = min(7 - spacing, 1 + (last - first) / 2)
+        var gaps: [Int: Bool] = [:]
+        var upper = Bool.random(using: &rng)
+        var next = first
+        while next <= last {
+            let column = next - (upper && shift > 60 ? 1 : 0)
+            let edge = CGFloat(column * 120) + (upper ? shift : 0)
+            guard edge + 120 < finishX else { break }
+            gaps[column] = upper
+            upper.toggle()
+            if size == .xs {
+                guard gaps.count < compactCount else { break }
+                next = first + (last - first) * gaps.count / (compactCount - 1)
+            } else {
+                next += Int.random(in: spacing...(spacing + 1), using: &rng)
+            }
+        }
+        guard gaps.count >= 2 else {
             throw LevelError.invalid("換線空間不足，請選擇更長的地圖。")
         }
-        var gaps: [Int: Bool] = [:]
-        var upper = Bool.random()
-        var next = firstGap
-        while next <= lastGap {
-            gaps[next] = upper
-            upper.toggle()
-            let stride = Int.random(in: (spacing + 1)...(spacing + 2))
-            next += gaps.count == 1 ? min(stride, lastGap - next) : stride
+
+        // 同組沿同一 X 網格，缺口由同欄浮台承接；尾端放不下整組就停止。
+        var boosts: [Int: Bool] = [:]
+        var onTop = Bool.random(using: &rng)
+        var availableX = runwayEnd
+        while availableX < finishX {
+            let gridShift = onTop ? shift : 0
+            let index = Int(ceil((availableX - gridShift) / 120))
+            let count = Self.boostLength(using: &rng)
+            let end = CGFloat((index + count) * 120) + gridShift
+            guard end <= finishX else { break }
+            for column in index..<(index + count) { boosts[column] = onTop }
+            availableX = end + CGFloat((spacing - 2) * 120)
+            onTop.toggle()
         }
 
+        var island = 0
+        var shallowFirst = true
         for column in 0..<columns {
             let x = CGFloat(column * 120 + 60)
-            let boost = column >= launch + 2 && (column + phase) % spacing == 0
-            if gaps[column] != false { tile(x, height - 20, boost: boost) }
+            if gaps[column] != false { tile(x, height - 20, boost: boosts[column] == false) }
             if gaps[column] != true && column >= Int(ceilingStart / 120) && x + shift + 60 <= length {
-                tile(x + shift, 20, boost: boost)
+                tile(x + shift, 20, boost: boosts[column] == true)
             }
             if players >= 3 && column <= launch + 1 { tile(x, height / 2) }
 
-            // 危險物的上下表面都能落腳。跨越缺口後可翻回原跑道，或順著重力落到對側。
+            // 朝缺口保留完整落腳面，柱與階梯只向背面延伸，對側留一個身位。
             if let upperGap = gaps[column] {
-                let edge = x - 60 + (upperGap ? shift : 0)
-                let y = height * CGFloat.random(in: 0.45...0.55)
-                for offset in [-20, 20, 60] {
-                    tiles.append(EditorObject(kind: .hazard, position: CGPoint(x: edge + CGFloat(offset), y: y)))
+                let center = x + (upperGap ? shift : 0)
+                if island.isMultiple(of: 2) { shallowFirst = Bool.random(using: &rng) }
+                let shallow = island.isMultiple(of: 2) == shallowFirst
+                let mirrored = Bool.random(using: &rng)
+                let depth: CGFloat = difficulty == .easy ? height / 2 : (shallow ? 100 : 140)
+                func y(_ distance: CGFloat) -> CGFloat { upperGap ? distance : height - distance }
+                tile(center, y(depth), boost: boosts[column] == upperGap)
+                let clearance = 2 * RunSimulation.radius
+                let capacity = Int((height - 60 - clearance - depth) / 40)
+                let profile: [Int]
+                switch difficulty {
+                case .easy: profile = [1, 1, 1]
+                case .normal: profile = shallow ? [2, 1, 1] : [1, 2, 1]
+                case .hard:
+                    // 柱高受限時改加寬第二層，不壓縮對側通道。
+                    profile = capacity == 2 ? [2, 2, 2] : (shallow ? [3, 1, 1] : [3, 2, 1])
                 }
-                tile(edge + 140, y, boost: true)
+                for (offset, rows) in profile.enumerated() {
+                    let dx = CGFloat((offset - 1) * (mirrored ? -40 : 40))
+                    for row in 0..<min(rows, capacity) {
+                        let point = CGPoint(x: center + dx, y: y(depth + CGFloat(row + 1) * 40))
+                        tiles.append(EditorObject(kind: .hazard, position: point))
+                    }
+                }
+                let farEdge = depth + CGFloat(profile.max() ?? 0) * 40 + 20
+                if difficulty != .easy && farEdge + clearance <= height - 120 {
+                    tile(center, y(height - 100))
+                }
+                island += 1
             }
         }
         tiles.append(EditorObject(kind: .finish, position: CGPoint(x: finishX, y: height / 2),
                                   spansMapHeight: true))
-        let map = LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                objects: tiles, mapSize: size, canvasHeight: height)
-        try map.validateForPlay(startX: start)
+        return LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                             objects: tiles, mapSize: size, canvasHeight: height)
+    }
+
+    private func verify(_ map: LevelDocument, viewport: CGSize, parameters: GameParameters,
+                        deadline: TimeInterval) throws {
+        func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
+        let start = LevelDocument.centeredStartX(viewportWidth: viewport.width)
+        try map.validateForPlay(startX: start, isCancelled: stopped)
         var modes = [parameters]
         if players > 1 && parameters.multiplayerValidation != parameters { modes.append(parameters.multiplayerValidation) }
         for rules in modes {
             let width = viewport.width
-            let runway = try map.runwayStarts(viewportWidth: width, parameters: rules, isCancelled: { Task.isCancelled })
-            let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil, parameters: rules)
+            let runway = try map.runwayStarts(viewportWidth: width, parameters: rules, isCancelled: stopped)
+            let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil,
+                                                            parameters: rules, deadline: deadline)
             let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: width,
-                                                             report: report, parameters: rules)
+                                                             report: report, parameters: rules, deadline: deadline)
+            if stopped() { throw CancellationError() }
             guard report.verdict == .playable, LevelDocument.supportedStarts(from: verified).count == players else {
                 throw LevelError.invalid("目前速度下未能確認兩條通關路線及指定人數，請調整參數再試。")
             }
         }
-        return map
     }
 }
 
@@ -110,9 +206,13 @@ final class MapGeneration: ObservableObject {
         Task {
             defer { running = false }
             do {
-                let map = try await Task.detached(priority: .utility) {
+                let generation = Task.detached(priority: .utility) {
                     try recipe.generate(viewport: viewport, parameters: rules)
-                }.value
+                }
+                let map = try await withTaskCancellationHandler {
+                    try await generation.value
+                } onCancel: { generation.cancel() }
+                try Task.checkCancellation()
                 // 生成期間玩家可能修改或刪除地圖。重新讀取後在主執行緒一次完成寫入。
                 let maps = try Self.append(map, to: .shared)
                 saved.send(maps)

@@ -2,6 +2,144 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    private struct MapRNG: RandomNumberGenerator {
+        var state: UInt64
+
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    func testBoostLengthDistribution() {
+        var rng = MapRNG(state: 49)
+        var counts: [Int: Int] = [:]
+        for _ in 0..<15_000 {
+            counts[MapRecipe.boostLength(using: &rng), default: 0] += 1
+        }
+        XCTAssertEqual(Set(counts.keys), Set(1...4))
+        XCTAssertEqual(counts[1, default: 0], 3000, accuracy: 250)
+        for length in 2...4 {
+            XCTAssertEqual(counts[length, default: 0], 4000, accuracy: 250)
+        }
+    }
+
+    func testFourBlockBoostsCrossIslandsAndStaySeparated() throws {
+        var rng = StartBranchRNG(Array(repeating: UInt64.max, count: 64))
+        let recipe = MapRecipe(name: "連續加速", players: 4, size: .xs, difficulty: .hard)
+        let rules = GameParameters(playerSpeed: 210, singleWorldSpeed: 205, multiplayerWorldSpeed: 195)
+        let map = try recipe.generate(viewport: CGSize(width: 874, height: 402), parameters: rules, using: &rng)
+        let speeds = map.objects.filter { $0.kind == .speed }.sorted { $0.position.x < $1.position.x }
+        XCTAssertEqual(speeds.map { $0.position.x }, [780, 900, 1020, 1140, 1380, 1500, 1620, 1740])
+        XCTAssertGreaterThan(Set(speeds.prefix(4).map { $0.position.y }).count, 1)
+    }
+
+    func testCompactDifficultyTemplatesAndBoostGroups() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        var previousHazards = 0
+        for (difficulty, expectedGaps) in [(MapRecipe.Difficulty.easy, 2), (.normal, 3), (.hard, 4)] {
+            var rng = MapRNG(state: 49)
+            let recipe = MapRecipe(name: "模板", players: 2, size: .xs, difficulty: difficulty)
+            let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
+            let tiles = map.objects.filter { $0.kind == .platform || $0.kind == .speed }
+            let gaps = (0..<16).flatMap { column in
+                [CGFloat(20), viewport.height - 20].filter { y in
+                    !tiles.contains { $0.position == CGPoint(x: CGFloat(column * 120 + 60), y: y) }
+                }
+            }
+            XCTAssertEqual(gaps.count, expectedGaps)
+            for (a, b) in zip(gaps, gaps.dropFirst()) { XCTAssertNotEqual(a, b) }
+
+            let speeds = tiles.filter { $0.kind == .speed }.sorted { $0.position.x < $1.position.x }
+            XCTAssertFalse(speeds.isEmpty)
+            var run = 1
+            for (a, b) in zip(speeds, speeds.dropFirst()) {
+                let distance = b.position.x - a.position.x
+                XCTAssertTrue(distance == 120 || distance >= 240)
+                run = distance == 120 ? run + 1 : 1
+                XCTAssertLessThanOrEqual(run, 4)
+            }
+
+            let hazards = map.objects.filter { $0.kind == .hazard }
+            XCTAssertGreaterThan(hazards.count, previousHazards)
+            previousHazards = hazards.count
+            guard difficulty != .easy else { continue }
+            let islands = tiles.filter { $0.bounds.minY > 0 && $0.bounds.maxY < viewport.height }
+            XCTAssertGreaterThan(Set(islands.map { $0.position.y }).count, 1)
+            XCTAssertTrue(islands.allSatisfy { $0.bounds.width == 120 && $0.bounds.minX >= 637 })
+            XCTAssertTrue(islands.contains { $0.bounds.minY == 80 || viewport.height - $0.bounds.maxY == 80 })
+            XCTAssertTrue(hazards.allSatisfy { $0.bounds.size == CGSize(width: 40, height: 40) })
+            let columns = Dictionary(grouping: hazards, by: { $0.position.x })
+            let height = difficulty == .hard ? 3 : 2
+            XCTAssertTrue(columns.contains { x, stack in
+                let ys = stack.map { $0.position.y }.sorted()
+                return ys.count == height && zip(ys, ys.dropFirst()).allSatisfy { $1 - $0 == 40 }
+                    && hazards.contains { abs($0.position.x - x) == 40 && ys.contains($0.position.y) }
+            })
+        }
+    }
+
+    func testGeneratedMapSeedSweep() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        @discardableResult
+        func check(_ recipe: MapRecipe, seed: Int, view: CGSize, rules: GameParameters = .init()) throws -> Int {
+            var rng = MapRNG(state: UInt64(seed))
+            let context = "\(view) \(recipe.size) \(recipe.players)人 \(recipe.difficulty) seed=\(seed)"
+            let map: LevelDocument
+            do {
+                map = try recipe.generate(viewport: view, parameters: rules, using: &rng)
+            } catch {
+                XCTFail("\(context): \(error)")
+                throw error
+            }
+            let solids = map.objects.filter { $0.kind != .finish }.map(\.bounds).sorted { $0.minX < $1.minX }
+            for (index, a) in solids.enumerated() {
+                for b in solids.dropFirst(index + 1) {
+                    if b.minX >= a.maxX { break }
+                    XCTAssertTrue(a.intersection(b).isEmpty, "\(context): \(a) / \(b)")
+                }
+            }
+            let xs = map.objects.filter { $0.kind == .speed }.map(\.position.x).sorted()
+            XCTAssertFalse(xs.isEmpty, context)
+            var run = 1
+            for (a, b) in zip(xs, xs.dropFirst()) {
+                if b - a == 120 {
+                    run += 1
+                    XCTAssertLessThanOrEqual(run, 4, context)
+                } else {
+                    // 換軌時向右對齊另一網格，奇數人可能多出不足一格的偏移。
+                    XCTAssertGreaterThanOrEqual(b - a, CGFloat((recipe.difficulty.spacing - 1) * 120), context)
+                    run = 1
+                }
+            }
+            return map.objects.filter { $0.kind == .hazard }.count
+        }
+        for seed in 49...68 {
+            for players in 1...4 {
+                for difficulty in MapRecipe.Difficulty.allCases {
+                    let recipe = MapRecipe(name: "種子回歸", players: players, size: .xs, difficulty: difficulty)
+                    try check(recipe, seed: seed, view: viewport)
+                }
+            }
+        }
+        for size in MapSizeOption.allCases where size != .xs {
+            for difficulty in MapRecipe.Difficulty.allCases {
+                let recipe = MapRecipe(name: "長圖回歸", players: 4, size: size, difficulty: difficulty)
+                try check(recipe, seed: 49, view: viewport)
+            }
+        }
+        let custom = GameParameters(playerSpeed: 210, singleWorldSpeed: 205, multiplayerWorldSpeed: 195)
+        for (width, players, seed, rules) in [(1366, 2, 49, GameParameters()), (667, 3, 68, custom)] {
+            var previous = 0
+            for difficulty in MapRecipe.Difficulty.allCases {
+                let recipe = MapRecipe(name: "低高度回歸", players: players, size: .xs, difficulty: difficulty)
+                let hazards = try check(recipe, seed: seed, view: CGSize(width: width, height: 300), rules: rules)
+                XCTAssertGreaterThan(hazards, previous, "\(width) \(difficulty)")
+                previous = hazards
+            }
+        }
+    }
+
     func testGeneratedMapsSupportRequestedPlayersAndTwoRoutes() throws {
         let viewport = CGSize(width: 874, height: 402)
         for count in 1...4 {
@@ -649,6 +787,11 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(report.verdict, .playable)
         let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: 850, report: report)
         XCTAssertEqual(Set(verified.map { $0.position.y }), [404, 466])
+        let expired = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: 850, bundledMapID: nil, deadline: 0)
+        XCTAssertEqual(expired.verdict, .inconclusive)
+        XCTAssertEqual(expired.transitions, 0)
+        XCTAssertTrue(PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: 850,
+                                                        report: report, deadline: 0).isEmpty)
     }
 
     func testStartCapacityHandlesOffMapObjectsWhileEditing() throws {
