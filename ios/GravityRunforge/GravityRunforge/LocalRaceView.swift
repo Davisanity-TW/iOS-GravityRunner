@@ -251,8 +251,8 @@ struct LocalRaceView: View {
                 if phase == .running {
                     ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
                         if let index = layout.playerIndex(for: zoneIndex) {
-                            layout.perimeterPath(for: zoneIndex, inset: 1)
-                                .stroke(zoneColor(index).opacity(0.7), lineWidth: 2)
+                            layout.perimeterPath(for: zoneIndex, inset: LocalRaceTouchLayout.runningBorderWidth / 2)
+                                .stroke(zoneColor(index).opacity(0.7), lineWidth: LocalRaceTouchLayout.runningBorderWidth)
                                 .accessibilityHidden(true)
                                 .allowsHitTesting(false)
                         }
@@ -319,6 +319,8 @@ private extension LocalRaceParticipant {
 }
 
 struct LocalRaceTouchLayout {
+    static let runningBorderWidth: CGFloat = 6
+
     let size: CGSize
     let humanPlayerIndices: [Int]
 

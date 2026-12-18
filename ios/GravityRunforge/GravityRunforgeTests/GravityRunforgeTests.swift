@@ -389,16 +389,24 @@ final class GravityRunforgeTests: XCTestCase {
 
     func testRunningTouchBordersFollowOnlyTheOuterEdges() {
         let size = CGSize(width: 400, height: 200)
+        let lineWidth = LocalRaceTouchLayout.runningBorderWidth
+        let inset = lineWidth / 2
+        XCTAssertEqual(lineWidth, 6)
         let corners = [CGPoint(x: 1, y: 1), CGPoint(x: 399, y: 1),
                        CGPoint(x: 1, y: 199), CGPoint(x: 399, y: 199)]
         let humans = (0..<4).map { LocalRaceParticipant(slot: $0) }
         let four = LocalRaceTouchLayout(size: size, participants: humans)
         XCTAssertEqual(corners.map { four.players(at: [$0]) }, [[0], [1], [2], [3]])
         for index in humans.indices {
-            let border = four.perimeterPath(for: index, inset: 1).strokedPath(.init(lineWidth: 2))
+            let border = four.perimeterPath(for: index, inset: inset)
+                .strokedPath(.init(lineWidth: lineWidth))
             let area = four.rect(for: index)
             XCTAssertTrue(border.contains(CGPoint(x: corners[index].x, y: area.midY)))
             XCTAssertTrue(border.contains(CGPoint(x: area.midX, y: corners[index].y)))
+            let nearEdge = CGPoint(x: index.isMultiple(of: 2) ? 5 : 395, y: area.midY)
+            let beyondEdge = CGPoint(x: index.isMultiple(of: 2) ? 7 : 393, y: area.midY)
+            XCTAssertTrue(border.contains(nearEdge))
+            XCTAssertFalse(border.contains(beyondEdge))
             XCTAssertFalse(border.contains(CGPoint(x: 200, y: area.midY)))
             XCTAssertFalse(border.contains(CGPoint(x: area.midX, y: 100)))
         }
@@ -406,8 +414,10 @@ final class GravityRunforgeTests: XCTestCase {
         let mixed = LocalRaceParticipant.configured(from: [.computer, .human, .computer, .human])
         let two = LocalRaceTouchLayout(size: size, participants: mixed)
         XCTAssertEqual(corners.map { two.players(at: [$0]) }, [[1], [3], [1], [3]])
-        let leftBorder = two.perimeterPath(for: 0, inset: 1).strokedPath(.init(lineWidth: 2))
+        let leftBorder = two.perimeterPath(for: 0, inset: inset).strokedPath(.init(lineWidth: lineWidth))
         XCTAssertTrue(leftBorder.contains(CGPoint(x: 1, y: 100)))
+        XCTAssertTrue(leftBorder.contains(CGPoint(x: 5, y: 100)))
+        XCTAssertFalse(leftBorder.contains(CGPoint(x: 7, y: 100)))
         XCTAssertTrue(leftBorder.contains(CGPoint(x: 100, y: 199)))
         XCTAssertFalse(leftBorder.contains(CGPoint(x: 200, y: 100)))
     }
