@@ -14,31 +14,186 @@ struct MapRecipe: Sendable {
         }
     }
 
-    private struct TerrainSegment {
-        enum Pattern: CaseIterable {
-            case narrowing, channels, stairsUp, stairsDown, shift
+    private static let launchDepth: CGFloat = 24
+    private static let finishRunway: CGFloat = 120
+    private static let edgeTolerance: CGFloat = 0.000001
+    private static let terrainStep: CGFloat = 8
+    private static let channelClearance: CGFloat = 40
 
-            var minimumColumns: Int { self == .narrowing ? 2 : 3 }
-        }
+    private struct Gap {
+        // nil：兩側同時向內的接縫，也需要一次局部換線。
+        let upper: Bool?
+        let left: CGFloat
+        var isSeam = false
+    }
 
-        let pattern: Pattern
-        let columns: Range<Int>
-        let shiftsUp: Bool
+    enum Terrain: Hashable {
+        case stairs(upper: Bool), channel(upper: Bool), narrowing, shift
+    }
 
-        func offsets(at column: Int) -> (upper: CGFloat, lower: CGFloat) {
-            let step = CGFloat((column - columns.lowerBound) * 40)
-            switch pattern {
-            case .narrowing: return (40, -40)
-            case .channels: return (0, 0)
-            // 階梯的對側保留平跑道；階梯本身沿重力方向逐階退讓。
-            case .stairsUp: return (80 - step, 0)
-            case .stairsDown: return (0, step - 80)
-            case .shift:
-                // 先把其中一軌移入場內，兩軌隨後一起平移一階，通道寬度不變。
-                let firstLevel = column - columns.lowerBound < columns.count / 2
-                return firstLevel == shiftsUp ? (40, 0) : (0, -40)
+    struct TerrainSection {
+        let terrain: Terrain
+        let span: Range<CGFloat>
+    }
+
+    private static func isTrack(_ object: EditorObject) -> Bool {
+        object.kind == .platform || object.kind == .speed
+    }
+
+    static func longestConnectedRun(in objects: [EditorObject], playable: Range<CGFloat>) -> Int {
+        let tracks = objects.filter {
+            isTrack($0) && $0.bounds.minX < playable.upperBound && $0.bounds.maxX > playable.lowerBound
+        }.map(\.bounds)
+        var longest = 0
+        for downward in [true, false] {
+            let levels = Dictionary(grouping: tracks, by: { downward ? $0.minY : $0.maxY })
+            for level in levels.values {
+                var end = -CGFloat.infinity
+                var count = 0
+                for bounds in level.sorted(by: { $0.minX < $1.minX }) {
+                    count = bounds.minX <= end + edgeTolerance ? count + 1 : 1
+                    end = max(end, bounds.maxX)
+                    longest = max(longest, count)
+                }
             }
         }
+        return longest
+    }
+
+    static func terrainSections(in objects: [EditorObject], height: CGFloat,
+                                playable: Range<CGFloat>) -> [TerrainSection] {
+        let tracks = objects.filter(isTrack).map(\.bounds)
+        let solids = objects.filter { $0.kind.isSolid }.map(\.bounds)
+        let byLeft = Dictionary(grouping: tracks, by: \.minX)
+        func depth(_ bounds: CGRect, upper: Bool) -> CGFloat { upper ? bounds.minY : height - bounds.maxY }
+        func touches(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= edgeTolerance }
+        let rails = [true, false].map { upper in
+            tracks.filter { (-edgeTolerance...(64 + edgeTolerance)).contains(depth($0, upper: upper)) }
+                .sorted { $0.minX < $1.minX }
+        }
+        var sections: [TerrainSection] = []
+        func record(_ terrain: Terrain, _ left: CGFloat, _ right: CGFloat) {
+            let start = max(left, playable.lowerBound)
+            let end = min(right, playable.upperBound)
+            if start < end { sections.append(TerrainSection(terrain: terrain, span: start..<end)) }
+        }
+        func clear(_ left: CGFloat, _ right: CGFloat, _ top: CGFloat, _ bottom: CGFloat) -> Bool {
+            guard right > left, bottom - top >= channelClearance - edgeTolerance else { return false }
+            return !solids.contains {
+                $0.maxX > left + edgeTolerance && $0.minX < right - edgeTolerance
+                    && $0.maxY > top + edgeTolerance && $0.minY < bottom - edgeTolerance
+            }
+        }
+        for (side, rail) in rails.enumerated() {
+            let upper = side == 0
+            var shelves: [(first: CGRect, last: CGRect)] = []
+            for face in rail {
+                if let previous = shelves.last, touches(previous.last.maxX, face.minX),
+                   touches(depth(previous.first, upper: upper), depth(face, upper: upper)) {
+                    shelves[shelves.count - 1].last = face
+                } else {
+                    shelves.append((face, face))
+                }
+            }
+            for index in shelves.indices.dropLast(2) {
+                let a = shelves[index], b = shelves[index + 1], c = shelves[index + 2]
+                let da = depth(a.first, upper: upper), db = depth(b.first, upper: upper)
+                let dc = depth(c.first, upper: upper)
+                guard touches(a.last.maxX, b.first.minX), touches(b.last.maxX, c.first.minX),
+                      da - db >= terrainStep - edgeTolerance, db - dc >= terrainStep - edgeTolerance else { continue }
+                // 只取階梯的起步欄、中間平台及落地欄；同高的前後平軌不是階梯。
+                let terrain = Terrain.stairs(upper: upper)
+                let left = touches(da, launchDepth) ? b.first.minX : a.last.minX
+                let right = touches(dc, launchDepth) ? b.last.maxX : c.first.maxX
+                if touches(db, launchDepth) {
+                    record(terrain, left, a.last.maxX)
+                    record(terrain, c.first.minX, right)
+                } else {
+                    record(terrain, left, right)
+                }
+            }
+
+            func inner(for outer: CGRect) -> CGRect? {
+                byLeft[outer.minX]?.first {
+                    touches($0.maxX, outer.maxX) &&
+                        (upper ? $0.minY - outer.maxY : outer.minY - $0.maxY) >= channelClearance - edgeTolerance
+                        && depth($0, upper: upper) <= 144 + edgeTolerance
+                }
+            }
+            var index = 0
+            while index < rail.count {
+                let outer = rail[index]
+                guard let first = inner(for: outer) else { index += 1; continue }
+                let start = index
+                let outerFace = upper ? outer.maxY : outer.minY
+                let innerFace = upper ? first.minY : first.maxY
+                index += 1
+                while index < rail.count, touches(rail[index - 1].maxX, rail[index].minX),
+                      touches(upper ? rail[index].maxY : rail[index].minY, outerFace),
+                      let next = inner(for: rail[index]),
+                      touches(upper ? next.minY : next.maxY, innerFace) {
+                    index += 1
+                }
+                let right = rail[index - 1].maxX
+                let approach = 2 * RunSimulation.radius
+                // 外支撐面必須穿過開口並繼續至出口；兩端也須容得下完整角色。
+                guard index - start >= 2, start > 0, index < rail.count else { continue }
+                let entry = rail[start - 1], exit = rail[index]
+                guard touches(entry.maxX, outer.minX), touches(exit.minX, right),
+                      touches(upper ? entry.maxY : entry.minY, outerFace),
+                      touches(upper ? exit.maxY : exit.minY, outerFace),
+                      entry.width >= approach, exit.width >= approach,
+                      clear(outer.minX - approach, right + approach, min(outerFace, innerFace),
+                            max(outerFace, innerFace)) else { continue }
+                record(.channel(upper: upper), outer.minX, right)
+            }
+        }
+
+        // 雙軌形狀須在同一接縫連續存在；不以缺口前後端點推算中間的通道。
+        let lowerAt = Dictionary(grouping: rails[1].indices, by: { rails[1][$0].minX })
+        let upperRail = rails[0], lowerRail = rails[1]
+        for i in upperRail.indices.dropFirst() {
+            let a = upperRail[i - 1], b = upperRail[i]
+            guard touches(a.maxX, b.minX), let matches = lowerAt[b.minX], matches.count == 1,
+                  let j = matches.first, j > 0 else { continue }
+            let c = lowerRail[j - 1], d = lowerRail[j]
+            guard touches(c.maxX, d.minX) else { continue }
+            let upperMove = b.maxY - a.maxY, lowerMove = d.minY - c.minY
+            let shifts = abs(upperMove) >= terrainStep - edgeTolerance && touches(upperMove, lowerMove)
+            let narrows = upperMove >= terrainStep - edgeTolerance && lowerMove <= -terrainStep + edgeTolerance
+            guard shifts || narrows else { continue }
+            let left = max(a.minX, c.minX), right = min(b.maxX, d.maxX)
+            let top = max(a.maxY, b.maxY), bottom = min(c.minY, d.minY)
+            guard min(b.minX - left, right - b.minX) >= 2 * RunSimulation.radius,
+                  clear(left, b.minX, a.maxY, c.minY), clear(b.minX, right, b.maxY, d.minY),
+                  bottom - top >= channelClearance - edgeTolerance else { continue }
+            if shifts {
+                record(.shift, b.minX, right)
+            }
+            if narrows, i + 1 < upperRail.count, j + 1 < lowerRail.count {
+                let e = upperRail[i + 1], f = lowerRail[j + 1]
+                let end = min(e.maxX, f.maxX)
+                guard touches(right, e.minX), touches(right, f.minX),
+                      e.maxY >= b.maxY - edgeTolerance, f.minY <= d.minY + edgeTolerance,
+                      min(d.minY, f.minY) - max(b.maxY, e.maxY) >= channelClearance - edgeTolerance,
+                      clear(right, end, e.maxY, f.minY) else { continue }
+                record(.narrowing, b.minX, end)
+            }
+        }
+        return sections
+    }
+
+    static func terrainCoverage(in objects: [EditorObject], height: CGFloat, playable: Range<CGFloat>) -> CGFloat {
+        guard !playable.isEmpty else { return 0 }
+        let intervals = terrainSections(in: objects, height: height, playable: playable).map(\.span)
+        // 上下軌重疊的投影只算一次；沒有支撐的區域仍留在分母。
+        var end = playable.lowerBound
+        var covered: CGFloat = 0
+        for interval in intervals.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            covered += max(0, interval.upperBound - max(end, interval.lowerBound))
+            end = max(end, interval.upperBound)
+        }
+        return covered / (playable.upperBound - playable.lowerBound)
     }
 
     var name: String
@@ -71,31 +226,31 @@ struct MapRecipe: Sendable {
                 throw LevelError.invalid("生成逾時，無法確認通關路線及指定人數。")
             }
         }
-        var remainingPatterns = size == .xs ? [] : TerrainSegment.Pattern.allCases
         for attempt in 1...3 {
             try checkBudget()
-            let terrain = remainingPatterns.randomElement(using: &rng)
-            remainingPatterns.removeAll { $0 == terrain }
-            let map = try candidate(viewport: viewport, terrain: terrain, using: &rng)
             do {
-                try verify(map, viewport: viewport, parameters: parameters, deadline: deadline)
+                let result = try candidate(viewport: viewport, using: &rng)
+                let now = ProcessInfo.processInfo.systemUptime
+                // 留時間給後續候選，不讓首張的搜尋用完三次共用的時限。
+                let attemptEnd = attempt == 3 ? deadline : now + (deadline - now) / 2
+                try verify(result.map, gaps: result.gaps, viewport: viewport, parameters: parameters, deadline: attemptEnd)
+                try checkBudget()
+                return result.map
             } catch {
                 try checkBudget()
+                if error is CancellationError, attempt < 3 { continue }
                 guard error is LevelError, attempt < 3 else { throw error }
-                continue
             }
-            try checkBudget()
-            return map
         }
         throw LevelError.invalid("無法生成可通關的地圖。")
     }
 
-    private func candidate<R: RandomNumberGenerator>(viewport: CGSize, terrain: TerrainSegment.Pattern?,
-                                                      using rng: inout R) throws -> LevelDocument {
+    private func candidate<R: RandomNumberGenerator>(viewport: CGSize,
+                                                       using rng: inout R) throws -> (map: LevelDocument, gaps: [Gap]) {
         let height = viewport.height
         let start = LevelDocument.centeredStartX(viewportWidth: viewport.width)
         let length = size.canvasSize(height: height).width
-        guard height.isFinite, height >= 300, start > 0, length - start >= 900, (1...4).contains(players) else {
+        guard (300...10000).contains(height), start > 0, length - start >= 900, (1...4).contains(players) else {
             throw LevelError.invalid("目前視窗無法容納這條賽道，請調整視窗或地圖尺寸。")
         }
         var tiles: [EditorObject] = []
@@ -113,16 +268,20 @@ struct MapRecipe: Sendable {
         let finishX = min(CGFloat(columns * 120), ceilingEnd) - 30
         let runwayEnd = start + RunSimulation.startRunwayDistance
         let first = Int(ceil((runwayEnd + 120) / 120))
-        let last = Int((finishX - 160) / 120)
+        let finishRunway = finishX - Self.finishRunway
+        let last = Int(floor((finishRunway - 120) / 120))
         // XS 通常只剩八欄，按實際空間分配 2 / 3 / 4 個缺口。
         let compactCount = min(7 - spacing, 1 + (last - first) / 2)
         var gaps: [Int: Bool] = [:]
-        var upper = Bool.random(using: &rng)
+        // 預設起點在下軌：第一個缺口留在上軌，開場可以直走或先探索上軌再折返。
+        var upper = true
         var next = first
         while next <= last {
-            let column = next - (upper && shift > 60 ? 1 : 0)
-            let edge = CGFloat(column * 120) + (upper ? shift : 0)
-            guard edge + 120 < finishX else { break }
+            let gridShift = upper ? shift : 0
+            let latest = Int(floor((finishRunway - 120 - gridShift) / 120))
+            let column = min(latest, next - (gridShift > 60 ? 1 : 0))
+            let edge = CGFloat(column * 120) + gridShift
+            guard edge >= runwayEnd, gaps[column] == nil else { break }
             gaps[column] = upper
             upper.toggle()
             if size == .xs {
@@ -132,7 +291,7 @@ struct MapRecipe: Sendable {
                 next += Int.random(in: spacing...(spacing + 1), using: &rng)
             }
         }
-        guard gaps.count >= 2 else {
+        guard gaps.count >= 2, size != .xs || gaps.count == compactCount else {
             throw LevelError.invalid("換線空間不足，請選擇更長的地圖。")
         }
 
@@ -151,48 +310,21 @@ struct MapRecipe: Sendable {
             onTop.toggle()
         }
 
-        // 先排完原有的缺口、加速帶與障礙，再抽區段，避免區段抽樣改變障礙配置。
-        var islandLayouts: [Int: (shallow: Bool, mirrored: Bool)] = [:]
+        // 浮台和柱先定位，外軌依實際障礙邊緣預留對側淨空。
+        var obstacles: [CGRect] = []
+        var scheduledGaps: [Gap] = []
         var shallowFirst = true
         for (island, column) in gaps.keys.sorted().enumerated() {
             if island.isMultiple(of: 2) { shallowFirst = Bool.random(using: &rng) }
-            islandLayouts[column] = (island.isMultiple(of: 2) == shallowFirst, Bool.random(using: &rng))
-        }
-
-        // 區段以上下最接近的欄配對；實際上軌仍在原本的 shift 網格。
-        let upperColumnOffset = shift > 60 ? 1 : 0
-        let segment = terrainSegment(in: first...last, gaps: gaps, boosts: boosts, shift: shift,
-                                     upperColumnOffset: upperColumnOffset, preferred: terrain, using: &rng)
-        func segmentCovering(_ column: Int) -> TerrainSegment? {
-            segment.flatMap { $0.columns.contains(column) ? $0 : nil }
-        }
-        for column in 0..<columns {
-            let x = CGFloat(column * 120 + 60)
-            let upperColumn = column + upperColumnOffset
-            let upperTerrain = segmentCovering(upperColumn)
-            let lowerTerrain = segmentCovering(column)
-            if gaps[column] != false {
-                tile(x, height - 20 + (lowerTerrain?.offsets(at: column).lower ?? 0), boost: boosts[column] == false)
-            }
-            if gaps[column] != true && column >= Int(ceilingStart / 120) && x + shift + 60 <= length {
-                tile(x + shift, 20 + (upperTerrain?.offsets(at: upperColumn).upper ?? 0), boost: boosts[column] == true)
-            }
-            // 各層至少連續兩欄，起訖錯開一欄；300pt 高仍有至少 40pt 淨空。
-            if let upperTerrain, upperTerrain.pattern == .channels, upperColumn < upperTerrain.columns.upperBound - 1 {
-                tile(x + shift, 100)
-            }
-            if let lowerTerrain, lowerTerrain.pattern == .channels, column > lowerTerrain.columns.lowerBound {
-                tile(x, height - 100)
-            }
-            if players >= 3 && column <= launch + 1 { tile(x, height / 2) }
-
-            // 朝缺口保留完整落腳面，柱與階梯只向背面延伸，對側留一個身位。
-            if let upperGap = gaps[column], let layout = islandLayouts[column] {
-                let center = x + (upperGap ? shift : 0)
-                let (shallow, mirrored) = layout
+            if let upperGap = gaps[column] {
+                let center = CGFloat(column * 120 + 60) + (upperGap ? shift : 0)
+                scheduledGaps.append(Gap(upper: upperGap, left: center - 60))
+                let shallow = island.isMultiple(of: 2) == shallowFirst
+                let mirrored = Bool.random(using: &rng)
                 let depth: CGFloat = difficulty == .easy ? height / 2 : (shallow ? 100 : 140)
                 func y(_ distance: CGFloat) -> CGFloat { upperGap ? distance : height - distance }
                 tile(center, y(depth), boost: boosts[column] == upperGap)
+                obstacles.append(tiles[tiles.count - 1].bounds)
                 let clearance = 2 * RunSimulation.radius
                 let capacity = Int((height - 60 - clearance - depth) / 40)
                 let profile: [Int]
@@ -208,88 +340,344 @@ struct MapRecipe: Sendable {
                     for row in 0..<min(rows, capacity) {
                         let point = CGPoint(x: center + dx, y: y(depth + CGFloat(row + 1) * 40))
                         tiles.append(EditorObject(kind: .hazard, position: point))
+                        obstacles.append(tiles[tiles.count - 1].bounds)
                     }
                 }
-                let farEdge = depth + CGFloat(profile.max() ?? 0) * 40 + 20
-                if difficulty != .easy && farEdge + clearance <= height - 120 {
-                    tile(center, y(height - 100))
-                }
             }
+        }
+        var channels: [[EditorObject]] = []
+        for upper in [false, true] {
+            let gridShift = upper ? shift : 0
+            let begin = upper ? Int(ceilingStart / 120) : 0
+            let end = min(Int(floor((length - gridShift) / 120)), Int(ceil((finishX - gridShift) / 120)))
+            let firstTerrain = Int(ceil((runwayEnd - gridShift) / 120))
+            let lastTerrain = Int(floor((finishRunway - gridShift) / 120))
+            func center(_ column: Int) -> CGFloat { CGFloat(column * 120 + 60) + gridShift }
+            func place(_ column: Int, depth: CGFloat, boost: Bool) {
+                tile(center(column), upper ? 20 + depth : height - 20 - depth, boost: boost)
+            }
+            for column in begin..<min(firstTerrain, end) {
+                place(column, depth: Self.launchDepth, boost: false)
+            }
+            let breaks = gaps.keys.filter { gaps[$0] == upper }.sorted() + [end]
+            var segmentStart = firstTerrain
+            for stop in breaks {
+                guard stop < end || segmentStart < end else { break }
+                // 終點安全帶內若只剩可接續的一欄，也必須鋪上完整支撐。
+                let slopedEnd = min(stop, max(segmentStart + 1, lastTerrain + 1))
+                let columns = segmentStart..<slopedEnd
+                if columns.isEmpty {
+                    segmentStart = stop + 1
+                    continue
+                }
+                let depthLimits = columns.map { column in
+                    let left = center(column) - 60
+                    let right = left + 120
+                    return obstacles.reduce(CGFloat(96)) { limit, obstacle in
+                        guard obstacle.minX < right - Self.edgeTolerance,
+                              obstacle.maxX > left + Self.edgeTolerance else { return limit }
+                        let edge = upper ? obstacle.minY : height - obstacle.maxY
+                        return min(limit, edge - 72)
+                    }
+                }
+                // 缺口之後可重設高度；缺口之間只往重力方向退階。
+                let cap = Int(depthLimits.min() ?? 0)
+                let maximum = min(segmentStart == firstTerrain ? 23 : 64, cap)
+                guard maximum >= 0 else { throw LevelError.invalid("地形與對側障礙之間的淨空不足。") }
+                let levels = (0...maximum).filter { $0 != Int(Self.launchDepth) }
+                let desiredGroups = min(columns.count, 2 + (columns.count + 1) / 4)
+                let minimumStep = Int(Self.terrainStep)
+                let groups = min(desiredGroups, 1 + (levels.count - 1) / minimumStep)
+                guard groups * 4 >= columns.count else {
+                    throw LevelError.invalid("地形與對側障礙之間的階梯空間不足。")
+                }
+                let availableStep = (levels.count - 1) / max(1, groups - 1)
+                let step = min(Int.random(in: 12...26, using: &rng), availableStep)
+                let tail = min(Int.random(in: 2...8, using: &rng), levels.count - 1 - (groups - 1) * step)
+                let depths = (0..<groups).map { CGFloat(levels[tail + (groups - 1 - $0) * step]) }
+                let lastDepth = depths[groups - 1]
+                var column = segmentStart
+                var addedChannel = false
+                for (group, depth) in depths.enumerated() {
+                    let remainingGroups = groups - group - 1
+                    let remainingColumns = slopedEnd - column
+                    let count: Int
+                    if group == 0 && remainingGroups > 1 {
+                        // 把平段留在兩道階差之間，兩端只留必要的起步／落地欄。
+                        count = min(4, max(1, remainingColumns - (remainingGroups - 1) * 4 - 1))
+                    } else {
+                        count = min(4, remainingColumns - remainingGroups)
+                    }
+                    let endOfShelf = column + count
+                    // 內軌不要罩住缺口前的換線點。
+                    let addChannel = !addedChannel && count == 4 && endOfShelf < stop &&
+                        2 * (depth + 120) + Self.channelClearance <= height &&
+                        depthLimits[(column + 1 - segmentStart)..<(endOfShelf - 1 - segmentStart)].allSatisfy { $0 >= depth + 80 }
+                    for index in column..<endOfShelf {
+                        place(index, depth: depth, boost: boosts[index] == upper)
+                    }
+                    if addChannel {
+                        // 同高外支撐在內軌兩端各留一欄，可沿外支撐直接進出。
+                        let y = upper ? depth + 100 : height - depth - 100
+                        channels.append((column + 1..<endOfShelf - 1).map {
+                            EditorObject(kind: .platform, position: CGPoint(x: center($0), y: y))
+                        })
+                        addedChannel = true
+                    }
+                    column = endOfShelf
+                }
+                // 終點保護帶沿用入口支撐面，讓碰線前沒有側牆或缺口。
+                for column in slopedEnd..<stop {
+                    place(column, depth: lastDepth, boost: boosts[column] == upper)
+                }
+                segmentStart = stop + 1
+            }
+        }
+        if size == .small && difficulty == .easy && shift == 0 && height >= 360 {
+            // 選兩個有完整雙軌且無柱的四欄窗口。只改中間欄，不動缺口及加速材質。
+            let intervals = zip(scheduledGaps, scheduledGaps.dropFirst()).map { ($0.left + 120)..<$1.left }
+            var addedNarrowing = false
+            for space in intervals where space.upperBound - space.lowerBound >= 480 {
+                let edge = space.lowerBound
+                let tracks = (0..<4).map { offset in
+                    tiles.indices.filter { index in
+                        Self.isTrack(tiles[index]) && tiles[index].bounds.minX == edge + CGFloat(offset * 120)
+                    }.sorted { tiles[$0].position.y < tiles[$1].position.y }
+                }
+                guard tracks.allSatisfy({ $0.count == 2 }) else { continue }
+                let top = tiles[tracks[0][0]].bounds.minY
+                let bottom = height - tiles[tracks[0][1]].bounds.maxY
+                let exitTop = tiles[tracks[3][0]].bounds.minY
+                let exitBottom = height - tiles[tracks[3][1]].bounds.maxY
+                let upperDepth: CGFloat, lowerDepth: CGFloat
+                let seam: Gap
+                if !addedNarrowing {
+                    upperDepth = max(top + Self.terrainStep, exitTop + 1)
+                    lowerDepth = max(bottom + Self.terrainStep, exitBottom + 1)
+                    seam = Gap(upper: nil, left: edge + 120, isSeam: true)
+                } else {
+                    upperDepth = top - Self.terrainStep
+                    lowerDepth = bottom + Self.terrainStep
+                    guard exitTop < upperDepth, exitBottom < lowerDepth else { continue }
+                    seam = Gap(upper: false, left: edge + 120, isSeam: true)
+                }
+                guard (0...64).contains(upperDepth), (0...64).contains(lowerDepth) else { continue }
+                for pair in tracks[1...2] {
+                    tiles[pair[0]].position.y = upperDepth + 20
+                    tiles[pair[1]].position.y = height - lowerDepth - 20
+                }
+                // 區段內不混用內軌；重疊時整組挪除，避免留下一塊封住進出口。
+                channels.removeAll { channel in
+                    channel.contains { $0.bounds.minX < edge + 480 && $0.bounds.maxX > edge }
+                }
+                scheduledGaps.append(seam)
+                if addedNarrowing { break }
+                addedNarrowing = true
+            }
+            scheduledGaps.sort { $0.left < $1.left }
+        }
+        tiles.append(contentsOf: channels.joined())
+        if players >= 3 {
+            for column in 0...(launch + 1) { tile(CGFloat(column * 120 + 60), height / 2) }
         }
         tiles.append(EditorObject(kind: .finish, position: CGPoint(x: finishX, y: height / 2),
                                   spansMapHeight: true))
-        return LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                             objects: tiles, mapSize: size, canvasHeight: height)
+        let playable = runwayEnd..<finishRunway
+        guard Self.longestConnectedRun(in: tiles, playable: playable) <= 4 else {
+            throw LevelError.invalid("存在超過四塊的同高相連跑道。")
+        }
+        let minimum: CGFloat = difficulty == .hard ? 0.8 : (difficulty == .normal ? 0.7 : 0)
+        guard minimum == 0 || Self.terrainCoverage(in: tiles, height: height, playable: playable) >= minimum else {
+            throw LevelError.invalid("上下邊界的地形變化覆蓋不足。")
+        }
+        let map = LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                objects: tiles, mapSize: size, canvasHeight: height)
+        return (map, scheduledGaps)
     }
 
-    private func terrainSegment<R: RandomNumberGenerator>(in bounds: ClosedRange<Int>, gaps: [Int: Bool],
-                                                           boosts: [Int: Bool],
-                                                           shift: CGFloat, upperColumnOffset: Int,
-                                                           preferred: TerrainSegment.Pattern?, using rng: inout R) -> TerrainSegment? {
-        var runs: [Range<Int>] = []
-        var start = bounds.lowerBound
-        let stagger = upperColumnOffset == 0 ? 1 : -1
-        for column in bounds {
-            // 奇數人兩軌網格交錯，缺口的浮台及柱也可能伸進對軌的相鄰欄。
-            let upperColumn = column - upperColumnOffset
-            let touchesGap = gaps[column] == false || gaps[upperColumn] == true
-                || (shift > 0 && (gaps[upperColumn - stagger] == true || gaps[column + stagger] == false))
-            if touchesGap {
-                if start < column { runs.append(start..<column) }
-                start = column + 1
+    private func routeHints(from initial: RunSimulation, gaps: [Gap], tickLimit: Int, witnessLimit: Int,
+                            stopped: () -> Bool) -> [PlayabilityAnalyzer.Witness] {
+        struct Candidate {
+            var run: RunSimulation
+            var tick = 0
+            var flips: [Int] = []
+            var nextGap = 0
+
+            var margin: CGFloat { run.position.x - run.visibleLeft }
+
+            mutating func step() {
+                run.step(RunSimulation.tick)
+                tick += 1
+            }
+
+            mutating func flip() {
+                run.flip()
+                flips.append(tick)
             }
         }
-        if start <= bounds.upperBound { runs.append(start..<(bounds.upperBound + 1)) }
-
-        // XS 的缺口前後仍預留三欄換線空間；放不下完整區段時保留原地形。
-        if size == .xs {
-            runs = runs.filter { $0.count >= 8 }.map { ($0.lowerBound + 3)..<($0.upperBound - 3) }
+        var witnesses: [PlayabilityAnalyzer.Witness] = []
+        // 優先保留靠近對側外軌的落點，太靠中間的浮台可能接不回跑道。
+        let landingDepth = 88 + 40 + RunSimulation.radius
+        // 不同開場分開保留，避免整條長圖最後只剩同一條分路的微小時間差。
+        let strategies: [(opening: CGFloat?, lead: Int)] = [
+            (nil, 155), (0, 175), (85, 125), (145, 205), (nil, 235)
+        ]
+        func running(_ state: Candidate, before limit: Int) -> Bool {
+            state.run.status == .running && state.tick < limit && !stopped()
         }
-        let available = runs.map(\.count).max() ?? 0
-        let fitting = TerrainSegment.Pattern.allCases.filter { $0.minimumColumns <= available }
-        let pattern = preferred.flatMap { fitting.contains($0) ? $0 : nil } ?? fitting.randomElement(using: &rng)
-        guard let pattern else { return nil }
-        let count: Int
-        if pattern == .stairsUp || pattern == .stairsDown {
-            count = 3
-        } else {
-            count = Int.random(in: pattern.minimumColumns...min(5, available), using: &rng)
+        for (opening, preferredLead) in strategies {
+            var entry = Candidate(run: initial)
+            if let opening {
+                while entry.run.position.x - initial.position.x < opening && running(entry, before: tickLimit) {
+                    entry.step()
+                }
+                if entry.run.grounded && running(entry, before: tickLimit) { entry.flip() }
+            }
+            var active = [entry]
+            while !active.isEmpty && !stopped() {
+                var landed: [Candidate] = []
+                var winner: Candidate?
+                for var state in active where running(state, before: tickLimit) {
+                    let fromUpper = state.run.gravity < 0
+                    guard let next = gaps.indices.dropFirst(state.nextGap).first(where: {
+                        let gap = gaps[$0]
+                        return (gap.upper == nil || gap.upper == fromUpper)
+                            && gap.left + (gap.isSeam ? RunSimulation.radius : 120) > state.run.position.x
+                    }) else {
+                        while running(state, before: tickLimit) { state.step() }
+                        if state.run.status == .won { winner = state; break }
+                        continue
+                    }
+                    let gap = gaps[next]
+                    let leads = gap.isSeam
+                        ? [80, 110, 55, 135, 35, 160, 20, 190]
+                        : [preferredLead, 105, 130, 180, 215, 255, 285, 75, 45, 20, 0]
+                    let firstFlipX = gap.left - CGFloat(gap.isSeam ? 190 : 285)
+                    while running(state, before: tickLimit) && !state.run.isBlocked
+                        && state.run.position.x < firstFlipX {
+                        state.step()
+                    }
+                    guard running(state, before: tickLimit) else { continue }
+                    let limit = min(tickLimit, state.tick + 440)
+                    if !gap.isSeam {
+                        // 浮台有時能接回原軌。只有實際越過整個缺口才保留這條分路。
+                        var bridge = state
+                        let farEdge = gap.left + 120 + RunSimulation.radius
+                        while running(bridge, before: limit) && bridge.run.position.x < farEdge {
+                            bridge.step()
+                        }
+                        if bridge.run.status == .won { winner = bridge; break }
+                        if running(bridge, before: limit) && bridge.run.position.x >= farEdge {
+                            bridge.nextGap = next + 1
+                            landed.append(bridge)
+                        }
+                    }
+                    var triedTicks = Set<Int>()
+                    for lead in leads {
+                        var trial = state
+                        while running(trial, before: limit) && !(trial.run.grounded &&
+                            (trial.run.position.x >= gap.left - CGFloat(lead) || trial.run.isBlocked)) {
+                            trial.step()
+                        }
+                        guard running(trial, before: limit), trial.run.grounded,
+                              triedTicks.insert(trial.tick).inserted else { continue }
+                        trial.flip()
+                        while running(trial, before: limit) {
+                            trial.step()
+                            let depth = fromUpper ? initial.level.canvasHeight - trial.run.position.y : trial.run.position.y
+                            let across = !gap.isSeam || trial.run.position.x >= gap.left + RunSimulation.radius
+                            if trial.run.grounded && depth <= landingDepth && across { break }
+                            if gap.isSeam && trial.run.grounded && trial.run.isBlocked && !across { break }
+                        }
+                        if trial.run.status == .won { winner = trial; break }
+                        let depth = fromUpper ? initial.level.canvasHeight - trial.run.position.y : trial.run.position.y
+                        guard running(trial, before: limit), trial.run.grounded, depth <= landingDepth,
+                              !gap.isSeam || trial.run.position.x >= gap.left + RunSimulation.radius else { continue }
+                        trial.nextGap = next + 1
+                        landed.append(trial)
+                    }
+                    if winner != nil { break }
+                }
+                if let winner {
+                    if !winner.flips.isEmpty && !witnesses.contains(where: { $0.flipTicks == winner.flips }) {
+                        witnesses.append(.init(flipTicks: winner.flips, finishTick: winner.tick))
+                    }
+                    break
+                }
+                active.removeAll(keepingCapacity: true)
+                // 最多保留三條；同一落地區的微小差異不擠掉較早／較晚的落點。
+                for trial in landed.sorted(by: { $0.margin > $1.margin }) {
+                    if active.contains(where: {
+                        $0.nextGap == trial.nextGap && $0.run.gravity == trial.run.gravity
+                            && abs($0.run.position.x - trial.run.position.x) < 32
+                            && abs($0.run.position.y - trial.run.position.y) < Self.terrainStep
+                            && abs($0.run.speed - trial.run.speed) < 20
+                    }) { continue }
+                    active.append(trial)
+                    if active.count == 3 { break }
+                }
+            }
+            if witnesses.count == witnessLimit { break }
         }
-        // 在最寬裕的空帶中避開加速帶，盡量保留原有速度下的落腳面。
-        let padding = available - count >= 2 ? 1 : 0
-        let starts = runs.filter { $0.count == available }.flatMap { run in
-            (run.lowerBound + padding)...(run.upperBound - count - padding)
-        }
-        let scoredStarts = starts.map { start in
-            let boostCount = (start..<(start + count)).filter { column in
-                boosts[column] == false || boosts[column - upperColumnOffset] == true
-            }.count
-            return (start: start, boostCount: boostCount)
-        }
-        guard let minimumBoostCount = scoredStarts.map({ $0.boostCount }).min(),
-              let start = scoredStarts.filter({ $0.boostCount == minimumBoostCount }).randomElement(using: &rng)?.start
-        else { return nil }
-        return TerrainSegment(pattern: pattern, columns: start..<(start + count),
-                              shiftsUp: pattern == .shift && Bool.random(using: &rng))
+        return witnesses
     }
 
-    private func verify(_ map: LevelDocument, viewport: CGSize, parameters: GameParameters,
+    private func verify(_ map: LevelDocument, gaps: [Gap], viewport: CGSize, parameters: GameParameters,
                         deadline: TimeInterval) throws {
         func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
         let start = LevelDocument.centeredStartX(viewportWidth: viewport.width)
         try map.validateForPlay(startX: start, isCancelled: stopped)
+        let starts = try map.startConfigurations(x: start, isCancelled: stopped)
+        guard starts.count == players, let primary = starts.first else {
+            throw LevelError.invalid("地圖的起跑面數量與指定人數不符。")
+        }
         var modes = [parameters]
         if players > 1 && parameters.multiplayerValidation != parameters { modes.append(parameters.multiplayerValidation) }
         for rules in modes {
             let width = viewport.width
             let runway = try map.runwayStarts(viewportWidth: width, parameters: rules, isCancelled: stopped)
-            let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil,
-                                                            parameters: rules, deadline: deadline)
-            let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: width,
-                                                             report: report, parameters: rules, deadline: deadline)
-            if stopped() { throw CancellationError() }
-            guard report.verdict == .playable, LevelDocument.supportedStarts(from: verified).count == players else {
-                throw LevelError.invalid("目前速度下未能確認兩條通關路線及指定人數，請調整參數再試。")
+            guard runway == starts, LevelDocument.supportedStarts(from: runway).count == players else {
+                throw LevelError.invalid("未能確認每位玩家的 200 點起跑安全距離。")
+            }
+            let tickLimit = Int(ceil(map.dimensions.width / (CGFloat(rules.singleWorldSpeed) * RunSimulation.tick))) + 2
+            var primaryWitnesses: [PlayabilityAnalyzer.Witness] = []
+            for configuration in starts {
+                let initial = try RunSimulation(level: map, start: configuration, initialViewportWidth: width,
+                                                parameters: rules, isCancelled: stopped)
+                var idle = initial
+                var ticks = 0
+                while ticks < tickLimit && idle.status == .running && !stopped() {
+                    idle.step(RunSimulation.tick)
+                    ticks += 1
+                }
+                try Task.checkCancellation()
+                guard !stopped() else { throw LevelError.invalid("候選地圖的驗證已達時限。") }
+                guard idle.status == .dead else {
+                    throw LevelError.invalid("起跑後必須換線才能通關。")
+                }
+                let isPrimary = configuration == primary
+                let hints = routeHints(from: initial, gaps: gaps, tickLimit: tickLimit,
+                                       witnessLimit: isPrimary ? 3 : 1, stopped: stopped)
+                var limits = PlayabilityAnalyzer.Limits.forMap(map, compact: true)
+                limits.timeLimit = min(limits.timeLimit, deadline - ProcessInfo.processInfo.systemUptime)
+                // 提示只提供輸入；既有分析器仍逐 tick 重播並判斷支撐面／通道是否分路。
+                var report = PlayabilityAnalyzer.analyze(
+                    level: map, viewportWidth: width, limits: limits, requiresStartRunway: isPrimary,
+                    startingWitnesses: hints + primaryWitnesses, continuingFrom: isPrimary ? nil : configuration,
+                    parameters: rules, isCancelled: stopped
+                )
+                if isPrimary && report.verdict == .inconclusive && !stopped() {
+                    limits.maxFrontier = 256
+                    limits.timeLimit = min(24, deadline - ProcessInfo.processInfo.systemUptime)
+                    report = PlayabilityAnalyzer.analyze(
+                        level: map, viewportWidth: width, limits: limits, requiresStartRunway: true,
+                        startingWitnesses: hints + report.witnesses, parameters: rules, isCancelled: stopped
+                    )
+                }
+                guard report.verdict == .playable, report.witnesses.count == (isPrimary ? 2 : 1) else {
+                    throw LevelError.invalid("目前速度下未能確認兩條通關路線及指定人數：\(report.reason)")
+                }
+                if isPrimary { primaryWitnesses = report.witnesses }
             }
         }
     }

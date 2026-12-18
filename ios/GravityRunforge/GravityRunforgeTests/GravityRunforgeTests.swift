@@ -42,13 +42,14 @@ final class GravityRunforgeTests: XCTestCase {
             let recipe = MapRecipe(name: "模板", players: 2, size: .xs, difficulty: difficulty)
             let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
             let tiles = map.objects.filter { $0.kind == .platform || $0.kind == .speed }
+            let rails = outerRails(in: map)
             let gaps = (0..<16).flatMap { column in
-                [CGFloat(20), viewport.height - 20].filter { y in
-                    !tiles.contains { $0.position == CGPoint(x: CGFloat(column * 120 + 60), y: y) }
-                }
+                rails.indices.filter { rail in
+                    !rails[rail].contains { $0.midX == CGFloat(column * 120 + 60) }
+                }.map { (column: column, upper: $0 == 0) }
             }
             XCTAssertEqual(gaps.count, expectedGaps)
-            for (a, b) in zip(gaps, gaps.dropFirst()) { XCTAssertNotEqual(a, b) }
+            for (a, b) in zip(gaps, gaps.dropFirst()) { XCTAssertNotEqual(a.upper, b.upper) }
 
             let speeds = tiles.filter { $0.kind == .speed }.sorted { $0.position.x < $1.position.x }
             XCTAssertFalse(speeds.isEmpty)
@@ -64,7 +65,13 @@ final class GravityRunforgeTests: XCTestCase {
             XCTAssertGreaterThan(hazards.count, previousHazards)
             previousHazards = hazards.count
             guard difficulty != .easy else { continue }
-            let islands = tiles.filter { $0.bounds.minY > 0 && $0.bounds.maxY < viewport.height }
+            let islands = gaps.compactMap { gap in
+                tiles.first { tile in
+                    let depth = gap.upper ? tile.position.y : viewport.height - tile.position.y
+                    return tile.position.x == CGFloat(gap.column * 120 + 60) && (depth == 100 || depth == 140)
+                }
+            }
+            XCTAssertEqual(islands.count, expectedGaps)
             XCTAssertGreaterThan(Set(islands.map { $0.position.y }).count, 1)
             XCTAssertTrue(islands.allSatisfy { $0.bounds.width == 120 && $0.bounds.minX >= 637 })
             XCTAssertTrue(islands.contains { $0.bounds.minY == 80 || viewport.height - $0.bounds.maxY == 80 })
@@ -80,7 +87,7 @@ final class GravityRunforgeTests: XCTestCase {
     }
 
     func testGeneratedTerrainMovesRunwaysAndKeepsClearChannels() throws {
-        // 正式入口先抽區段類型；各取一個固定種子覆蓋五種選項。
+        // 保留五個固定種子；由成圖辨識每個區段，不再假設整張圖只有同一種地形。
         var seedsByChoice: [Int: UInt64] = [:]
         for seed in UInt64(0)..<64 {
             var rng = MapRNG(state: seed)
@@ -88,7 +95,7 @@ final class GravityRunforgeTests: XCTestCase {
             if seedsByChoice[choice] == nil { seedsByChoice[choice] = seed }
         }
 
-        var observed = Set<String>()
+        var observed = Set<MapRecipe.Terrain>()
         for choice in 0..<5 {
             let seed = try XCTUnwrap(seedsByChoice[choice])
             let players = choice.isMultiple(of: 2) ? 1 : 2
@@ -100,72 +107,179 @@ final class GravityRunforgeTests: XCTestCase {
             assertNoSolidOverlap(in: map, context: context)
             XCTAssertEqual(try map.startConfigurations(x: viewport.width / 2).count, players, context)
 
-            let ceilingStart = players == 1 ? viewport.width / 2 + RunSimulation.radius + 2 : 0
-            let shift = ceilingStart.truncatingRemainder(dividingBy: 120)
-            let upperOffset = shift > 60 ? shift - 120 : shift
-            let floor = viewport.height - 20
-            let tiles = Dictionary(grouping: map.objects.filter { $0.kind == .platform || $0.kind == .speed },
-                                   by: { $0.position.x })
-            let columns = 0..<Int(map.dimensions.width / 120)
-            func hasTile(_ column: Int, _ y: CGFloat, upper: Bool = false) -> Bool {
-                let x = CGFloat(column * 120 + 60) + (upper ? upperOffset : 0)
-                return tiles[x]?.contains { $0.position.y == y && $0.bounds.width == 120 } == true
-            }
-            func upperMoved(_ column: Int, to y: CGFloat) -> Bool {
-                hasTile(column, y, upper: true) && !hasTile(column, 20, upper: true)
-            }
-            func lowerMoved(_ column: Int, to y: CGFloat) -> Bool {
-                hasTile(column, y) && !hasTile(column, floor)
-            }
-            func assertConsecutive(_ run: [Int], count: ClosedRange<Int>) {
-                XCTAssertTrue(count.contains(run.count), context)
-                XCTAssertTrue(zip(run, run.dropFirst()).allSatisfy { $1 - $0 == 1 }, context)
-            }
+            let finish = try XCTUnwrap(map.objects.first { $0.kind == .finish })
+            let playable = (viewport.width / 2 + 200)..<(finish.position.x - 120)
+            observed.formUnion(MapRecipe.terrainSections(in: map.objects, height: map.canvasHeight,
+                                                          playable: playable).map(\.terrain))
+        }
+        XCTAssertEqual(observed, [.narrowing, .shift, .channel(upper: true), .channel(upper: false),
+                                  .stairs(upper: true), .stairs(upper: false)])
+    }
 
-            let narrowed = columns.filter { upperMoved($0, to: 60) && lowerMoved($0, to: floor - 40) }
-            if !narrowed.isEmpty {
-                assertConsecutive(narrowed, count: 2...5)
-                observed.insert("縮窄")
-            }
+    func testTerrainCoverageClipsShiftedRailsAndIgnoresEmptyOrHazardOnlySpace() {
+        let height: CGFloat = 400
+        let objects = [
+            terrainTile(180, 36), terrainTile(300, 22, kind: .speed), terrainTile(420, 8),
+            terrainTile(540, 8), // 第三階的延伸平軌
+            terrainTile(230, 36, upper: false), terrainTile(350, 22, upper: false),
+            terrainTile(470, 8, upper: false),
+            EditorObject(kind: .hazard, position: CGPoint(x: 600, y: 60))
+        ]
+        // 上軌 120..<480 與交錯的下軌 170..<530 取聯集，平軌與危險物不列入。
+        XCTAssertEqual(MapRecipe.terrainCoverage(in: objects, height: height, playable: 210..<610), 0.8,
+                       accuracy: 0.000001)
+        XCTAssertEqual(MapRecipe.terrainCoverage(in: objects, height: height, playable: 275..<405), 1)
+    }
 
-            let innerUpper = columns.filter { hasTile($0, 20, upper: true) && hasTile($0, 100, upper: true) }
-            let innerLower = columns.filter { hasTile($0, floor) && hasTile($0, floor - 80) }
-            if !innerUpper.isEmpty && !innerLower.isEmpty {
-                assertConsecutive(innerUpper, count: 2...4)
-                assertConsecutive(innerLower, count: 2...4)
-                XCTAssertEqual(innerUpper.map { $0 + 1 }, innerLower, context)
-                XCTAssertFalse(Set(innerUpper).isDisjoint(with: Set(innerLower)), context)
-                for column in Set(innerUpper + innerLower) {
-                    XCTAssertTrue(hasTile(column, 20, upper: true) && hasTile(column, floor), context)
-                }
-                XCTAssertGreaterThanOrEqual(viewport.height - 240, 40, context)
-                observed.insert("多通道")
-            }
-
-            for column in columns.dropLast(2) {
-                if upperMoved(column, to: 100) && upperMoved(column + 1, to: 60)
-                    && hasTile(column + 2, 20, upper: true)
-                    && (column...(column + 2)).allSatisfy({ hasTile($0, floor) }) {
-                    observed.insert("向上階梯")
-                }
-                if lowerMoved(column, to: floor - 80) && lowerMoved(column + 1, to: floor - 40)
-                    && hasTile(column + 2, floor)
-                    && (column...(column + 2)).allSatisfy({ hasTile($0, 20, upper: true) }) {
-                    observed.insert("向下階梯")
-                }
-            }
-
-            // 在兩個相鄰高度各找一對跑道：兩軌變動同號、同為 40pt。
-            let upperIn = columns.filter { upperMoved($0, to: 60) && hasTile($0, floor) }
-            let lowerIn = columns.filter { hasTile($0, 20, upper: true) && lowerMoved($0, to: floor - 40) }
-            if let upperStart = upperIn.first, let lowerStart = lowerIn.first {
-                let shifted = (upperIn + lowerIn).sorted()
-                assertConsecutive(shifted, count: 3...5)
-                XCTAssertTrue(upperIn.last == lowerStart - 1 || lowerIn.last == upperStart - 1, context)
-                observed.insert("同向偏移")
+    func testTerrainRejectsTinyStepAndRecognizesOnlyCompleteStairs() {
+        let shallow = [true, false].flatMap { upper in
+            [10, 10, 9, 9].enumerated().map { index, depth in
+                terrainTile(CGFloat(index * 120 + 60), CGFloat(depth), upper: upper)
             }
         }
-        XCTAssertEqual(observed, ["縮窄", "多通道", "向上階梯", "向下階梯", "同向偏移"])
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: shallow, playable: 0..<600), 2)
+        XCTAssertEqual(MapRecipe.terrainCoverage(in: shallow, height: 400, playable: 0..<600), 0)
+        let tinyStair = [terrainTile(60, 10), terrainTile(180, 9), terrainTile(300, 8)]
+        XCTAssertTrue(terrainSpans(.stairs(upper: true), in: tinyStair).isEmpty)
+
+        let stairs = [36, 36, 22, 8, 8, 8].enumerated().map { index, depth in
+            terrainTile(CGFloat(index * 120 + 60), CGFloat(depth))
+        }
+        XCTAssertEqual(terrainSpans(.stairs(upper: true), in: stairs), [120..<480])
+        XCTAssertEqual(MapRecipe.terrainCoverage(in: Array(stairs.prefix(3)), height: 400, playable: 0..<720), 0)
+    }
+
+    func testTerrainRequiresContinuousDualRailsForNarrowingAndShift() {
+        let upper = [terrainTile(60, 12), terrainTile(180, 28), terrainTile(300, 28)]
+        let broad = terrainTile(60, 36, upper: false)
+        let narrow = [terrainTile(60, 12, upper: false), terrainTile(180, 28, upper: false),
+                      terrainTile(300, 28, upper: false)]
+        let shift = [broad, terrainTile(180, 20, upper: false), terrainTile(300, 20, upper: false)]
+        XCTAssertEqual(terrainSpans(.narrowing, in: upper + narrow), [120..<360])
+        XCTAssertTrue(terrainSpans(.narrowing, in: Array(upper.prefix(2)) + narrow).isEmpty)
+        XCTAssertTrue(terrainSpans(.narrowing, in: upper + shift).isEmpty)
+        XCTAssertEqual(terrainSpans(.shift, in: upper + shift), [120..<240])
+        let obstruction = EditorObject(kind: .hazard, position: CGPoint(x: 180, y: 200))
+        XCTAssertTrue(terrainSpans(.shift, in: upper + shift + [obstruction]).isEmpty)
+
+        let interrupted = [upper[0], terrainTile(180, 100), upper[2]] + shift
+        XCTAssertTrue(terrainSpans(.shift, in: interrupted).isEmpty)
+        XCTAssertEqual(MapRecipe.terrainCoverage(in: interrupted, height: 400, playable: 0..<360), 0)
+    }
+
+    func testTerrainChannelNeedsClearEntryExitAndContinuousSupport() throws {
+        for upper in [true, false] {
+            let outer = [60, 180, 300, 420].map { terrainTile(CGFloat($0), 12, upper: upper) }
+            let inner = [terrainTile(180, 92, upper: upper), terrainTile(300, 92, upper: upper)]
+            let channel = MapRecipe.Terrain.channel(upper: upper)
+            XCTAssertEqual(terrainSpans(channel, in: outer + inner), [120..<360])
+            let map = LevelDocument(name: "內通道", objects: outer + inner, mapSize: .xs, canvasHeight: 400)
+            let y = upper ? outer[0].bounds.maxY + RunSimulation.radius : outer[0].bounds.minY - RunSimulation.radius
+            let start = StartConfiguration(position: CGPoint(x: 60, y: y), gravity: upper ? -1 : 1)
+            var run = try RunSimulation(level: map, isPractice: true, start: start)
+            for _ in 0..<300 where run.status == .running && run.position.x < 400 {
+                run.step(RunSimulation.tick)
+            }
+            XCTAssertGreaterThanOrEqual(run.position.x, 400)
+            XCTAssertEqual(run.position.y, y, accuracy: 0.000001)
+            XCTAssertTrue(run.grounded)
+            XCTAssertTrue(terrainSpans(channel, in: outer + [inner[0]]).isEmpty)
+            XCTAssertTrue(terrainSpans(channel, in: Array(outer.dropLast()) + inner).isEmpty)
+            for x in [CGFloat(100), 240, 380] {
+                let blocker = EditorObject(kind: .hazard, position: CGPoint(x: x, y: upper ? 72 : 328))
+                XCTAssertTrue(terrainSpans(channel, in: outer + inner + [blocker]).isEmpty)
+            }
+        }
+    }
+
+    private func terrainTile(_ x: CGFloat, _ depth: CGFloat, upper: Bool = true,
+                             kind: EditorObjectKind = .platform) -> EditorObject {
+        EditorObject(kind: kind, position: CGPoint(x: x, y: upper ? depth + 20 : 380 - depth))
+    }
+
+    private func terrainSpans(_ terrain: MapRecipe.Terrain, in objects: [EditorObject]) -> [Range<CGFloat>] {
+        MapRecipe.terrainSections(in: objects, height: 400, playable: 0..<720)
+            .filter { $0.terrain == terrain }.map(\.span)
+    }
+
+    func testMixedPlatformSpeedRunsUseActualFacesAndProtectedEdges() {
+        func tile(_ index: Int, y: CGFloat = 140, size: CGFloat = 40) -> EditorObject {
+            EditorObject(kind: index.isMultiple(of: 2) ? .platform : .speed,
+                         position: CGPoint(x: CGFloat(index * 120 + 60), y: y), size: size)
+        }
+        let four = (0..<4).map { tile($0) }
+        let five = four + [tile(4)]
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: four, playable: 1..<600), 4)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: five, playable: 1..<599), 5)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: five, playable: 120..<600), 4)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: five, playable: 119.5..<600), 5)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: four + [tile(4, y: 141)], playable: 1..<600), 4)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: four + [tile(5)], playable: 1..<720), 4)
+        // 中央浮台厚度不同、中心高度不同，仍可共用倒掛面。
+        let underside = EditorObject(kind: .speed, position: CGPoint(x: 570, y: 130), size: 60)
+        XCTAssertEqual(MapRecipe.longestConnectedRun(in: four + [underside], playable: 1..<600), 5)
+    }
+
+    private func outerRails(in map: LevelDocument) -> [[CGRect]] {
+        let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        return [true, false].map { upper in
+            tracks.filter {
+                (upper ? $0.minY : map.canvasHeight - $0.maxY) <= 64.000001
+            }.sorted { $0.minX < $1.minX }
+        }
+    }
+
+    private func assertTerrainGeometry(in map: LevelDocument, recipe: MapRecipe, viewport: CGSize,
+                                       context: String) throws {
+        let finish = try XCTUnwrap(map.objects.first { $0.kind == .finish }, context)
+        XCTAssertEqual(map.objects.filter { $0.kind == .finish }.count, 1, context)
+        XCTAssertTrue(finish.isFullHeightMarker, context)
+        let lower = viewport.width / 2 + 200
+        let upper = finish.position.x - 120
+        let rails = outerRails(in: map)
+        let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        let occupied = tracks.filter { $0.minX < upper && $0.maxX > lower }
+        for downward in [true, false] {
+            for level in Dictionary(grouping: occupied, by: { downward ? $0.minY : $0.maxY }).values {
+                let xs = level.sorted { $0.minX < $1.minX }
+                for start in xs.indices.dropLast(4) {
+                    let five = xs[start...start + 4]
+                    XCTAssertFalse(zip(five, five.dropFirst()).allSatisfy { $1.minX <= $0.maxX + 0.000001 },
+                                   "\(context): 有五塊同高相連")
+                }
+            }
+        }
+        for rail in rails {
+            let landing = rail.filter { $0.minX < finish.position.x && upper < $0.maxX }
+            XCTAssertEqual(Set(landing.map(\.minY)).count, 1, context)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(landing.first).minX, upper + 0.000001, context)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(landing.last).maxX, finish.position.x, context)
+            XCTAssertTrue(zip(landing, landing.dropFirst()).allSatisfy {
+                abs($0.maxX - $1.minX) < 0.000001
+            }, context)
+        }
+        XCTAssertFalse(map.objects.contains { $0.kind == .hazard && $0.bounds.maxX > upper }, context)
+        XCTAssertEqual(try map.startConfigurations(x: viewport.width / 2).count, recipe.players, context)
+        guard recipe.difficulty != .easy else { return }
+        for (side, rail) in rails.enumerated() {
+            for (a, b) in zip(rail, rail.dropFirst()) where abs(a.maxX - b.minX) <= 0.000001 {
+                XCTAssertTrue(side == 0 ? b.midY <= a.midY : b.midY >= a.midY, context)
+            }
+        }
+        // 區段判定另有精確正負例；在此以端點掃描獨立核對水平聯集。
+        let terrain = MapRecipe.terrainSections(in: map.objects, height: map.canvasHeight,
+                                               playable: lower..<upper).map(\.span)
+        let edges = Set([lower, upper] + terrain.flatMap { [$0.lowerBound, $0.upperBound] }).sorted()
+        var distance: CGFloat = 0
+        for (a, b) in zip(edges, edges.dropFirst()) {
+            if terrain.contains(where: { $0.contains((a + b) / 2) }) {
+                distance += b - a
+            }
+        }
+        let coverage = distance / (upper - lower)
+        XCTAssertGreaterThanOrEqual(coverage, recipe.difficulty == .hard ? 0.8 : 0.7, "\(context): \(coverage)")
+        XCTAssertEqual(coverage, MapRecipe.terrainCoverage(in: map.objects, height: map.canvasHeight,
+                                                          playable: lower..<upper), accuracy: 0.000001, context)
     }
 
     private func assertNoSolidOverlap(in map: LevelDocument, context: String) {
@@ -180,18 +294,31 @@ final class GravityRunforgeTests: XCTestCase {
 
     func testGeneratedMapSeedSweep() throws {
         let viewport = CGSize(width: 874, height: 402)
+        var longBoostGroups: [Int] = []
+        var compactProfiles: [String: [Set<[CGFloat]>]] = [:]
         @discardableResult
         func check(_ recipe: MapRecipe, seed: Int, view: CGSize, rules: GameParameters = .init()) throws -> Int {
             var rng = MapRNG(state: UInt64(seed))
-            let context = "\(view) \(recipe.size) \(recipe.players)人 \(recipe.difficulty) seed=\(seed)"
+            let configuration = "\(view) \(recipe.size) \(recipe.players)人 \(recipe.difficulty) seed=\(seed), \(rules)"
+            let started = ProcessInfo.processInfo.systemUptime
             let map: LevelDocument
             do {
                 map = try recipe.generate(viewport: view, parameters: rules, using: &rng)
             } catch {
-                XCTFail("\(context): \(error)")
+                XCTFail("\(configuration) 歷時 \(ProcessInfo.processInfo.systemUptime - started) 秒：\(error.localizedDescription)")
                 throw error
             }
+            let context = "\(configuration) 歷時 \(ProcessInfo.processInfo.systemUptime - started) 秒"
             assertNoSolidOverlap(in: map, context: context)
+            try assertTerrainGeometry(in: map, recipe: recipe, viewport: view, context: context)
+            if recipe.size == .xs && recipe.difficulty != .easy && view == viewport {
+                let key = "\(recipe.players) \(recipe.difficulty)"
+                var profiles = compactProfiles[key, default: [[], []]]
+                for (index, rail) in outerRails(in: map).enumerated() {
+                    profiles[index].insert(rail.map(\.midY))
+                }
+                compactProfiles[key] = profiles
+            }
             let xs = map.objects.filter { $0.kind == .speed }.map(\.position.x).sorted()
             XCTAssertFalse(xs.isEmpty, context)
             var run = 1
@@ -202,9 +329,11 @@ final class GravityRunforgeTests: XCTestCase {
                 } else {
                     // 換軌時向右對齊另一網格，奇數人可能多出不足一格的偏移。
                     XCTAssertGreaterThanOrEqual(b - a, CGFloat((recipe.difficulty.spacing - 1) * 120), context)
+                    if recipe.size != .xs { longBoostGroups.append(run) }
                     run = 1
                 }
             }
+            if recipe.size != .xs { longBoostGroups.append(run) }
             return map.objects.filter { $0.kind == .hazard }.count
         }
         for seed in 49...68 {
@@ -215,12 +344,27 @@ final class GravityRunforgeTests: XCTestCase {
                 }
             }
         }
+        XCTAssertEqual(compactProfiles.count, 8)
+        for (key, profiles) in compactProfiles {
+            XCTAssertTrue(profiles.allSatisfy { $0.count > 1 }, "上下軌都應隨種子改變：\(key)")
+        }
         for size in MapSizeOption.allCases where size != .xs {
             for difficulty in MapRecipe.Difficulty.allCases {
                 let recipe = MapRecipe(name: "長圖回歸", players: 4, size: size, difficulty: difficulty)
                 try check(recipe, seed: 49, view: viewport)
             }
         }
+        for (size, players, seed) in [(MapSizeOption.small, 1, 56), (.medium, 2, 61), (.large, 3, 64),
+                                      (.extraLarge, 1, 56), (.extraLarge, 2, 61), (.extraLarge, 3, 68)] {
+            for difficulty in [MapRecipe.Difficulty.normal, .hard] {
+                let recipe = MapRecipe(name: "交錯長圖回歸", players: players, size: size, difficulty: difficulty)
+                try check(recipe, seed: seed, view: CGSize(width: 667, height: 300))
+            }
+        }
+        let multiTile = longBoostGroups.filter { (2...4).contains($0) }.count
+        XCTAssertGreaterThan(longBoostGroups.count, 500)
+        XCTAssertEqual(Double(multiTile) / Double(longBoostGroups.count), 0.8, accuracy: 0.03,
+                       "\(multiTile)/\(longBoostGroups.count)")
         let custom = GameParameters(playerSpeed: 210, singleWorldSpeed: 205, multiplayerWorldSpeed: 195)
         for (width, players, seed, rules) in [(1366, 2, 49, GameParameters()), (667, 3, 68, custom)] {
             var previous = 0
@@ -285,10 +429,18 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(Set(try store.load().map(\.id)), Set(maps.map(\.id) + [added.id]))
     }
 
-    func testLongGeneratedMap() throws {
-        let recipe = MapRecipe(name: "長距離", players: 4, size: .extraLarge, difficulty: .easy)
-        let map = try recipe.generate(viewport: CGSize(width: 874, height: 402), parameters: .init())
+    func testLongGeneratedMapSeed49NormalFourPlayers() throws {
+        let recipe = MapRecipe(name: "長距離", players: 4, size: .extraLarge, difficulty: .normal)
+        let viewport = CGSize(width: 874, height: 402)
+        let rules = GameParameters()
+        var rng = MapRNG(state: 49)
+        // generate 只有在原分析器已重播兩條主路及其餘起點的路線後才會回傳。
+        let map = try recipe.generate(viewport: viewport, parameters: rules, using: &rng)
         XCTAssertEqual(map.dimensions.width, 46000)
+        for mode in [rules, rules.multiplayerValidation] {
+            XCTAssertEqual(try map.runwayStarts(viewportWidth: viewport.width, parameters: mode, isCancelled: { false }).count, 4)
+        }
+        try assertTerrainGeometry(in: map, recipe: recipe, viewport: viewport, context: "XL / 普通 / 4 人 / seed 49")
     }
 
     @MainActor
