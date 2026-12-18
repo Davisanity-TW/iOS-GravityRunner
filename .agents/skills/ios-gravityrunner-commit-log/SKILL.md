@@ -17,7 +17,7 @@ description: 驗證、提交、推送並回報 iOS Gravity Runner 的開發成�
 
 ## 開始新 backlog 前置檢查
 
-開工先讀 [Notion 優先待辦](https://app.notion.com/p/4344461aa44e80408557fe24e860173b)，自動處理未完成的 H，M 與 L 依 David 指定。開始新 backlog 前，再查上方 Issue／Exception Tracker 中尚未完成項目的優先級與阻塞狀態。
+開工先讀 [Notion 優先處理工作](https://app.notion.com/p/4344461aa44e80408557fe24e860173b) 的「優先待辦」與「地圖編輯模組」兩個資料庫，依狀態優先處理未完成的 H，待驗收由 David 確認。M 與 L 或本輪指定範圍依 David 指示，回報工單附表格名稱及編號。開始新 backlog 前，再查上方 Issue／Exception Tracker 中尚未完成項目的優先級與阻塞狀態。
 
 1. 若存在比目前 backlog 更優先、會阻擋開發或影響玩家體驗的 Issue／Exception，立即暫停原 backlog，優先處理該 Issue／Exception。
 2. 若沒有更高優先級項目，才依 Task Board 的順序開始原定 backlog。
