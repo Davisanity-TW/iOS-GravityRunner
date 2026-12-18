@@ -1281,36 +1281,196 @@ struct MapRecipe: Sendable {
 
 @MainActor
 final class MapGeneration: ObservableObject {
+    struct Success {
+        let requestID: UUID
+        let map: SavedMap
+        let maps: [SavedMap]
+        let players: Int
+        let size: MapSizeOption
+
+        var message: String { "「\(map.name)」已儲存 · \(players)人 · \(size.rawValue)" }
+    }
+
+    // 同步交付錯誤，由仍在前景的編輯器認領；未認領才留給首頁，避免顯示兩次。
+    final class Failure {
+        let requestID: UUID
+        let message: String
+        private(set) var handled = false
+
+        init(requestID: UUID, message: String) {
+            self.requestID = requestID
+            self.message = message
+        }
+
+        func claim() { handled = true }
+    }
+
+    struct EditorHandoff {
+        struct Context: Equatable {
+            let mapID: UUID
+            let name: String
+            let objects: [EditorObject]
+            let size: MapSizeOption
+            let height: CGFloat
+        }
+
+        private(set) var sessionID = UUID()
+        private(set) var revision: UInt64 = 0
+        private var request: (id: UUID, session: UUID, revision: UInt64, context: Context)?
+        private(set) var pending: Success?
+        private(set) var openable: Success?
+        private(set) var toast: Success?
+
+        mutating func contentChanged(from old: Context, to new: Context) {
+            // 只記錄真實內容差異；開啟命名、試玩或分析不算編輯。
+            if old != new { revision &+= 1 }
+        }
+        mutating func leave() {
+            sessionID = UUID()
+            request = nil
+            pending = nil
+            toast = nil
+        }
+        mutating func begin(_ id: UUID, context: Context) {
+            request = (id, sessionID, revision, context)
+            pending = nil
+            openable = nil
+            toast = nil
+        }
+        func owns(_ id: UUID) -> Bool { request?.id == id }
+
+        mutating func receive(_ result: Success) {
+            // 非原工作階段的結果仍可從地圖庫開啟，但不得自動切換。
+            openable = result
+            if owns(result.requestID) { pending = result }
+        }
+
+        // 忙碌只暫緩；恢復安全後重新核對原 session、revision 與內容快照。
+        mutating func resume(context: Context, available: Bool, maps: [SavedMap]) -> Success? {
+            guard let result = pending, let request else { return nil }
+            guard let map = maps.first(where: { $0.id == result.map.id }) else {
+                removed(result.map.id)
+                return nil
+            }
+            guard request.id == result.requestID, request.session == sessionID,
+                  request.revision == revision, request.context == context else {
+                self.request = nil
+                pending = nil
+                return nil
+            }
+            guard available else { return nil }
+            self.request = nil
+            pending = nil
+            openable = nil
+            let latest = Success(requestID: result.requestID, map: map, maps: maps,
+                                 players: result.players, size: result.size)
+            toast = latest
+            return latest
+        }
+
+        mutating func clearToast(_ id: UUID) {
+            if toast?.requestID == id { toast = nil }
+        }
+
+        mutating func hideToast() { toast = nil }
+        mutating func opened(_ id: UUID) {
+            if openable?.map.id == id { openable = nil }
+        }
+        mutating func removed(_ id: UUID) {
+            opened(id)
+            if pending?.map.id == id { pending = nil; request = nil }
+            if toast?.map.id == id { toast = nil }
+        }
+    }
+
     static let shared = MapGeneration()
     static let fullMessage = "已經到達自製地圖儲存上限，請先刪除地圖後才能使用。"
     @Published private(set) var running = false
     @Published var notices: [String] = []
-    let saved = PassthroughSubject<[SavedMap], Never>()
+    let saved = PassthroughSubject<Success, Never>()
+    let failed = PassthroughSubject<Failure, Never>()
+    private let store: LocalMapStore
+    private let produce: @Sendable (MapRecipe, CGSize, GameParameters) throws -> SavedMap
+    private var task: Task<Void, Never>?
 
-    func start(_ recipe: MapRecipe, viewport: CGSize) {
-        guard !running else { return }
+    init(store: LocalMapStore = .shared,
+         produce: @escaping @Sendable (MapRecipe, CGSize, GameParameters) throws -> SavedMap = {
+             try $0.generate(viewport: $1, parameters: $2)
+         }) {
+        self.store = store
+        self.produce = produce
+    }
+
+    // 編輯器與測試共用同一入口：原稿成功落盤後，才建立交付資格並啟動 producer。
+    func startEditor(_ recipe: MapRecipe, viewport: CGSize, context: EditorHandoff.Context,
+                     currentMapID: UUID?, storageReady: Bool,
+                     handoff: inout EditorHandoff,
+                     onPreserved: ([SavedMap]) -> Void = { _ in }) throws -> Bool {
+        guard !running else { return false }
+        let maps = try preserveEditor(context: context, currentMapID: currentMapID, storageReady: storageReady)
+        onPreserved(maps)
+        let id = UUID()
+        handoff.begin(id, context: context)
+        return start(recipe, viewport: viewport, requestID: id)
+    }
+
+    private func preserveEditor(context: EditorHandoff.Context, currentMapID: UUID?,
+                                storageReady: Bool) throws -> [SavedMap] {
+        guard storageReady, context.height >= 80 else {
+            throw LevelError.invalid("目前地圖尚未就緒，已停止生成以保護內容。")
+        }
+        try store.preserveForGeneration(
+            SavedMap(id: context.mapID, name: context.name, objects: context.objects,
+                     mapSize: context.size, canvasHeight: context.height),
+             currentMapID: currentMapID)
+        return try store.load()
+    }
+
+    // 明確開啟新圖也必須先保護最新畫布；失敗時不呼叫 load，不消耗入口或復原歷史。
+    @discardableResult
+    func openGenerated(_ id: UUID, context: EditorHandoff.Context, currentMapID: UUID?,
+                       storageReady: Bool, onPreserved: ([SavedMap]) -> Void,
+                       load: (SavedMap) -> Void) throws -> Bool {
+        guard try store.load().contains(where: { $0.id == id }) else { return false }
+        let maps = try preserveEditor(context: context, currentMapID: currentMapID, storageReady: storageReady)
+        guard let map = maps.first(where: { $0.id == id }) else { return false }
+        onPreserved(maps)
+        load(map)
+        return true
+    }
+
+    @discardableResult
+    func start(_ recipe: MapRecipe, viewport: CGSize, requestID: UUID = UUID()) -> Bool {
+        guard !running else { return false }
         running = true
         let rules = GameParameters.load()
-        Task {
-            defer { running = false }
+        let produce = produce
+        task = Task {
+            defer { running = false; task = nil }
             do {
                 let generation = Task.detached(priority: .utility) {
-                    try recipe.generate(viewport: viewport, parameters: rules)
+                    try produce(recipe, viewport, rules)
                 }
                 let map = try await withTaskCancellationHandler {
                     try await generation.value
                 } onCancel: { generation.cancel() }
                 try Task.checkCancellation()
                 // 生成期間玩家可能修改或刪除地圖。重新讀取後在主執行緒一次完成寫入。
-                let maps = try Self.append(map, to: .shared)
-                saved.send(maps)
+                let maps = try Self.append(map, to: store)
+                saved.send(Success(requestID: requestID, map: map, maps: maps,
+                                   players: recipe.players, size: recipe.size))
                 MapMetadataCache.shared.preload(ratio: viewport.width / viewport.height, savedMaps: maps)
-                notices.append("「\(map.name)」已儲存 · \(recipe.players) 人 · \(recipe.size.rawValue)")
             } catch {
-                notices.append("生成失敗 · " + error.localizedDescription)
+                let failure = Failure(requestID: requestID, message: error is CancellationError || Task.isCancelled
+                                      ? "已取消生成。" : "生成失敗 · " + error.localizedDescription)
+                failed.send(failure)
+                if !failure.handled { notices.append(failure.message) }
             }
         }
+        return true
     }
+
+    func cancel() { task?.cancel() }
 
     static func append(_ map: SavedMap, to store: LocalMapStore) throws -> [SavedMap] {
         let maps = try store.load()
@@ -1325,6 +1485,7 @@ struct MapGeneratorForm: View {
     @Environment(\.dismiss) private var dismiss
     @State var recipe: MapRecipe
     let viewport: CGSize
+    let onGenerate: (MapRecipe) -> Bool
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1354,8 +1515,7 @@ struct MapGeneratorForm: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             Button {
-                MapGeneration.shared.start(recipe, viewport: viewport)
-                dismiss()
+                if onGenerate(recipe) { dismiss() }
             } label: {
                 MainMenuButtonLabel("生成")
             }

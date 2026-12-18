@@ -712,6 +712,9 @@ private struct EditorView: View {
     @ObservedObject private var generation = MapGeneration.shared
     @State private var showGenerator = false
     @State private var showGeneratorLimit = false
+    @State private var generationHandoff = MapGeneration.EditorHandoff()
+    @State private var editorPresent = false
+    @State private var showRenamePrompt = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var objects: [EditorObject] = []
@@ -761,14 +764,23 @@ private struct EditorView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     BackButton {
+                        generationHandoff.leave()
+                        editorPresent = false
                         dismiss()
                     }
 
-                    Text(mapName)
+                    Button {
+                        draftMapName = mapName
+                        showRenamePrompt = true
+                    } label: {
+                        Text(mapName)
                         .font(.headline)
                         .lineLimit(1)
                         .frame(maxWidth: 104, alignment: .leading)
                         .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重新命名地圖：\(mapName)")
 
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
@@ -776,15 +788,17 @@ private struct EditorView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Button {
-                                if savedMaps.count >= LocalMapStore.maxMapCount {
+                                if generation.running {
+                                    generation.cancel()
+                                } else if savedMaps.count >= LocalMapStore.maxMapCount {
                                     showGeneratorLimit = true
                                 } else {
                                     showGenerator = true
                                 }
                             } label: {
-                                EditorToolbarLabel(generation.running ? "生成中" : "自動生成", icon: "wand.and.stars")
+                                EditorToolbarLabel(generation.running ? "取消生成" : "自動生成", icon: "wand.and.stars")
                             }
-                            .disabled(!storageReady || generation.running)
+                            .disabled(!storageReady && !generation.running)
                             Button {
                                 isEraseMode.toggle()
                                 paintKind = nil
@@ -797,8 +811,10 @@ private struct EditorView: View {
                                 recordChangedEdit()
                                 editBaseline = nil
                                 guard let previous = undoStack.popLast() else { return }
+                                let oldContext = generationContext
                                 redoStack.append(objects)
                                 objects = previous
+                                generationHandoff.contentChanged(from: oldContext, to: generationContext)
                                 selectedObjectID = nil
                             } label: {
                                 EditorToolbarLabel("復原", icon: "arrow.uturn.backward")
@@ -808,8 +824,10 @@ private struct EditorView: View {
                                 recordChangedEdit()
                                 editBaseline = nil
                                 guard let next = redoStack.popLast() else { return }
+                                let oldContext = generationContext
                                 undoStack.append(objects)
                                 objects = next
+                                generationHandoff.contentChanged(from: oldContext, to: generationContext)
                                 selectedObjectID = nil
                             } label: {
                                 EditorToolbarLabel("重做", icon: "arrow.uturn.forward")
@@ -1085,8 +1103,19 @@ private struct EditorView: View {
             updateDisplayedStart()
         }
         .onChange(of: mapHeight) { _, _ in updateDisplayedStart() }
-        .onChange(of: mapSizeOption) { _, _ in updateDisplayedStart() }
+        .onChange(of: mapSizeOption) { _, _ in
+            updateDisplayedStart()
+        }
+        .onChange(of: generationContext) { old, new in
+            generationHandoff.contentChanged(from: old, to: new)
+            resumeGeneration()
+        }
+        .onChange(of: generationAvailable) { _, available in
+            if !available { generationHandoff.hideToast() }
+            resumeGeneration()
+        }
         .onAppear {
+            editorPresent = true
             updateDisplayedStart()
             guard !storageReady else { return }
             do {
@@ -1112,7 +1141,15 @@ private struct EditorView: View {
             }
         }
         .fullScreenCover(item: $playtestMap) { map in GameView(level: map) }
-        .onDisappear { analysisTask?.cancel(); analysisTask = nil; startTask?.cancel(); startTask = nil }
+        .onDisappear {
+            analysisTask?.cancel(); analysisTask = nil; startTask?.cancel(); startTask = nil
+            generationHandoff.hideToast()
+            // 參數頁與試玩只是暫時覆蓋；返回首頁才撤銷交付資格，不取消背景生成。
+            if !showGenerator && playtestMap == nil && !showMapLibrary {
+                editorPresent = false
+                generationHandoff.leave()
+            }
+        }
         .alert("可玩性檢查", isPresented: Binding(
             get: { analysisMessage != nil }, set: { if !$0 { analysisMessage = nil } }
         )) {
@@ -1127,10 +1164,58 @@ private struct EditorView: View {
         )) {
             Button("知道了", role: .cancel) { editorError = nil }
         } message: { Text(editorError ?? "") }
-        .onReceive(generation.saved) { maps in savedMaps = maps }
-        .fullScreenCover(isPresented: $showGenerator) {
+        .onReceive(generation.saved) { result in
+            savedMaps = result.maps
+            generationHandoff.receive(result)
+            resumeGeneration()
+        }
+        .onReceive(generation.failed) { failure in
+            guard editorPresent, generationHandoff.owns(failure.requestID) else { return }
+            failure.claim()
+            editorError = failure.message
+        }
+        .fullScreenCover(isPresented: $showGenerator, onDismiss: resumeGeneration) {
             MapGeneratorForm(recipe: MapRecipe(name: "星軌 " + String(UUID().uuidString.prefix(4))),
-                             viewport: gameViewportSize)
+                             viewport: gameViewportSize, onGenerate: startGeneration)
+        }
+        .overlay(alignment: .bottom) {
+            if let result = generationHandoff.toast {
+                Text(result.message)
+                    .font(.caption.bold())
+                    .padding(12)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding(.bottom, 16)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("editor-generation-saved")
+            } else if let result = generationHandoff.openable {
+                // 內容變更後不強迫切換；玩家明確選擇才沿用 loadMap 開啟原 ID。
+                Button("「\(savedMaps.first(where: { $0.id == result.map.id })?.name ?? result.map.name)」已儲存 · 開啟新圖") {
+                    do {
+                        let opened = try generation.openGenerated(
+                            result.map.id, context: generationContext, currentMapID: currentMapID,
+                            storageReady: storageReady, onPreserved: { savedMaps = $0 },
+                            load: { loadMap($0) })
+                        if !opened { generationHandoff.removed(result.map.id) }
+                    } catch { editorError = error.localizedDescription }
+                }
+                    .font(.caption.bold())
+                    .padding(12)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding(.bottom, 16)
+                    .disabled(!generationAvailable)
+                    .accessibilityIdentifier("editor-generation-open")
+            }
+        }
+        .task(id: generationHandoff.toast?.requestID) {
+            guard let id = generationHandoff.toast?.requestID else { return }
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            generationHandoff.clearToast(id)
+        }
+        .alert("重新命名地圖", isPresented: $showRenamePrompt) {
+            TextField("地圖名稱", text: $draftMapName)
+            Button("儲存", action: renameCurrentMap)
+            Button("取消", role: .cancel) {}
         }
         .alert("地圖數量已達上限", isPresented: $showGeneratorLimit) {
             Button("知道了", role: .cancel) {}
@@ -1384,6 +1469,15 @@ private struct EditorView: View {
     }
 
     private func loadMap(_ map: SavedMap, restoringDraft: Bool = false) {
+        let oldContext = generationContext
+        generationHandoff.opened(map.id)
+        analysisTask?.cancel()
+        analysisTask = nil
+        analysisMessage = nil
+        analysisTarget = nil
+        analysisFocus = nil
+        startTask?.cancel()
+        startTask = nil
         objects = map.editorObjects(at: mapHeight)
         zoom = 1
         offset = .zero
@@ -1391,6 +1485,7 @@ private struct EditorView: View {
         if restoringDraft { unnamedMapID = map.id }
         mapName = map.name
         mapSizeOption = map.mapSize
+        generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
         isEraseMode = false
@@ -1408,11 +1503,13 @@ private struct EditorView: View {
     }
 
     private func resetToUntitledMap() {
+        let oldContext = generationContext
         objects = []
         currentMapID = nil
         unnamedMapID = UUID()
         mapName = "未命名地圖"
         mapSizeOption = .small
+        generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
         isEraseMode = false
@@ -1422,16 +1519,69 @@ private struct EditorView: View {
 
     private func deleteMap(_ map: SavedMap) {
         guard persist(savedMaps.filter { $0.id != map.id }) else { return }
+        generationHandoff.removed(map.id)
         if currentMapID == map.id { resetToUntitledMap() }
     }
 
     private func renameMap(_ map: SavedMap, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
         guard let index = savedMaps.firstIndex(where: { $0.id == map.id }) else { return }
         var maps = savedMaps
         maps[index].name = name
         maps[index].updatedAt = Date()
         guard persist(maps) else { return }
         if currentMapID == map.id { mapName = name }
+    }
+
+    private var generationContext: MapGeneration.EditorHandoff.Context {
+        .init(mapID: currentMapID ?? unnamedMapID, name: mapName, objects: objects,
+              size: mapSizeOption, height: mapHeight)
+    }
+
+    private func startGeneration(_ recipe: MapRecipe) -> Bool {
+        do {
+            guard try generation.startEditor(recipe, viewport: gameViewportSize, context: generationContext,
+                                             currentMapID: currentMapID, storageReady: storageReady,
+                                             handoff: &generationHandoff,
+                                             onPreserved: { savedMaps = $0 }) else { return false }
+            recordSavedContents()
+            return true
+        } catch {
+            editorError = error.localizedDescription
+            showGenerator = false
+            return false
+        }
+    }
+
+    private var generationAvailable: Bool {
+        editorPresent && scenePhase == .active && !showGenerator
+            && playtestMap == nil && !showMapLibrary && !showSavePrompt && !showRenamePrompt
+            && !showResetConfirmation && !showLimitAlert && !showGeneratorLimit
+            && editorError == nil && analysisMessage == nil && analysisTask == nil
+    }
+
+    private func resumeGeneration() {
+        guard let result = generationHandoff.resume(context: generationContext,
+                                                    available: generationAvailable, maps: savedMaps) else { return }
+        // 結果已落盤，不再 save；沿用單一入口重設視角、基準與 undo/redo。
+        loadMap(result.map)
+    }
+
+    private func renameCurrentMap() {
+        let name = draftMapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let map = savedMaps.first(where: { $0.id == currentMapID }) {
+            renameMap(map, to: name)
+        } else {
+            do {
+                try LocalMapStore.shared.saveDraft(
+                    SavedMap(id: unnamedMapID, name: name, objects: objects,
+                             mapSize: mapSizeOption, canvasHeight: mapHeight))
+                mapName = name
+                recordSavedContents()
+            } catch { editorError = error.localizedDescription }
+        }
     }
 }
 

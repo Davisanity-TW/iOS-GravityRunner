@@ -1538,3 +1538,597 @@ final class GravityRunforgeTests: XCTestCase {
         return race
     }
 }
+
+import Combine
+
+// #6：使用正式 start → 落盤 → saved/failed 事件與編輯器共用的交付判斷，不另寫判斷副本。
+final class MapGenerationHandoffTests: XCTestCase {
+    private func map(_ name: String = "同名") -> SavedMap {
+        SavedMap(name: name, objects: [], mapSize: .xs, canvasHeight: 402)
+    }
+
+    @MainActor
+    private func context(_ map: SavedMap) -> MapGeneration.EditorHandoff.Context {
+        .init(mapID: map.id, name: map.name, objects: map.objects, size: map.mapSize, height: map.canvasHeight)
+    }
+
+    @MainActor
+    func testPersistedEventUsesExactIDAndIsConsumedOnlyOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map()
+        let generated = map()
+        try store.save([original])
+        let service = MapGeneration(store: store, produce: { _, _, _ in generated })
+        let baseline = context(original)
+        var handoff = MapGeneration.EditorHandoff()
+        let delivered = expectation(description: "實際儲存事件")
+        delivered.assertForOverFulfill = true
+        let subscription = service.saved.sink { result in
+            XCTAssertTrue(handoff.owns(result.requestID))
+            XCTAssertEqual(result.map.id, generated.id)
+            XCTAssertNotEqual(result.map.id, original.id)
+            XCTAssertEqual(result.players, 4)
+            XCTAssertEqual(result.size, .xs)
+            XCTAssertEqual(result.message, "「同名」已儲存 · 4人 · XS")
+            XCTAssertEqual(Set(result.maps.map(\.id)), Set([original.id, generated.id]))
+            // 事件只能在真正寫入後送出。
+            XCTAssertEqual(Set((try? store.load())?.map(\.id) ?? []), Set([original.id, generated.id]))
+            handoff.receive(result)
+            XCTAssertEqual(handoff.resume(context: baseline, available: true, maps: result.maps)?.map.id, generated.id)
+            XCTAssertNil(handoff.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertEqual(handoff.toast?.requestID, result.requestID)
+            XCTAssertNil(handoff.openable)
+            handoff.clearToast(UUID())
+            XCTAssertNotNil(handoff.toast)
+            handoff.clearToast(result.requestID)
+            XCTAssertNil(handoff.toast)
+            delivered.fulfill()
+        }
+        defer { subscription.cancel() }
+        XCTAssertTrue(try service.startEditor(MapRecipe(name: "同名", players: 4, size: .xs),
+                                             viewport: CGSize(width: 874, height: 402), context: baseline,
+                                             currentMapID: original.id, storageReady: true, handoff: &handoff))
+        XCTAssertFalse(service.start(MapRecipe(name: "重複"), viewport: .zero))
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertTrue(service.notices.isEmpty)
+        XCTAssertEqual(try store.load().count, 2)
+        // 模擬交付後沿用原 ID 自動存檔，不得再 append 第二份生成圖。
+        try store.preserveForGeneration(generated, currentMapID: generated.id)
+        XCTAssertEqual(try store.load().filter { $0.id == generated.id }.count, 1)
+    }
+
+    @MainActor
+    func testBusyResumesButRealContextRevisionAndSessionChangesDoNotSwitch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("原圖")
+        let generated = map("新圖")
+        try store.save([original])
+        let baseline = context(original)
+        let request = UUID()
+        var pristine = MapGeneration.EditorHandoff()
+        pristine.begin(request, context: baseline)
+        // 真實內容快照變更後再改回；不以多次呼叫 changed() 冒充不同 UI 操作。
+        var modified = original
+        modified.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+        let modifiedContext = context(modified)
+        var edited = pristine
+        edited.contentChanged(from: baseline, to: modifiedContext)
+        edited.contentChanged(from: modifiedContext, to: baseline)
+        XCTAssertEqual(edited.revision, 2)
+        var departed = pristine
+        departed.leave()
+        var newSession = MapGeneration.EditorHandoff()
+        newSession.begin(UUID(), context: baseline)
+        var busy = pristine
+        var changedWhileBusy = pristine
+        var leftWhileBusy = pristine
+        var deletedWhileBusy = pristine
+        var snapshotMismatch = pristine
+        var changedMap = original
+        changedMap.name = "尚未送達 onChange 的改名"
+        let changedContext = context(changedMap)
+        let service = MapGeneration(store: store, produce: { _, _, _ in generated })
+        let delivered = expectation(description: "受保護的結果仍落盤並列入清單")
+        let subscription = service.saved.sink { result in
+            edited.receive(result)
+            XCTAssertNil(edited.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertNil(edited.pending)
+            XCTAssertEqual(edited.openable?.map.id, generated.id)
+            XCTAssertNil(edited.toast)
+            departed.receive(result)
+            XCTAssertNil(departed.resume(context: baseline, available: true, maps: result.maps))
+            newSession.receive(result)
+            XCTAssertNil(newSession.resume(context: baseline, available: true, maps: result.maps))
+            busy.receive(result)
+            busy.contentChanged(from: baseline, to: baseline)
+            XCTAssertEqual(busy.revision, 0)
+            XCTAssertNil(busy.resume(context: baseline, available: false, maps: result.maps))
+            XCTAssertTrue(busy.owns(request))
+            XCTAssertEqual(busy.pending?.map.id, generated.id)
+            XCTAssertNil(busy.toast)
+            XCTAssertEqual(busy.resume(context: baseline, available: true, maps: result.maps)?.map.id, generated.id)
+            XCTAssertEqual(busy.toast?.map.id, generated.id)
+            busy.hideToast()
+            XCTAssertNil(busy.toast)
+            changedWhileBusy.receive(result)
+            XCTAssertNil(changedWhileBusy.resume(context: baseline, available: false, maps: result.maps))
+            changedWhileBusy.contentChanged(from: baseline, to: modifiedContext)
+            XCTAssertNil(changedWhileBusy.resume(context: modifiedContext, available: true, maps: result.maps))
+            XCTAssertEqual(changedWhileBusy.openable?.map.id, generated.id)
+            leftWhileBusy.receive(result)
+            XCTAssertNil(leftWhileBusy.resume(context: baseline, available: false, maps: result.maps))
+            leftWhileBusy.leave()
+            XCTAssertNil(leftWhileBusy.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertNil(leftWhileBusy.pending)
+            XCTAssertNil(leftWhileBusy.toast)
+            deletedWhileBusy.receive(result)
+            XCTAssertNil(deletedWhileBusy.resume(context: baseline, available: false, maps: result.maps))
+            deletedWhileBusy.removed(generated.id)
+            XCTAssertNil(deletedWhileBusy.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertNil(deletedWhileBusy.openable)
+            snapshotMismatch.receive(result)
+            XCTAssertNil(snapshotMismatch.resume(context: changedContext, available: true, maps: result.maps))
+            XCTAssertNil(snapshotMismatch.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertEqual(snapshotMismatch.openable?.map.id, generated.id)
+            snapshotMismatch.opened(generated.id)
+            XCTAssertNil(snapshotMismatch.openable)
+            XCTAssertEqual(Set(result.maps.map(\.id)), Set([original.id, generated.id]))
+            delivered.fulfill()
+        }
+        defer { subscription.cancel() }
+        service.start(MapRecipe(name: generated.name, size: .xs),
+                      viewport: CGSize(width: 874, height: 402), requestID: request)
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertEqual(try store.load().count, 2)
+        XCTAssertTrue(service.notices.isEmpty)
+    }
+
+    @MainActor
+    func testQuotaFailureIsDeliveredOnceWithoutSuccessOrDuplicateHomeNotice() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let originals = (0..<LocalMapStore.maxMapCount).map { map("原圖 \($0)") }
+        try store.save(Array(originals.dropLast()))
+        let generated = map()
+        let service = MapGeneration(store: store, produce: { _, _, _ in generated })
+        let request = UUID()
+        let failed = expectation(description: "前景只認領一次失敗")
+        failed.assertForOverFulfill = true
+        let success = service.saved.sink { _ in XCTFail("quota 失敗不得送成功") }
+        let failure = service.failed.sink { event in
+            XCTAssertEqual(event.requestID, request)
+            XCTAssertTrue(event.message.contains(MapGeneration.fullMessage))
+            event.claim()
+            failed.fulfill()
+        }
+        defer { success.cancel(); failure.cancel() }
+        service.start(MapRecipe(name: "失敗"), viewport: CGSize(width: 874, height: 402), requestID: request)
+        // start 之後、生成完成之前達上限，必須在真正 append 時再次檢查。
+        try store.save(originals)
+        await fulfillment(of: [failed], timeout: 5)
+        XCTAssertTrue(service.notices.isEmpty)
+        XCTAssertEqual(Set(try store.load().map(\.id)), Set(originals.map(\.id)))
+    }
+
+    @MainActor
+    func testUnclaimedErrorKeepsHomeNotification() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let service = MapGeneration(store: store, produce: { _, _, _ in
+            throw LevelError.invalid("測試生成失敗")
+        })
+        let failed = expectation(description: "首頁備援錯誤")
+        let success = service.saved.sink { _ in XCTFail("錯誤不得寫入成功") }
+        let failure = service.failed.sink { _ in failed.fulfill() }
+        defer { success.cancel(); failure.cancel() }
+        service.start(MapRecipe(name: "錯誤"), viewport: CGSize(width: 874, height: 402))
+        await fulfillment(of: [failed], timeout: 5)
+        XCTAssertEqual(service.notices.count, 1)
+        XCTAssertTrue(service.notices.first?.contains("測試生成失敗") == true)
+        XCTAssertTrue(try store.load().isEmpty)
+    }
+
+    // producer 已開始且最後會成功回傳；只由測試控制放行，不靠 sleep 或 producer 丟錯。
+    private final class ProducerGate: @unchecked Sendable {
+        private let release = DispatchSemaphore(value: 0)
+        func wait() { release.wait() }
+        func finish() { release.signal() }
+    }
+
+    @MainActor
+    func testCancelRunningSuccessfulProducerNeverWrites() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("原圖")
+        let generated = map("不得寫入")
+        try store.save([original])
+        let gate = ProducerGate()
+        let entered = expectation(description: "producer 確實執行中")
+        let returned = expectation(description: "producer 成功回傳")
+        let service = MapGeneration(store: store, produce: { _, _, _ in
+            entered.fulfill()
+            gate.wait()
+            returned.fulfill()
+            return generated
+        })
+        defer { gate.finish() }
+        let failed = expectation(description: "取消回饋")
+        let success = service.saved.sink { _ in XCTFail("取消後成功回傳仍不得落盤") }
+        let failure = service.failed.sink { event in
+            XCTAssertEqual(event.message, "已取消生成。")
+            failed.fulfill()
+        }
+        defer { success.cancel(); failure.cancel() }
+        service.start(MapRecipe(name: generated.name), viewport: CGSize(width: 874, height: 402))
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertTrue(service.running)
+        service.cancel()
+        gate.finish()
+        await fulfillment(of: [returned, failed], timeout: 5)
+        XCTAssertFalse(service.running)
+        XCTAssertEqual(try store.load().map(\.id), [original.id])
+        XCTAssertEqual(service.notices, ["已取消生成。"])
+    }
+
+    @MainActor
+    func testLeavingEditorDoesNotCancelBackgroundPersistenceOrShowSuccessToast() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("草稿")
+        let generated = map("背景完成")
+        let gate = ProducerGate()
+        defer { gate.finish() }
+        let entered = expectation(description: "背景生成開始")
+        let service = MapGeneration(store: store, produce: { _, _, _ in
+            entered.fulfill()
+            gate.wait()
+            return generated
+        })
+        var handoff = MapGeneration.EditorHandoff()
+        let baseline = context(original)
+        let delivered = expectation(description: "離開後仍落盤")
+        let success = service.saved.sink { result in
+            handoff.receive(result)
+            XCTAssertNil(handoff.resume(context: baseline, available: true, maps: result.maps))
+            XCTAssertNil(handoff.toast)
+            XCTAssertEqual(handoff.openable?.map.id, generated.id)
+            delivered.fulfill()
+        }
+        let failure = service.failed.sink { _ in XCTFail("離開編輯器不是取消") }
+        defer { success.cancel(); failure.cancel() }
+        XCTAssertTrue(try service.startEditor(MapRecipe(name: generated.name),
+                                             viewport: CGSize(width: 874, height: 402), context: baseline,
+                                             currentMapID: nil, storageReady: true, handoff: &handoff))
+        await fulfillment(of: [entered], timeout: 5)
+        handoff.leave()
+        XCTAssertTrue(service.running)
+        gate.finish()
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertEqual(try store.load().map(\.id), [generated.id])
+        XCTAssertEqual(try store.loadDraft()?.id, original.id)
+        XCTAssertTrue(service.notices.isEmpty)
+    }
+
+    @MainActor
+    func testEditorStartPreservesDraftAndSavedContentsBeforeProducing() async throws {
+        for isDraft in [true, false] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = LocalMapStore(directory: directory)
+            var original = map("原稿")
+            let other = map("其他圖")
+            try store.save(isDraft ? [other] : [original, other])
+            original.name = "編輯後名稱"
+            original.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+            let baseline = context(original)
+            let generated = map("生成圖")
+            let gate = ProducerGate()
+            defer { gate.finish() }
+            let service = MapGeneration(store: store, produce: { _, _, _ in
+                gate.wait()
+                return generated
+            })
+            var handoff = MapGeneration.EditorHandoff()
+            let delivered = expectation(description: isDraft ? "草稿保護後交付" : "存檔保護後交付")
+            let subscription = service.saved.sink { result in
+                handoff.receive(result)
+                XCTAssertEqual(handoff.resume(context: baseline, available: true, maps: result.maps)?.map.id, generated.id)
+                delivered.fulfill()
+            }
+            defer { subscription.cancel() }
+            XCTAssertTrue(try service.startEditor(MapRecipe(name: generated.name),
+                                                 viewport: CGSize(width: 874, height: 402), context: baseline,
+                                                 currentMapID: isDraft ? nil : original.id,
+                                                 storageReady: true, handoff: &handoff))
+            // 尚未放行 producer 時即確認原稿已真正持久化。
+            let preserved: SavedMap?
+            if isDraft { preserved = try store.loadDraft() }
+            else { preserved = try store.load().first { $0.id == original.id } }
+            XCTAssertEqual(preserved?.name, original.name)
+            XCTAssertEqual(preserved?.objects, original.objects)
+            XCTAssertEqual(try store.load().filter { $0.id == original.id }.count, isDraft ? 0 : 1)
+            gate.finish()
+            await fulfillment(of: [delivered], timeout: 5)
+            XCTAssertEqual(try store.load().count, isDraft ? 2 : 3)
+            XCTAssertEqual(try store.load().filter { $0.id == generated.id }.count, 1)
+        }
+    }
+
+    @MainActor
+    func testPreservationFailureDoesNotStartProducerOrHandoff() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        try Data("blocked".utf8).write(to: path)
+        let original = map("原稿")
+        let baseline = context(original)
+        let service = MapGeneration(store: LocalMapStore(directory: path), produce: { _, _, _ in
+            XCTFail("保護原稿失敗不得啟動 producer")
+            return original
+        })
+        var handoff = MapGeneration.EditorHandoff()
+        for currentID in [nil, Optional(original.id)] {
+            XCTAssertThrowsError(try service.startEditor(MapRecipe(name: "不應生成"), viewport: .zero,
+                                                        context: baseline, currentMapID: currentID,
+                                                        storageReady: true, handoff: &handoff))
+            XCTAssertFalse(service.running)
+            XCTAssertNil(handoff.pending)
+            XCTAssertNil(handoff.toast)
+        }
+        XCTAssertEqual(try Data(contentsOf: path), Data("blocked".utf8))
+    }
+
+    @MainActor
+    func testExistingMapPreservationWriteFailureDoesNotStart() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("原圖")
+        try store.save([original])
+        // 主檔可讀，但備份位置被目錄佔住，確實走到既有存檔的寫入保護失敗。
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent("maps.backup-1.json"), withIntermediateDirectories: true)
+        var modified = original
+        modified.name = "尚未成功儲存"
+        let service = MapGeneration(store: store, produce: { _, _, _ in
+            XCTFail("既有地圖保存失敗不得啟動 producer")
+            return original
+        })
+        var handoff = MapGeneration.EditorHandoff()
+        XCTAssertThrowsError(try service.startEditor(MapRecipe(name: "不應生成"), viewport: .zero,
+                                                    context: context(modified), currentMapID: original.id,
+                                                    storageReady: true, handoff: &handoff))
+        XCTAssertFalse(service.running)
+        XCTAssertNil(handoff.pending)
+        XCTAssertNil(handoff.openable)
+        XCTAssertEqual(try store.load().first?.name, original.name)
+    }
+
+    @MainActor
+    func testWriteFailureNeverPublishesSuccess() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        // 以一般檔案阻擋建立存檔目錄，實際走 LocalMapStore 寫入失敗路徑。
+        try Data("blocked".utf8).write(to: path)
+        let store = LocalMapStore(directory: path)
+        let generated = map()
+        let service = MapGeneration(store: store, produce: { _, _, _ in generated })
+        let failed = expectation(description: "寫入錯誤")
+        failed.assertForOverFulfill = true
+        let success = service.saved.sink { _ in XCTFail("寫入失敗不可交付地圖") }
+        let failure = service.failed.sink { event in
+            XCTAssertTrue(event.message.hasPrefix("生成失敗 · "))
+            failed.fulfill()
+        }
+        defer { success.cancel(); failure.cancel() }
+        service.start(MapRecipe(name: "無法落盤"), viewport: CGSize(width: 874, height: 402))
+        await fulfillment(of: [failed], timeout: 5)
+        XCTAssertEqual(service.notices.count, 1)
+        XCTAssertEqual(try Data(contentsOf: path), Data("blocked".utf8))
+    }
+
+    @MainActor
+    func testEditorStartRefreshesListBeforeRenameWhileGenerating() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("原稿")
+        try store.save([original])
+        var savedMaps = try store.load()
+        let other = map("清單快照之後新增")
+        try store.save([original, other])
+        var edited = original
+        edited.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+        let generated = map("生成圖")
+        let gate = ProducerGate()
+        defer { gate.finish() }
+        let service = MapGeneration(store: store, produce: { _, _, _ in
+            gate.wait()
+            return generated
+        })
+        var handoff = MapGeneration.EditorHandoff()
+        let delivered = expectation(description: "原稿改名後生成仍完成")
+        let subscription = service.saved.sink { result in
+            XCTAssertEqual(result.maps.first { $0.id == original.id }?.objects, edited.objects)
+            XCTAssertEqual(result.maps.first { $0.id == original.id }?.name, "生成中改名")
+            delivered.fulfill()
+        }
+        defer { subscription.cancel() }
+        XCTAssertTrue(try service.startEditor(
+            MapRecipe(name: generated.name), viewport: CGSize(width: 874, height: 402),
+            context: context(edited), currentMapID: original.id, storageReady: true,
+            handoff: &handoff, onPreserved: { savedMaps = $0 }))
+        XCTAssertTrue(service.running)
+        XCTAssertEqual(Set(savedMaps.map(\.id)), Set([original.id, other.id]))
+        XCTAssertEqual(savedMaps.first { $0.id == original.id }?.objects, edited.objects)
+        // 與正式 renameMap 一樣從編輯器清單改名並寫回整份，不另讀磁碟補救舊快照。
+        let index = try XCTUnwrap(savedMaps.firstIndex { $0.id == original.id })
+        savedMaps[index].name = "生成中改名"
+        savedMaps[index].updatedAt = Date()
+        try store.save(savedMaps)
+        XCTAssertEqual(try store.load().first { $0.id == original.id }?.objects, edited.objects)
+        gate.finish()
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertTrue(service.notices.isEmpty)
+    }
+
+    @MainActor
+    func testExplicitOpenPreservesLatestSavedMapOrDraftBeforeLoading() throws {
+        for isDraft in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = LocalMapStore(directory: directory)
+            let original = map("目前畫布")
+            let generated = map("新圖")
+            try store.save(isDraft ? [generated] : [original, generated])
+            var savedMaps = try store.load()
+            var canvas = original
+            canvas.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+            let edited = canvas
+            var undo = [original.objects]
+            var redo = [generated.objects]
+            var handoff = MapGeneration.EditorHandoff()
+            let request = UUID()
+            handoff.begin(request, context: context(original))
+            handoff.contentChanged(from: context(original), to: context(canvas))
+            handoff.receive(.init(requestID: request, map: generated, maps: savedMaps, players: 2, size: .xs))
+            XCTAssertNil(handoff.resume(context: context(canvas), available: true, maps: savedMaps))
+            XCTAssertNotNil(handoff.openable)
+            let service = MapGeneration(store: store)
+            var loads = 0
+            XCTAssertTrue(try service.openGenerated(
+                generated.id, context: context(canvas), currentMapID: isDraft ? nil : original.id,
+                storageReady: true, onPreserved: { savedMaps = $0 }, load: { loaded in
+                    // 共用正式入口必須先完成寫入及清單同步，才允許 loadMap 清畫布／歷史。
+                    let preserved: SavedMap?
+                    if isDraft { preserved = try? store.loadDraft() }
+                    else { preserved = try? store.load().first { $0.id == original.id } }
+                    XCTAssertEqual(preserved?.objects, edited.objects)
+                    if !isDraft {
+                        XCTAssertEqual(savedMaps.first { $0.id == original.id }?.objects, edited.objects)
+                    }
+                    XCTAssertEqual(loaded.id, generated.id)
+                    handoff.opened(loaded.id)
+                    canvas = loaded
+                    undo.removeAll()
+                    redo.removeAll()
+                    loads += 1
+                }))
+            XCTAssertEqual(loads, 1)
+            XCTAssertEqual(canvas.id, generated.id)
+            XCTAssertTrue(undo.isEmpty)
+            XCTAssertTrue(redo.isEmpty)
+            XCTAssertNil(handoff.openable)
+            XCTAssertEqual(try store.load().count, isDraft ? 1 : 2)
+        }
+    }
+
+    @MainActor
+    func testExplicitOpenWriteFailureRetainsCanvasEntryAndUndoForSavedMapAndDraft() throws {
+        for isDraft in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = LocalMapStore(directory: directory)
+            let original = map("目前畫布")
+            let generated = map("新圖")
+            try store.save(isDraft ? [generated] : [original, generated])
+            var savedMaps = try store.load()
+            var canvas = original
+            canvas.objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+            let edited = canvas
+            var undo = [original.objects]
+            var redo = [generated.objects]
+            let originalUndo = undo
+            let originalRedo = redo
+            var handoff = MapGeneration.EditorHandoff()
+            let request = UUID()
+            handoff.begin(request, context: context(original))
+            handoff.contentChanged(from: context(original), to: context(canvas))
+            handoff.receive(.init(requestID: request, map: generated, maps: savedMaps, players: 2, size: .xs))
+            XCTAssertNil(handoff.resume(context: context(canvas), available: true, maps: savedMaps))
+            // 清單仍可讀；僅阻擋原稿／草稿寫入，不能只測 storageReady 的提前返回。
+            let blocker = directory.appendingPathComponent(isDraft ? "draft.json" : "maps.backup-1.json")
+            try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+            let service = MapGeneration(store: store)
+            var synchronized = false
+            var loads = 0
+            XCTAssertThrowsError(try service.openGenerated(
+                generated.id, context: context(canvas), currentMapID: isDraft ? nil : original.id,
+                storageReady: true, onPreserved: { savedMaps = $0; synchronized = true },
+                load: { loaded in
+                    loads += 1
+                    canvas = loaded
+                    handoff.opened(loaded.id)
+                    undo.removeAll()
+                    redo.removeAll()
+                }))
+            XCTAssertFalse(synchronized)
+            XCTAssertEqual(loads, 0)
+            XCTAssertEqual(canvas.id, edited.id)
+            XCTAssertEqual(canvas.objects, edited.objects)
+            XCTAssertEqual(undo, originalUndo)
+            XCTAssertEqual(redo, originalRedo)
+            XCTAssertEqual(handoff.openable?.map.id, generated.id)
+            XCTAssertNil(handoff.toast)
+            XCTAssertEqual(try store.load().first { $0.id == original.id }?.objects, isDraft ? nil : original.objects)
+        }
+    }
+
+    @MainActor
+    func testPendingResumeResolvesLatestIDAndNameOrRevokesDeletedResult() throws {
+        for deleted in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = LocalMapStore(directory: directory)
+            let original = map("原圖")
+            let generated = map("舊名稱")
+            let sameName = map("新版名稱")
+            try store.save([original, sameName])
+            let maps = try MapGeneration.append(generated, to: store)
+            let request = UUID()
+            let baseline = context(original)
+            var handoff = MapGeneration.EditorHandoff()
+            handoff.begin(request, context: baseline)
+            handoff.receive(.init(requestID: request, map: generated, maps: maps, players: 4, size: .xs))
+            XCTAssertNil(handoff.resume(context: baseline, available: false, maps: maps))
+            XCTAssertEqual(handoff.pending?.map.name, "舊名稱")
+            var latestMaps = try store.load()
+            let index = try XCTUnwrap(latestMaps.firstIndex { $0.id == generated.id })
+            if deleted {
+                latestMaps.remove(at: index)
+            } else {
+                latestMaps[index].name = "新版名稱"
+                latestMaps[index].objects.append(EditorObject(kind: .platform, position: CGPoint(x: 200, y: 200)))
+                latestMaps[index].updatedAt = Date()
+            }
+            try store.save(latestMaps)
+            latestMaps = try store.load()
+            // 不先呼叫 removed，也不能信任 pending.map 或 pending.maps 的舊快照。
+            let result = handoff.resume(context: baseline, available: true, maps: latestMaps)
+            if deleted {
+                XCTAssertNil(result)
+                XCTAssertNil(handoff.toast)
+                XCTAssertNil(handoff.openable)
+            } else {
+                XCTAssertEqual(result?.map.id, generated.id)
+                XCTAssertNotEqual(result?.map.id, sameName.id)
+                XCTAssertEqual(result?.map.name, "新版名稱")
+                XCTAssertEqual(result?.map.objects, latestMaps.first { $0.id == generated.id }?.objects)
+                XCTAssertEqual(handoff.toast?.message, "「新版名稱」已儲存 · 4人 · XS")
+                // 交付後再存檔仍沿用最新版名稱，而非把 pending 舊名寫回。
+                try store.preserveForGeneration(try XCTUnwrap(result?.map), currentMapID: generated.id)
+                XCTAssertEqual(try store.load().first { $0.id == generated.id }?.name, "新版名稱")
+            }
+            XCTAssertNil(handoff.pending)
+            XCTAssertFalse(handoff.owns(request))
+            XCTAssertNil(handoff.resume(context: baseline, available: true, maps: latestMaps))
+        }
+    }
+}

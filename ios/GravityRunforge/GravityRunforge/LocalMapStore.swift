@@ -102,6 +102,21 @@ final class LocalMapStore {
         try JSONEncoder().encode(map).write(to: draft, options: .atomic)
     }
 
+    func preserveForGeneration(_ map: SavedMap, currentMapID: UUID?) throws {
+        guard let currentMapID else {
+            try saveDraft(map)
+            return
+        }
+        // 以最新清單更新原 ID，不覆蓋背景生成的新圖，也不重複新增原圖。
+        var maps = try load()
+        guard map.id == currentMapID,
+              let index = maps.firstIndex(where: { $0.id == currentMapID }) else {
+            throw LevelError.invalid("原地圖已不存在，已停止生成以保護目前內容。")
+        }
+        maps[index] = map
+        try save(maps)
+    }
+
     func removeDraft(for id: UUID) throws {
         guard try loadDraft()?.id == id else { return }
         try FileManager.default.removeItem(at: draft)
