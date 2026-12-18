@@ -2,6 +2,43 @@ import XCTest
 @testable import GravityRunforge
 
 final class GravityRunforgeTests: XCTestCase {
+    @MainActor
+    func testMapMetadataTracksSavedRevisionsAndRules() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        var map = makeLevel()
+        try store.save([map])
+        let cache = MapMetadataCache(store: store)
+        let rules = GameParameters.load()
+        let ratio: CGFloat = 2
+        cache.preload(ratio: ratio)
+        XCTAssertTrue(cache.catalog.maps.contains { $0.id == map.id })
+        let first = await cache.metadata(for: map, ratio: ratio, bundled: false, parameters: rules)
+        let again = await cache.metadata(for: map, ratio: ratio, bundled: false, parameters: rules)
+        XCTAssertTrue(first === again)
+        var faster = rules
+        faster.playerSpeed += 1
+        let adjusted = await cache.metadata(for: map, ratio: ratio, bundled: false, parameters: faster)
+        XCTAssertFalse(first === adjusted)
+        let wider = await cache.metadata(for: map, ratio: 2.5, bundled: false, parameters: rules)
+        XCTAssertFalse(first === wider)
+
+        map.updatedAt.addTimeInterval(1)
+        map.name = "Updated"
+        map.objects = []
+        try store.save([map])
+        cache.preload(ratio: ratio, savedMaps: [map])
+        XCTAssertEqual(cache.catalog.maps.first { $0.id == map.id }?.name, "Updated")
+        let edited = await cache.metadata(for: map, ratio: ratio, bundled: false, parameters: rules)
+        XCTAssertFalse(first === edited)
+        XCTAssertEqual(edited.capacity, 0)
+        try store.save([])
+        cache.preload(ratio: ratio, savedMaps: [])
+        XCTAssertFalse(cache.catalog.maps.contains { $0.id == map.id })
+        cache.warmup?.cancel()
+    }
+
     func testCustomGameParametersReachSimulationAndPersist() throws {
         let suite = "game-parameters-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

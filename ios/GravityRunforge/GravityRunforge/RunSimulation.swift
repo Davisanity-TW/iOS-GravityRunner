@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-struct GameParameters: Codable, Equatable, Sendable {
+struct GameParameters: Codable, Hashable, Sendable {
     static let storageKey = "runner.gameParameters.v1"
     static let speedRange = 120...300
     static let boostRange = 0...120

@@ -132,6 +132,10 @@ private struct StartScreenView: View {
                 .position(x: menuCenterX, y: menuTop + menuHeight / 2)
             }
             .clipped()
+            .task(id: screen) {
+                guard screen.height > 0 else { return }
+                MapMetadataCache.shared.preload(ratio: screen.width / screen.height)
+            }
         }
         .ignoresSafeArea()
     }
@@ -1167,6 +1171,8 @@ private struct EditorView: View {
         do {
             try LocalMapStore.shared.save(maps)
             savedMaps = maps
+            let ratio = gameViewportSize.height > 0 ? gameViewportSize.width / gameViewportSize.height : 0
+            MapMetadataCache.shared.preload(ratio: ratio, savedMaps: maps)
             return true
         } catch { editorError = error.localizedDescription; return false }
     }
@@ -1539,30 +1545,12 @@ private struct MapLibraryView: View {
         guard viewportRatio.isFinite, viewportRatio > 0 else { return }
 
         let parameters = GameParameters.load()
-        // 逐張在背景驗證，關閉清單或地圖版本變動時取消舊結果。
         for map in maps {
             guard !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .utility) {
-                let width = viewportRatio * map.canvasHeight
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil, parameters: parameters)
-                switch report.verdict {
-                case .unplayable: return "無法遊玩"
-                case .inconclusive: return "尚未確認遊玩人數"
-                case .playable:
-                    guard let runway = try? map.runwayStarts(viewportWidth: width, parameters: parameters, isCancelled: { Task.isCancelled })
-                    else { return "尚未確認遊玩人數" }
-                    let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
-                                                                     viewportWidth: width, report: report, parameters: parameters)
-                    return LevelDocument.playerCapacityLabel(LevelDocument.supportedStarts(from: verified).count)
-                }
-            }
-            let label = await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
+            let item = await MapMetadataCache.shared.metadata(for: map, ratio: viewportRatio,
+                                                             bundled: false, parameters: parameters)
             guard !Task.isCancelled else { return }
-            capacityLabels[map.id] = label
+            capacityLabels[map.id] = item.label
         }
     }
 }

@@ -162,33 +162,18 @@ struct PracticeView: View {
 
         let requestID = UUID()
         scanID = requestID
-        let (candidates, bundledMapID, notice) = LocalMapStore.shared.playCandidates()
+        let (candidates, bundledMapID, notice) = MapMetadataCache.shared.catalog
         storageError = notice
 
         for map in candidates {
             guard scanID == requestID, !Task.isCancelled else { return }
             guard !checkedMapIDs.contains(map.id) else { continue }
 
-            let worker = Task.detached(priority: .utility) {
-                let viewportWidth = viewportRatio * map.canvasHeight
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewportWidth,
-                                                                bundledMapID: bundledMapID, parameters: parameters)
-                var sections: [RunSimulation.PracticeSection]?
-                if report.verdict == .playable {
-                    sections = practiceSections(for: map, viewportWidth: viewportWidth, report: report)
-                }
-                let runway = sections == nil ? [] :
-                    (try? map.runwayStarts(viewportWidth: viewportWidth, parameters: parameters, isCancelled: { Task.isCancelled })) ?? []
-                let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
-                                                                 report: report, parameters: parameters)
-                let capacity = sections == nil ? nil : LevelDocument.supportedStarts(from: starts).count
-                return (report.verdict, sections, capacity)
-            }
-            let (verdict, sections, capacity) = await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
+            let item = await MapMetadataCache.shared.metadata(for: map, ratio: viewportRatio,
+                bundled: map.id == bundledMapID, parameters: parameters)
+            let verdict = item.report.verdict
+            let sections = await MapMetadataCache.shared.sections(for: item)
+            let capacity = item.capacity
             guard scanID == requestID, !Task.isCancelled else { return }
 
             checkedMapIDs.insert(map.id)
@@ -201,20 +186,6 @@ struct PracticeView: View {
             }
         }
         scanComplete = true
-    }
-    nonisolated private func practiceSections(for map: LevelDocument, viewportWidth: CGFloat,
-                                              report: PlayabilityAnalyzer.Report) -> [RunSimulation.PracticeSection]? {
-        func replay(_ witnesses: [PlayabilityAnalyzer.Witness]) -> [RunSimulation.PracticeSection]? {
-            RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
-                witnesses: witnesses.map { ($0.flipTicks, $0.finishTick) }, parameters: parameters, isCancelled: { Task.isCancelled })
-        }
-        if let sections = replay(report.witnesses) { return sections }
-        guard !Task.isCancelled else { return nil }
-        // 練習模式沒有遊戲世界的追速限制，翻轉時間可能不同。
-        let practice = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
-                limits: .forMap(map, compact: true), startingWitnesses: report.witnesses, isPractice: true,
-                parameters: parameters)
-        return practice.verdict == .playable ? replay(practice.witnesses) : nil
     }
 
 }
@@ -503,7 +474,7 @@ struct RunMapPicker: View {
         checkedRatio = viewportRatio
         entries = []
         finished = false
-        let (maps, bundledMapID, storageNotice) = LocalMapStore.shared.playCandidates()
+        let (maps, bundledMapID, storageNotice) = MapMetadataCache.shared.catalog
         notice = storageNotice
         let count = playerCount
         let roster = participants
@@ -512,29 +483,21 @@ struct RunMapPicker: View {
             && validation.playerSpeed != validation.computerSpeed
 
         for map in maps {
-            let worker = Task.detached(priority: .userInitiated) { () -> [StartConfiguration] in
-                let width = viewportRatio * map.canvasHeight
-                guard let runway = try? map.runwayStarts(viewportWidth: width, parameters: validation, isCancelled: { Task.isCancelled }),
-                      LevelDocument.supportedStarts(from: runway).count >= (needsComputerValidation ? 1 : count)
-                else { return [] }
-                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: bundledMapID, parameters: validation)
-                let verified = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway,
-                                                                  viewportWidth: width, report: report, parameters: validation)
-                guard let roster, needsComputerValidation else {
-                    return LevelDocument.randomStarts(from: verified, playerCount: count)
-                }
-                guard !verified.isEmpty, !Task.isCancelled else { return [] }
+            guard !Task.isCancelled else { return }
+            let cache = MapMetadataCache.shared
+            let human = await cache.metadata(for: map, ratio: viewportRatio,
+                                             bundled: map.id == bundledMapID, parameters: validation)
+            let starts: [StartConfiguration]
+            if let roster, needsComputerValidation, !human.starts.isEmpty {
                 var computerRules = validation
                 computerRules.playerSpeed = validation.computerSpeed
-                guard let computerRunway = try? map.runwayStarts(viewportWidth: width, parameters: computerRules,
-                                                               isCancelled: { Task.isCancelled }) else { return [] }
-                let computerReport = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width,
-                                                                       bundledMapID: bundledMapID, parameters: computerRules)
-                let computerStarts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: computerRunway,
-                    viewportWidth: width, report: computerReport, parameters: computerRules)
-                return LocalRaceParticipant.assignStarts(to: roster, human: verified, computer: computerStarts)
+                let computer = await cache.metadata(for: map, ratio: viewportRatio,
+                                                    bundled: map.id == bundledMapID, parameters: computerRules)
+                starts = LocalRaceParticipant.assignStarts(to: roster, human: human.starts, computer: computer.starts)
+            } else {
+                // 只快取通過驗證的候選位置，每次開局仍重新抽選。
+                starts = LevelDocument.randomStarts(from: human.starts, playerCount: count)
             }
-            let starts = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard scanID == requestID, !Task.isCancelled else { return }
             if starts.count == count {
                 entries.append(Entry(map: map, starts: starts))
@@ -542,4 +505,137 @@ struct RunMapPicker: View {
         }
         finished = true
     }
+}
+
+/// 選圖共用存檔快照。驗證工作由快取持有，離開選單時仍可供其他模式使用。
+@MainActor
+final class MapMetadataCache {
+    static let shared = MapMetadataCache()
+    private let store: LocalMapStore
+    private(set) lazy var catalog = store.playCandidates()
+
+    init(store: LocalMapStore = .shared) {
+        self.store = store
+    }
+
+    private(set) var warmup: Task<Void, Never>?
+    private var tasks: [Key: Task<Item, Never>] = [:]
+    private var practiceTasks: [Key: Task<[RunSimulation.PracticeSection]?, Never>] = [:]
+
+    struct Key: Hashable {
+        let id: UUID
+        let revision: Date
+        let ratio: CGFloat
+        let bundled: Bool
+        let parameters: GameParameters
+    }
+
+    final class Item: Sendable {
+        let key: Key
+        let map: LevelDocument
+        let report: PlayabilityAnalyzer.Report
+        let starts: [StartConfiguration]
+        let capacity: Int
+
+        init(key: Key, map: LevelDocument, report: PlayabilityAnalyzer.Report, starts: [StartConfiguration]) {
+            self.key = key
+            self.map = map
+            self.report = report
+            self.starts = starts
+            capacity = LevelDocument.supportedStarts(from: starts).count
+        }
+
+        var label: String {
+            switch report.verdict {
+            case .unplayable: return "無法遊玩"
+            case .inconclusive: return "尚未確認遊玩人數"
+            case .playable: return LevelDocument.playerCapacityLabel(capacity)
+            }
+        }
+    }
+
+    func preload(ratio: CGFloat, savedMaps: [SavedMap]? = nil) {
+        if let savedMaps {
+            // 成功寫入後直接更新快照，沿用內建圖優先規則。
+            let bundled = catalog.maps.filter { $0.id == catalog.bundledMapID }
+            let local = savedMaps.filter { $0.id != catalog.bundledMapID }.sorted { $0.updatedAt > $1.updatedAt }
+            catalog = (bundled + local, catalog.bundledMapID, catalog.bundledMapID == nil ? catalog.notice : nil)
+        }
+        guard ratio.isFinite, ratio > 0 else { return }
+        let (maps, bundledID, _) = catalog
+        let parameters = GameParameters.load()
+        var rules = [parameters]
+        if parameters.multiplayerValidation != parameters { rules.append(parameters.multiplayerValidation) }
+        if parameters.computerSpeed != parameters.playerSpeed {
+            var computer = parameters.multiplayerValidation
+            computer.playerSpeed = parameters.computerSpeed
+            rules.append(computer)
+        }
+
+        warmup?.cancel()
+        let revisions = Dictionary(uniqueKeysWithValues: maps.map { ($0.id, $0.updatedAt) })
+        for key in Array(tasks.keys) where revisions[key.id] != key.revision ||
+            key.ratio != ratio || !rules.contains(key.parameters) {
+            tasks.removeValue(forKey: key)?.cancel()
+            practiceTasks.removeValue(forKey: key)?.cancel()
+        }
+        warmup = Task {
+            // 逐張預載，避免多張長地圖同時搜尋而拖慢主畫面。
+            for map in maps {
+                for rule in rules {
+                    guard !Task.isCancelled else { return }
+                    let item = await metadata(for: map, ratio: ratio, bundled: map.id == bundledID, parameters: rule)
+                    if rule == parameters && !Task.isCancelled { _ = await sections(for: item) }
+                }
+            }
+        }
+    }
+
+    func metadata(for map: LevelDocument, ratio: CGFloat, bundled: Bool, parameters: GameParameters) async -> Item {
+        let key = Key(id: map.id, revision: map.updatedAt, ratio: ratio, bundled: bundled, parameters: parameters)
+        if let task = tasks[key] { return await task.value }
+        let task = Task.detached(priority: .utility) {
+            let width = ratio * map.canvasHeight
+            let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width,
+                bundledMapID: bundled ? map.id : nil, parameters: parameters)
+            var starts: [StartConfiguration] = []
+            if report.verdict == .playable,
+               let runway = try? map.runwayStarts(viewportWidth: width, parameters: parameters,
+                                                  isCancelled: { Task.isCancelled }) {
+                starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: width,
+                                                           report: report, parameters: parameters)
+            }
+            return Item(key: key, map: map, report: report, starts: starts)
+        }
+        tasks[key] = task
+        return await task.value
+    }
+
+    func sections(for item: Item) async -> [RunSimulation.PracticeSection]? {
+        guard item.report.verdict == .playable, !Task.isCancelled else { return nil }
+        if let task = practiceTasks[item.key] { return await task.value }
+        let task = Task.detached(priority: .utility) {
+            Self.practiceSections(for: item.map, viewportWidth: item.key.ratio * item.map.canvasHeight,
+                                  report: item.report, parameters: item.key.parameters)
+        }
+        practiceTasks[item.key] = task
+        return await task.value
+    }
+
+    nonisolated private static func practiceSections(
+        for map: LevelDocument, viewportWidth: CGFloat, report: PlayabilityAnalyzer.Report, parameters: GameParameters
+    ) -> [RunSimulation.PracticeSection]? {
+        func replay(_ witnesses: [PlayabilityAnalyzer.Witness]) -> [RunSimulation.PracticeSection]? {
+            RunSimulation.verifiedPracticeSections(level: map, viewportWidth: viewportWidth,
+                witnesses: witnesses.map { ($0.flipTicks, $0.finishTick) }, parameters: parameters, isCancelled: { Task.isCancelled })
+        }
+        if let sections = replay(report.witnesses) { return sections }
+        guard !Task.isCancelled else { return nil }
+        // 練習模式沒有遊戲世界的追速限制，翻轉時間可能不同。
+        let practice = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth,
+                limits: .forMap(map, compact: true), startingWitnesses: report.witnesses, isPractice: true,
+                parameters: parameters)
+        return practice.verdict == .playable ? replay(practice.witnesses) : nil
+    }
+
 }
