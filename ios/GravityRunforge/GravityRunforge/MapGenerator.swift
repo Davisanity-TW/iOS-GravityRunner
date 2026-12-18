@@ -35,33 +35,45 @@ struct MapRecipe: Sendable {
             tiles.append(EditorObject(kind: boost ? .speed : .platform, position: CGPoint(x: x, y: y)))
         }
 
-        // 上下通道全程保留。奇數人時天花板從起點碰撞盒外開始，少一個起跑面。
+        // 起跑緩衝後交替挖空上下跑道，至少各一處。奇數人將上跑道向右移出起跑碰撞盒。
         let ceilingStart = players.isMultiple(of: 2) ? 0 : start + RunSimulation.radius + 2
+        let shift = ceilingStart.truncatingRemainder(dividingBy: 120)
+        let ceilingEnd = ceilingStart + floor((length - ceilingStart) / 120) * 120
+        let finishX = min(CGFloat(columns * 120), ceilingEnd) - 30
+        let lastGap = Int((finishX - 260 - shift) / 120)
+        let firstGap = min(launch + 5, lastGap - 4)
+        guard CGFloat(firstGap * 120) >= start + 260 else {
+            throw LevelError.invalid("換線空間不足，請選擇更長的地圖。")
+        }
+        var gaps: [Int: Bool] = [:]
+        var upper = Bool.random()
+        var next = firstGap
+        while next <= lastGap {
+            gaps[next] = upper
+            upper.toggle()
+            let stride = Int.random(in: (spacing + 1)...(spacing + 2))
+            next += gaps.count == 1 ? min(stride, lastGap - next) : stride
+        }
+
         for column in 0..<columns {
             let x = CGFloat(column * 120 + 60)
             let boost = column >= launch + 2 && (column + phase) % spacing == 0
-            tile(x, height - 20, boost: boost)
-            let upperX = x + ceilingStart.truncatingRemainder(dividingBy: 120)
-            if column >= Int(ceilingStart / 120) && upperX + 60 <= length {
-                tile(upperX, 20, boost: boost)
+            if gaps[column] != false { tile(x, height - 20, boost: boost) }
+            if gaps[column] != true && column >= Int(ceilingStart / 120) && x + shift + 60 <= length {
+                tile(x + shift, 20, boost: boost)
             }
-            if players >= 3 && column <= launch + 2 {
-                tile(x, height / 2)
-            }
-        }
+            if players >= 3 && column <= launch + 1 { tile(x, height / 2) }
 
-        // 島嶼間留出換線空間，從任一面離開都會落回外側跑道。
-        var column = launch + 5
-        while column < columns - 1 {
-            let y = height / 2 + CGFloat.random(in: -0.1...0.1) * height
-            let islandLength = min(6 - spacing, columns - 1 - column)
-            for offset in 0..<islandLength {
-                tile(CGFloat((column + offset) * 120 + 60), y, boost: offset == 0)
+            // 危險物的上下表面都能落腳。跨越缺口後可翻回原跑道，或順著重力落到對側。
+            if let upperGap = gaps[column] {
+                let edge = x - 60 + (upperGap ? shift : 0)
+                let y = height * CGFloat.random(in: 0.45...0.55)
+                for offset in [-20, 20, 60] {
+                    tiles.append(EditorObject(kind: .hazard, position: CGPoint(x: edge + CGFloat(offset), y: y)))
+                }
+                tile(edge + 140, y, boost: true)
             }
-            column += islandLength + Int.random(in: (spacing - 1)...spacing)
         }
-        let ceilingEnd = ceilingStart + floor((length - ceilingStart) / 120) * 120
-        let finishX = min(CGFloat(columns * 120), ceilingEnd) - 30
         tiles.append(EditorObject(kind: .finish, position: CGPoint(x: finishX, y: height / 2),
                                   spansMapHeight: true))
         let map = LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -147,7 +159,7 @@ struct MapGeneratorForm: View {
                     choices("遊玩人數", Array(1...4), $recipe.players) { "\($0) 人" }
                     choices("地圖尺寸", MapSizeOption.allCases, $recipe.size) { $0.rawValue }
                     choices("地圖難度", MapRecipe.Difficulty.allCases, $recipe.difficulty) { $0.rawValue }
-                    Text("難度越高，加速帶越密集，換線空間越短。")
+                    Text("難度越高，缺口與加速帶越密集。翻轉重力可踩上危險物。")
                         .font(.caption).foregroundStyle(.cyan)
                 }
                 .padding(4)

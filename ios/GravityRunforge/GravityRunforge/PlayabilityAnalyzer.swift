@@ -612,7 +612,7 @@ private extension PlayabilityAnalyzer {
     }
 
     enum QuickStrategy: CaseIterable {
-        case noFlip, firstSupport, blocked, supportEdge
+        case noFlip, firstSupport, blocked, supportEdge, outerEdge
 
         func shouldFlip(_ simulation: RunSimulation, contact: SupportContact, supports: SupportMap,
                         hasFlipped: Bool) -> Bool {
@@ -620,7 +620,12 @@ private extension PlayabilityAnalyzer {
             case .noFlip: return false
             case .firstSupport: return !hasFlipped
             case .blocked: return simulation.isBlocked
-            case .supportEdge:
+            case .supportEdge, .outerEdge:
+                // 讓中央跳板自然離面，驗證可否沿另一側跑道繼續前進。
+                if self == .outerEdge {
+                    let fraction = simulation.position.y / simulation.level.canvasHeight
+                    if (0.25...0.75).contains(fraction) { return false }
+                }
                 guard case .surface(let id) = contact else { return false }
                 return supports.rightEdge(id) - simulation.position.x <= simulation.speed * RunSimulation.tick
             }

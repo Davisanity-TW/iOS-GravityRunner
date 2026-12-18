@@ -8,7 +8,32 @@ final class GravityRunforgeTests: XCTestCase {
             for difficulty in MapRecipe.Difficulty.allCases {
                 let recipe = MapRecipe(name: "測試", players: count, size: .xs, difficulty: difficulty)
                 let map = try recipe.generate(viewport: viewport, parameters: .init())
-                XCTAssertEqual(try map.startConfigurations(x: 437).count, count)
+                let starts = try map.startConfigurations(x: 437)
+                XCTAssertEqual(starts.count, count)
+                XCTAssertTrue(map.objects.contains { $0.kind == .hazard })
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewport.width, bundledMapID: nil)
+                XCTAssertEqual(report.verdict, .playable)
+                XCTAssertEqual(report.witnesses.count, 2)
+                // 用正式物理逐步重播兩條經過不同支撐面或通道的路線。
+                for witness in report.witnesses {
+                    var run = try RunSimulation(level: map, initialViewportWidth: viewport.width)
+                    let flips = Set(witness.flipTicks)
+                    XCTAssertFalse(flips.isEmpty)
+                    for tick in 0..<witness.finishTick {
+                        if flips.contains(tick) { run.flip() }
+                        run.step(RunSimulation.tick)
+                    }
+                    XCTAssertEqual(run.status, .won)
+                }
+                // 每個起點都應先通過緩衝區，再因沒有換線而掉出場外。
+                for start in starts {
+                    var idle = try RunSimulation(level: map, start: start, initialViewportWidth: viewport.width)
+                    for _ in 0..<1600 where idle.status == .running { idle.step(RunSimulation.tick) }
+                    XCTAssertEqual(idle.status, .dead)
+                    XCTAssertGreaterThanOrEqual(idle.position.x - start.position.x, 200)
+                    XCTAssertTrue(idle.position.y < RunSimulation.radius ||
+                                  idle.position.y > viewport.height - RunSimulation.radius)
+                }
                 XCTAssertEqual(map.mapSize, .xs)
                 XCTAssertEqual(map.objects.filter { $0.kind == .finish }.count, 1)
             }
