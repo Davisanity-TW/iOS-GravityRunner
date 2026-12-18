@@ -422,6 +422,15 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertFalse(leftBorder.contains(CGPoint(x: 200, y: 100)))
     }
 
+    func testTouchLayoutMatchesRacePhase() {
+        XCTAssertEqual(LocalRace.Phase.waiting.touchLayout, .ready)
+        for remaining in 1...3 {
+            XCTAssertEqual(LocalRace.Phase.countdown(remaining).touchLayout, .perimeter)
+        }
+        XCTAssertEqual(LocalRace.Phase.running.touchLayout, .perimeter)
+        XCTAssertEqual(LocalRace.Phase.finished(winners: []).touchLayout, .hidden)
+    }
+
     func testAllPlayersReadyBeforeCountdownAndEachFlipIsIndependent() throws {
         var race = try makeRace(makeLevel(), count: 4)
         for index in [0, 0, 1, 2, 4] { race.press(player: index) }

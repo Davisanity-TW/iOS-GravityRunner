@@ -2,6 +2,16 @@ import SpriteKit
 import SwiftUI
 import UIKit
 
+extension LocalRace.Phase {
+    var touchLayout: LocalRaceTouchLayout.Mode {
+        switch self {
+        case .waiting: .ready
+        case .countdown, .running: .perimeter
+        case .finished: .hidden
+        }
+    }
+}
+
 struct MultiplayerMenuView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var slots = Array(repeating: LocalRaceSlot.human, count: 4)
@@ -247,8 +257,9 @@ struct LocalRaceView: View {
     private func touchBoard(_ scene: LocalRaceScene) -> some View {
         GeometryReader { proxy in
             let layout = LocalRaceTouchLayout(size: proxy.size, participants: participants)
+            let touchLayout = phase.touchLayout
             ZStack(alignment: .topLeading) {
-                if phase == .running {
+                if touchLayout == .perimeter {
                     ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
                         if let index = layout.playerIndex(for: zoneIndex) {
                             layout.perimeterPath(for: zoneIndex, inset: LocalRaceTouchLayout.runningBorderWidth / 2)
@@ -257,7 +268,7 @@ struct LocalRaceView: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                } else {
+                } else if touchLayout == .ready {
                     ForEach(0..<layout.slotCount, id: \.self) { zoneIndex in
                         let index = layout.playerIndex(for: zoneIndex)
                         zone(index, rect: layout.rect(for: zoneIndex),
@@ -319,6 +330,10 @@ private extension LocalRaceParticipant {
 }
 
 struct LocalRaceTouchLayout {
+    enum Mode: Equatable {
+        case ready, perimeter, hidden
+    }
+
     static let runningBorderWidth: CGFloat = 6
 
     let size: CGSize
