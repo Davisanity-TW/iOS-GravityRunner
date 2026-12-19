@@ -610,14 +610,19 @@ final class GravityRunforgeTests: XCTestCase {
             var rng = MapRNG(state: UInt64(seed))
             let configuration = "\(view) \(recipe.size) \(recipe.players)人 \(recipe.difficulty) seed=\(seed), \(rules)"
             let started = ProcessInfo.processInfo.systemUptime
-            let map: LevelDocument
+            let generated: (map: LevelDocument, entry: PlayabilityAnalyzer.Witness)
             do {
-                map = try recipe.generate(viewport: view, parameters: rules, using: &rng)
+                generated = try recipe.generateVerified(viewport: view, parameters: rules, using: &rng)
             } catch {
                 XCTFail("\(configuration) 歷時 \(ProcessInfo.processInfo.systemUptime - started) 秒：\(error.localizedDescription)")
                 throw error
             }
+            let map = generated.map
             let context = "\(configuration) 歷時 \(ProcessInfo.processInfo.systemUptime - started) 秒"
+            if recipe.size != .xs {
+                try assertGeneratedCheckpointReplay(in: map, entry: generated.entry, viewport: view,
+                                                    rules: rules, context: context)
+            }
             assertNoSolidOverlap(in: map, context: context)
             try assertTerrainGeometry(in: map, recipe: recipe, viewport: view, context: context)
             if recipe.size == .xs || view.height < 360 {
@@ -1536,6 +1541,369 @@ final class GravityRunforgeTests: XCTestCase {
         for player in 0..<count { race.press(player: player) }
         race.advance(3)
         return race
+    }
+
+    func testGeneratedCheckpointCaptureRestartsOnAnchorFromAirInvertedAndBoosted() throws {
+        let upper = (0..<13).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 40))
+        }
+        let lower = (0..<7).map {
+            EditorObject(kind: .speed, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 300, y: 150), spansMapHeight: true,
+                                  respawnAnchor: CheckpointAnchor(supportID: upper[2].id, x: 300, gravity: -1))
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 1500, y: 74))
+        var map = LevelDocument(name: "安全重生", objects: upper + lower + [marker, finish], mapSize: .xs, canvasHeight: 300)
+        let witness = try certifyCheckpoint(marker, in: &map, viewportWidth: 240)
+        let race = try makeRace(map, count: 2)
+        XCTAssertFalse(race.level.objects.contains { $0.kind == .checkpoint })
+        for (gravity, flip) in [(CGFloat(1), false), (1, true), (-1, false)] {
+            let start = StartConfiguration(position: CGPoint(x: 240, y: gravity > 0 ? 226 : 74), gravity: gravity)
+            var run = try RunSimulation(level: map, start: start, initialViewportWidth: 240)
+            if flip { run.flip() }
+            for _ in 0..<100 where !marker.bounds(inMapHeight: 300).intersects(run.playerBounds) {
+                run.step(RunSimulation.tick)
+            }
+            XCTAssertTrue(marker.bounds(inMapHeight: 300).intersects(run.playerBounds))
+            XCTAssertEqual(run.gravity, flip ? -gravity : gravity)
+            XCTAssertEqual(run.grounded, !flip)
+            if gravity > 0 && !flip {
+                XCTAssertGreaterThan(run.speed, RunSimulation.baseSpeed)
+                for _ in 0..<900 where run.status == .running { run.step(RunSimulation.tick) }
+                XCTAssertEqual(run.status, .dead)
+            }
+            for _ in 0..<5 {
+                run.restart()
+                XCTAssertEqual(run.position, CGPoint(x: 300, y: 74))
+                XCTAssertEqual(run.gravity, -1)
+                XCTAssertEqual(run.visibleLeft, 180)
+                XCTAssertEqual(run.forwardState.verticalSpeed, 0)
+                XCTAssertEqual(run.speed, RunSimulation.baseSpeed)
+                XCTAssertTrue(run.grounded)
+                for _ in 0..<200 where run.position.x < marker.position.x + RunSimulation.startRunwayDistance {
+                    run.step(RunSimulation.tick)
+                }
+                XCTAssertTrue(run.replayToFinish(witness, isCancelled: { false }))
+            }
+        }
+    }
+
+    func testCheckpointSaveCompatibilityAndEditedSupportFallback() throws {
+        let floor = (0..<7).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let support = EditorObject(kind: .speed, position: CGPoint(x: 420, y: 40))
+        let upper = (4..<7).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 40))
+        }
+        let manual = EditorObject(kind: .checkpoint, position: CGPoint(x: 270, y: 226))
+        let anchor = CheckpointAnchor(supportID: support.id, x: 420, gravity: -1)
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 420, y: 150), spansMapHeight: true,
+                                  respawnAnchor: anchor)
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 750, y: 150), spansMapHeight: true)
+        let oldMap = LevelDocument(name: "手動", objects: floor + [manual, finish], mapSize: .xs, canvasHeight: 300)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        let oldData = try encoder.encode(oldMap)
+        XCTAssertFalse(String(decoding: oldData, as: UTF8.self).contains("respawnAnchor"))
+        let decoded = try decoder.decode(LevelDocument.self, from: oldData)
+        XCTAssertEqual(decoded.objects.first { $0.id == manual.id }, manual)
+
+        var map = decoded
+        map.objects += [support, marker] + upper
+        try certifyCheckpoint(marker, in: &map, viewportWidth: 360)
+        let roundTrip = try decoder.decode(LevelDocument.self, from: encoder.encode(map))
+        let savedMarker = try XCTUnwrap(roundTrip.objects.first { $0.id == marker.id })
+        XCTAssertEqual(savedMarker.respawnAnchor, map.objects.first { $0.id == marker.id }?.respawnAnchor)
+        XCTAssertNotNil(savedMarker.respawnAnchor?.proof)
+        func capturedRun(in map: LevelDocument) throws -> RunSimulation {
+            var run = try RunSimulation(level: map, initialViewportWidth: 360)
+            for _ in 0..<400 where run.position.x < marker.position.x { run.step(RunSimulation.tick) }
+            run.restart()
+            return run
+        }
+        let legacy = try capturedRun(in: decoded)
+        XCTAssertTrue(manual.bounds.intersects(legacy.playerBounds))
+        XCTAssertEqual(legacy.gravity, 1)
+        var unproven = roundTrip
+        let markerIndex = try XCTUnwrap(unproven.objects.firstIndex { $0.id == marker.id })
+        unproven.objects[markerIndex].respawnAnchor?.proof = nil
+        XCTAssertEqual(try capturedRun(in: unproven).forwardState, legacy.forwardState)
+        XCTAssertEqual(try capturedRun(in: roundTrip).position, CGPoint(x: 420, y: 74))
+        XCTAssertEqual(try capturedRun(in: roundTrip).speed, RunSimulation.baseSpeed + RunSimulation.boostIncrement)
+
+        var resized = roundTrip
+        resized.objects = roundTrip.editorObjects(at: 400)
+        resized.canvasHeight = 400
+        let resizedSupport = try XCTUnwrap(resized.objects.first { $0.id == support.id })
+        XCTAssertEqual(try capturedRun(in: resized).position.y, resizedSupport.bounds.maxY + RunSimulation.radius,
+                       accuracy: 0.000001)
+
+        var moved = support
+        moved.position.x += 180
+        var lifted = support
+        lifted.position.y += 2
+        var scaled = support
+        scaled.size -= 2
+        let blocker = EditorObject(kind: .hazard, position: CGPoint(x: 525, y: 85))
+        for replacements in [[], [moved], [lifted], [scaled], [support, blocker]] {
+            var edited = roundTrip
+            let index = try XCTUnwrap(edited.objects.firstIndex { $0.id == support.id })
+            edited.objects.replaceSubrange(index...index, with: replacements)
+            XCTAssertEqual(try capturedRun(in: edited).forwardState, legacy.forwardState)
+            edited.objects = edited.editorObjects(at: 400)
+            edited.canvasHeight = 400
+            let resizedMarker = try XCTUnwrap(edited.objects.first { $0.id == marker.id })
+            XCTAssertNotNil(resizedMarker.respawnAnchor)
+            XCTAssertNil(resizedMarker.respawnAnchor?.proof)
+        }
+
+        // 牆在緩衝以外；短程驗證仍成功，但已存的完整通關路線不可能穿越全高牆。
+        var blocked = roundTrip
+        blocked.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 830, y: 150), size: 300))
+        let blockedInitial = try RunSimulation(level: blocked, initialViewportWidth: 360)
+        var buffered = try XCTUnwrap(blockedInitial.checkpointRunway(for: savedMarker, isCancelled: { false }))
+        let witness = try XCTUnwrap(savedMarker.respawnAnchor?.proof?.witness)
+        XCTAssertFalse(buffered.replayToFinish(witness, isCancelled: { false }))
+        XCTAssertEqual(try capturedRun(in: blocked).forwardState, legacy.forwardState)
+    }
+
+    func testGeneratedCheckpointRestartRevalidatesCapturedHistoryAfterResize() throws {
+        let floor = (0..<12).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let ceiling = (0..<12).map {
+            EditorObject(kind: .speed, position: CGPoint(x: 60 + $0 * 120, y: 40))
+        }
+        let earlier = EditorObject(kind: .checkpoint, position: CGPoint(x: 300, y: 150), spansMapHeight: true,
+                                    respawnAnchor: CheckpointAnchor(supportID: ceiling[2].id, x: 300, gravity: -1))
+        let latest = EditorObject(kind: .checkpoint, position: CGPoint(x: 660, y: 150), spansMapHeight: true,
+                                   respawnAnchor: CheckpointAnchor(supportID: floor[5].id, x: 660, gravity: 1))
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 1360, y: 150), spansMapHeight: true)
+        var map = LevelDocument(name: "視窗變動後的重生", objects: floor + ceiling + [earlier, latest, finish],
+                                mapSize: .xs, canvasHeight: 300)
+        let earlierWitness = try certifyCheckpoint(earlier, in: &map, viewportWidth: 360)
+        let latestWitness = try certifyCheckpoint(latest, in: &map, viewportWidth: 360)
+
+        func capture(in level: LevelDocument) throws -> RunSimulation {
+            var run = try RunSimulation(level: level, initialViewportWidth: 360)
+            for _ in 0..<400 where run.position.x < latest.position.x + 20 {
+                run.step(RunSimulation.tick)
+            }
+            XCTAssertEqual(run.status, .running)
+            XCTAssertGreaterThan(run.position.x, latest.position.x)
+            var restarted = run
+            restarted.restart()
+            XCTAssertEqual(restarted.position, CGPoint(x: 660, y: 226))
+            return run
+        }
+        func assertContinuation(_ run: RunSimulation, at position: CGPoint, witness: RunWitness) {
+            XCTAssertEqual(run.position, position)
+            var replay = run.withoutCheckpointCapture()
+            for _ in 0..<200 where replay.position.x - position.x < RunSimulation.startRunwayDistance {
+                replay.step(RunSimulation.tick)
+                XCTAssertEqual(replay.status, .running)
+                XCTAssertFalse(replay.isBlocked)
+            }
+            XCTAssertGreaterThanOrEqual(replay.position.x - position.x, RunSimulation.startRunwayDistance)
+            XCTAssertTrue(replay.replayToFinish(witness, isCancelled: { false }))
+            XCTAssertEqual(replay.status, .won)
+        }
+
+        let captured = try capture(in: map)
+        var wider = captured
+        wider.setViewportWidth(480)
+        wider.restart()
+        assertContinuation(wider, at: CGPoint(x: 660, y: 226), witness: latestWitness)
+
+        // 窄視窗下地板仍能跑滿 200 點，但續跑會被左界追上；天花板的加速可保住較早存點。
+        var narrow = captured
+        narrow.setViewportWidth(24)
+        var lateBuffer = try XCTUnwrap(narrow.checkpointRunway(for: latest, isCancelled: { false }))
+        XCTAssertFalse(lateBuffer.replayToFinish(latestWitness, isCancelled: { false }))
+        XCTAssertEqual(lateBuffer.status, .dead)
+        for _ in 0..<2 {
+            narrow.restart()
+            assertContinuation(narrow, at: CGPoint(x: 300, y: 74), witness: earlierWitness)
+        }
+
+        var onlyLatest = map
+        onlyLatest.objects.removeAll { $0.id == earlier.id }
+        var noEarlier = try capture(in: onlyLatest)
+        noEarlier.setViewportWidth(24)
+        noEarlier.restart()
+        XCTAssertEqual(noEarlier.position, CGPoint(x: 180, y: 226))
+
+        var tooNarrow = captured
+        tooNarrow.setViewportWidth(1)
+        XCTAssertNil(tooNarrow.checkpointRunway(for: latest, isCancelled: { false }))
+        tooNarrow.restart()
+        XCTAssertEqual(tooNarrow.position, CGPoint(x: 180, y: 226))
+    }
+
+    func testCheckpointContinuationUsesTheStateAfterTheUninterruptedBuffer() throws {
+        let floor = (0..<5).map {
+            EditorObject(kind: $0 == 0 ? .platform : .speed, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let upper = (2..<8).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 40))
+        }
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 300, y: 150), spansMapHeight: true,
+                                  respawnAnchor: CheckpointAnchor(supportID: floor[2].id, x: 300, gravity: 1))
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 850, y: 74))
+        var map = LevelDocument(name: "連續通關", objects: floor + upper + [marker, finish], mapSize: .xs, canvasHeight: 300)
+        try certifyCheckpoint(marker, in: &map, viewportWidth: 360, flipAtRestartBuffer: true)
+        let initial = try RunSimulation(level: map, initialViewportWidth: 360)
+        let buffered = try XCTUnwrap(initial.checkpointRunway(for: marker, isCancelled: { false }))
+        XCTAssertGreaterThanOrEqual(buffered.position.x - marker.position.x, RunSimulation.startRunwayDistance)
+        XCTAssertTrue(buffered.grounded)
+        XCTAssertTrue(buffered.forwardState.onSpeedSurface)
+        XCTAssertGreaterThan(buffered.visibleLeft, marker.position.x - 180)
+        var actual = initial
+        for _ in 0..<100 where !marker.bounds(inMapHeight: 300).intersects(actual.playerBounds) {
+            actual.step(RunSimulation.tick)
+        }
+        actual.restart()
+        XCTAssertEqual(actual.position.x, marker.position.x)
+        for _ in 0..<200 where actual.position.x < marker.position.x + RunSimulation.startRunwayDistance {
+            actual.step(RunSimulation.tick)
+        }
+        XCTAssertEqual(actual.forwardState, buffered.forwardState)
+        var run = buffered
+        run.flip()
+        var ticks = 0
+        while run.status == .running && ticks < 400 {
+            run.step(RunSimulation.tick)
+            ticks += 1
+        }
+        XCTAssertEqual(run.status, .won)
+        let hint = PlayabilityAnalyzer.Witness(flipTicks: [0], finishTick: ticks)
+        let limits = PlayabilityAnalyzer.Limits(maxTransitions: 16_000, maxFrontier: 12, timeLimit: 3)
+        let report = PlayabilityAnalyzer.analyze(continuingFrom: buffered, limits: limits,
+                                                 startingWitnesses: [hint], isCancelled: { false })
+        XCTAssertEqual(report.verdict, .playable)
+        let witness = try XCTUnwrap(report.witnesses.first)
+        XCTAssertEqual(witness.flipTicks, hint.flipTicks)
+        XCTAssertEqual(witness.finishTick, ticks)
+        let cues = try XCTUnwrap(PlayabilityAnalyzer.flipCues(for: witness, from: buffered, stopped: { false }))
+        XCTAssertNotNil(PlayabilityAnalyzer.replaySuffix(cues, from: buffered, tickLimit: 400, lead: 0, stopped: { false }))
+        XCTAssertNil(initial.checkpointRunway(for: marker, isCancelled: { true }))
+
+        // 分隔板前翻轉可以通關，但滿 200 點時已在板下，且角色不能往左回到入口。
+        let divider = (4..<9).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 150))
+        }
+        let earlyOnly = LevelDocument(name: "必須提早翻轉", objects: map.objects + divider, mapSize: .xs, canvasHeight: 300)
+        let earlyStart = StartConfiguration(position: CGPoint(x: 300, y: 226), gravity: 1)
+        var earlyRun = try RunSimulation(level: earlyOnly, start: earlyStart, initialViewportWidth: 360)
+        let tooLate = try XCTUnwrap(earlyRun.checkpointRunway(for: marker, isCancelled: { false }))
+        earlyRun.flip()
+        for _ in 0..<440 where earlyRun.status == .running { earlyRun.step(RunSimulation.tick) }
+        XCTAssertEqual(earlyRun.status, .won)
+        XCTAssertNotEqual(PlayabilityAnalyzer.analyze(continuingFrom: tooLate, limits: limits,
+                                                       isCancelled: { false }).verdict, .playable)
+
+        let farFinish = EditorObject(kind: .finish, position: CGPoint(x: 1700, y: 150), spansMapHeight: true)
+        let trap = LevelDocument(name: "緩衝後全高空帶", objects: floor + [marker, farFinish],
+                                 mapSize: .xs, canvasHeight: 300)
+        let trapped = try RunSimulation(level: trap, initialViewportWidth: 360)
+        let pastBuffer = try XCTUnwrap(trapped.checkpointRunway(for: marker, isCancelled: { false }))
+        XCTAssertEqual(PlayabilityAnalyzer.analyze(continuingFrom: pastBuffer, limits: limits,
+                                                    isCancelled: { false }).verdict, .unplayable)
+    }
+
+    func testGeneratedCheckpointSpacingAndBudgetAcrossSizesAndDifficulties() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        let budgets: [MapSizeOption: TimeInterval] = [.xs: 30, .small: 40, .medium: 50, .large: 60, .extraLarge: 75]
+        for size in MapSizeOption.allCases {
+            for difficulty in MapRecipe.Difficulty.allCases {
+                let context = "\(size.rawValue) / \(difficulty.rawValue) / seed 49"
+                let recipe = MapRecipe(name: "生成檢查點", players: 4, size: size, difficulty: difficulty)
+                var rng = MapRNG(state: 49)
+                let began = ProcessInfo.processInfo.systemUptime
+                let generated: (map: LevelDocument, entry: PlayabilityAnalyzer.Witness)
+                do {
+                    generated = try recipe.generateVerified(viewport: viewport, parameters: .init(), using: &rng)
+                } catch {
+                    XCTFail("\(context)：\(error.localizedDescription)")
+                    continue
+                }
+                XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - began, (budgets[size] ?? 0) + 1, context)
+                try assertGeneratedCheckpointReplay(in: generated.map, entry: generated.entry, viewport: viewport,
+                                                    rules: .init(), context: context)
+            }
+        }
+    }
+
+    @discardableResult
+    private func certifyCheckpoint(_ marker: EditorObject, in map: inout LevelDocument, viewportWidth: CGFloat,
+                                   flipAtRestartBuffer: Bool = false) throws -> PlayabilityAnalyzer.Witness {
+        let initial = try RunSimulation(level: map, initialViewportWidth: viewportWidth)
+        var buffered = try XCTUnwrap(initial.checkpointRunway(for: marker, isCancelled: { false }))
+        if flipAtRestartBuffer { buffered.flip() }
+        var ticks = 0
+        while buffered.status == .running && ticks < 1200 {
+            buffered.step(RunSimulation.tick)
+            ticks += 1
+        }
+        XCTAssertEqual(buffered.status, .won)
+        let witness = PlayabilityAnalyzer.Witness(flipTicks: flipAtRestartBuffer ? [0] : [], finishTick: ticks)
+        let index = try XCTUnwrap(map.objects.firstIndex { $0.id == marker.id })
+        let terrain = map.objects.checkpointTerrainStamp(height: map.canvasHeight)
+        map.objects[index].respawnAnchor?.proof = initial.checkpointProof(terrain: terrain, witness: witness)
+        return witness
+    }
+
+    private func assertGeneratedCheckpointReplay(in map: LevelDocument, entry: PlayabilityAnalyzer.Witness,
+                                                 viewport: CGSize, rules: GameParameters, context: String) throws {
+        let markers = map.objects.filter { $0.kind == .checkpoint }.sorted { $0.position.x < $1.position.x }
+        if map.mapSize == .xs {
+            XCTAssertTrue(markers.isEmpty, context)
+            return
+        }
+        XCTAssertFalse(markers.isEmpty, context)
+        let initial = try RunSimulation(level: map, initialViewportWidth: viewport.width, parameters: rules)
+        var previous = initial.position.x
+        for marker in markers {
+            XCTAssertTrue((4000...6000).contains(marker.position.x - previous), context)
+            XCTAssertTrue(marker.isFullHeightMarker, context)
+            XCTAssertEqual(marker.bounds(inMapHeight: map.canvasHeight).height, map.canvasHeight, context)
+            previous = marker.position.x
+        }
+        let finish = try XCTUnwrap(map.objects.first { $0.kind == .finish }, context)
+        XCTAssertGreaterThan(finish.position.x, previous, context)
+        XCTAssertLessThanOrEqual(finish.position.x - previous, 6000, context)
+
+        var run = initial
+        var inputs = entry.flipTicks[...]
+        var pending = markers[...]
+        for tick in 0..<entry.finishTick {
+            if inputs.first == tick {
+                run.flip()
+                inputs.removeFirst()
+            }
+            run.step(RunSimulation.tick)
+            guard let marker = pending.first,
+                  marker.bounds(inMapHeight: map.canvasHeight).intersects(run.playerBounds) else { continue }
+            pending.removeFirst()
+            var restarted = run
+            restarted.restart()
+            let anchor = try XCTUnwrap(marker.respawnAnchor, context)
+            XCTAssertEqual(restarted.position.x, anchor.x, context)
+            XCTAssertEqual(restarted.gravity, anchor.gravity, context)
+            // 與生成驗證比較完整狀態，再從實際 restart 的同一份狀態重播到終點。
+            let expected = try XCTUnwrap(initial.checkpointRunway(for: marker, isCancelled: { false }), context)
+            for _ in 0..<300 where restarted.position.x - anchor.x < RunSimulation.startRunwayDistance {
+                restarted.step(RunSimulation.tick)
+            }
+            XCTAssertGreaterThanOrEqual(restarted.position.x - anchor.x, RunSimulation.startRunwayDistance, context)
+            XCTAssertEqual(restarted.forwardState, expected.forwardState, context)
+            let witness = try XCTUnwrap(anchor.proof?.witness, context)
+            var replay = restarted.withoutCheckpointCapture()
+            XCTAssertTrue(replay.replayToFinish(witness, isCancelled: { false }), context)
+            XCTAssertEqual(replay.status, .won, context)
+        }
+        XCTAssertTrue(pending.isEmpty, context)
+        XCTAssertEqual(run.status, .won, context)
     }
 }
 

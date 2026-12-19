@@ -38,7 +38,7 @@ enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-enum MapSizeOption: String, CaseIterable, Identifiable, Codable {
+enum MapSizeOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case xs = "XS"
     case small = "S"
     case medium = "M"
@@ -64,6 +64,27 @@ enum MapSizeOption: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+struct CheckpointAnchor: Codable, Equatable, Sendable {
+    let supportID: UUID
+    let x: CGFloat
+    let gravity: CGFloat
+    var proof: CheckpointProof? = nil
+}
+
+struct CheckpointProof: Codable, Equatable, Sendable {
+    struct Context: Codable, Equatable, Sendable {
+        let viewportWidth: CGFloat
+        let playerSpeed: CGFloat
+        let worldSpeed: CGFloat
+        let boostIncrement: CGFloat
+    }
+
+    var terrain: UInt64
+    let mapSize: MapSizeOption
+    var context: Context?
+    let witness: RunWitness
+}
+
 struct EditorObject: Identifiable, Codable, Equatable {
     var id = UUID()
     let kind: EditorObjectKind
@@ -71,6 +92,8 @@ struct EditorObject: Identifiable, Codable, Equatable {
     var size: CGFloat = 40
     // 舊地圖缺少此欄位，保留原本的局部觸發區。
     var spansMapHeight: Bool? = nil
+    // 舊存檔及手動 checkpoint 沒有錨點，照原方式記錄觸發當下的狀態。
+    var respawnAnchor: CheckpointAnchor? = nil
 
     var isFullHeightMarker: Bool { kind.isMarker && spansMapHeight == true }
 
@@ -85,9 +108,38 @@ struct EditorObject: Identifiable, Codable, Equatable {
 }
 
 extension Array where Element == EditorObject {
+    func checkpointTerrainStamp(height: CGFloat) -> UInt64 {
+        // 固定順序與位元表示，避免 Swift Hasher 每次啟動更換種子。
+        var stamp: UInt64 = 0xcbf29ce484222325
+        func add(_ word: UInt64) {
+            for shift in stride(from: 0, to: 64, by: 8) {
+                stamp = (stamp ^ ((word >> shift) & 0xff)) &* 0x100000001b3
+            }
+        }
+        func coordinate(_ value: CGFloat) -> UInt64 { value == 0 ? 0 : Double(value).bitPattern }
+        add(coordinate(height))
+        for object in self {
+            switch object.kind {
+            case .platform: add(1)
+            case .speed: add(2)
+            case .hazard: add(3)
+            case .finish: add(object.isFullHeightMarker ? 4 : 5)
+            case .checkpoint, .spawn: continue
+            }
+            var uuid = object.id.uuid
+            Swift.withUnsafeBytes(of: &uuid) { bytes in
+                for byte in bytes { stamp = (stamp ^ UInt64(byte)) &* 0x100000001b3 }
+            }
+            add(coordinate(object.position.x))
+            add(coordinate(object.position.y))
+            add(coordinate(object.size))
+        }
+        return stamp
+    }
+
     func fittingMapHeight(from oldHeight: CGFloat, to newHeight: CGFloat) -> [EditorObject] {
         guard oldHeight > 0, newHeight > 0, oldHeight != newHeight else { return self }
-        return map { original in
+        var fitted = map { original in
             var object = original
             if object.isFullHeightMarker {
                 object.position.y = newHeight / 2
@@ -101,6 +153,23 @@ extension Array where Element == EditorObject {
             object.position.y = inset + Swift.min(Swift.max(fraction, 0), 1) * (newHeight - object.size)
             return object
         }
+        let anchored = indices.filter { self[$0].respawnAnchor?.proof != nil }
+        guard !anchored.isEmpty else { return fitted }
+        let before = checkpointTerrainStamp(height: oldHeight)
+        let after = fitted.checkpointTerrainStamp(height: newHeight)
+        for index in anchored {
+            guard var anchor = fitted[index].respawnAnchor, var proof = anchor.proof else { continue }
+            // 高度適配只承接未編輯地形的見證；新高度仍須完整重播。失效錨點不可變成手工存點。
+            if proof.terrain == before {
+                proof.terrain = after
+                proof.context = nil
+                anchor.proof = proof
+            } else {
+                anchor.proof = nil
+            }
+            fitted[index].respawnAnchor = anchor
+        }
+        return fitted
     }
 
 

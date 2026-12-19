@@ -183,8 +183,94 @@ import CoreGraphics
         require(legacyRun.status == .running && legacyRun.position.x > 620, "舊終點不會在其他高度被觸發")
     }
 
+    static func checkEditedGeneratedCheckpoint() throws {
+        let floor = (0..<7).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let manual = EditorObject(kind: .checkpoint, position: CGPoint(x: 220, y: 226))
+        var marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 300, y: 150), spansMapHeight: true,
+                                  respawnAnchor: CheckpointAnchor(supportID: floor[2].id, x: 300, gravity: 1))
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 750, y: 150), spansMapHeight: true)
+        var map = LevelDocument(name: "檢查點地形編輯", objects: floor + [manual, marker, finish],
+                                mapSize: .xs, canvasHeight: 300)
+        let initial = try RunSimulation(level: map, initialViewportWidth: 360)
+        guard var buffered = initial.checkpointRunway(for: marker, isCancelled: { false }) else {
+            require(false, "基準檢查點須能無輸入前進 200 點")
+            return
+        }
+        var ticks = 0
+        while buffered.status == .running && ticks < 500 {
+            buffered.step(RunSimulation.tick)
+            ticks += 1
+        }
+        require(buffered.status == .won, "基準續跑須抵達終點")
+        let witness = RunWitness(flipTicks: [], finishTick: ticks)
+        marker.respawnAnchor?.proof = initial.checkpointProof(
+            terrain: map.objects.checkpointTerrainStamp(height: map.canvasHeight), witness: witness
+        )
+        map.objects[floor.count + 1] = marker
+        func capture(in level: LevelDocument) throws -> RunSimulation {
+            var run = try RunSimulation(level: level, initialViewportWidth: 360)
+            advance(&run, 120)
+            return run
+        }
+        func restarted(in level: LevelDocument) throws -> RunSimulation {
+            var run = try capture(in: level)
+            run.restart()
+            return run
+        }
+        let decoded = try JSONDecoder().decode(LevelDocument.self, from: JSONEncoder().encode(map))
+        let original = try restarted(in: decoded)
+        require(original.position.x == marker.position.x, "存檔往返後仍應採用錨點")
+
+        let captured = try capture(in: decoded)
+        var wider = captured
+        wider.setViewportWidth(480)
+        wider.restart()
+        require(wider.position == original.position, "視窗放寬後仍應從已取得的錨點重生")
+        for _ in 0..<200 where wider.position.x - marker.position.x < RunSimulation.startRunwayDistance {
+            wider.step(RunSimulation.tick)
+            require(wider.status == .running && !wider.isBlocked, "重生後無輸入緩衝必須安全")
+        }
+        require(wider.position.x - marker.position.x >= RunSimulation.startRunwayDistance &&
+                wider.replayToFinish(witness, isCancelled: { false }), "重生緩衝後須能用已保存的輸入通關")
+
+        var narrower = captured
+        narrower.setViewportWidth(14)
+        guard var narrowBuffer = narrower.checkpointRunway(for: marker, isCancelled: { false }) else {
+            require(false, "窄視窗測例的 200 點緩衝必須仍然安全")
+            return
+        }
+        require(!narrowBuffer.replayToFinish(witness, isCancelled: { false }) && narrowBuffer.status == .dead,
+                "200 點後才被左界追上，仍不得採用此生成存點")
+        narrower.restart()
+        require(manual.bounds.intersects(narrower.playerBounds), "續跑重驗失敗時保留原手工存點")
+
+        var resized = decoded
+        resized.objects = resized.editorObjects(at: 400)
+        resized.canvasHeight = 400
+        let adapted = try restarted(in: resized)
+        require(adapted.position.x == marker.position.x && adapted.position.y != original.position.y,
+                "未編輯的高度適配須使用新支撐面，並完整重播")
+
+        var edited = decoded
+        edited.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 730, y: 150), size: 300))
+        let lateBlock = try RunSimulation(level: edited, initialViewportWidth: 360)
+        require(lateBlock.checkpointRunway(for: marker, isCancelled: { false }) != nil, "後方牆不得破壞測試的 200 點緩衝")
+        let fallback = try restarted(in: edited)
+        require(manual.bounds.intersects(fallback.playerBounds), "後方封路時應沿用上一個手工存點")
+        for (dy, scale) in [(CGFloat(2), CGFloat(1)), (0, 0.95)] {
+            edited = decoded
+            edited.objects[2].position.y += dy
+            edited.objects[2].size *= scale
+            let editedCapture = try restarted(in: edited)
+            require(editedCapture.forwardState == fallback.forwardState, "同 ID 支撐移動或縮放後應沿用上一存點")
+        }
+    }
+
     static func main() throws {
         try checkFullHeightMarkers()
+        try checkEditedGeneratedCheckpoint()
         for mirrored in [false, true] {
             try checkGrazingWall(mirrored: mirrored)
             try checkLandingBeforeWall(mirrored: mirrored)

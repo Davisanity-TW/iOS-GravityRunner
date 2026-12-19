@@ -76,6 +76,7 @@ struct MapRecipe: Sendable {
         let rules: GameParameters
         let start: StartConfiguration
         let witnesses: [PlayabilityAnalyzer.Witness]
+        var checkpointHints: [PlayabilityAnalyzer.Witness] = []
     }
 
     private static func isTrack(_ object: EditorObject) -> Bool {
@@ -254,6 +255,11 @@ struct MapRecipe: Sendable {
 
     func generate<R: RandomNumberGenerator>(viewport: CGSize, parameters: GameParameters,
                                              using rng: inout R) throws -> LevelDocument {
+        try generateVerified(viewport: viewport, parameters: parameters, using: &rng).map
+    }
+
+    func generateVerified<R: RandomNumberGenerator>(viewport: CGSize, parameters: GameParameters, using rng: inout R)
+        throws -> (map: LevelDocument, entry: PlayabilityAnalyzer.Witness) {
         let budget: TimeInterval = switch size {
         case .xs: 30
         case .small: 40
@@ -278,10 +284,41 @@ struct MapRecipe: Sendable {
                 let runs = try verify(result.map, gaps: result.gaps, viewport: viewport,
                                       parameters: parameters, deadline: attemptEnd)
                 let verifiedAt = ProcessInfo.processInfo.systemUptime
-                let map = diversifiedHazards(in: result.map, sites: result.sites, runs: runs,
-                                              viewport: viewport, deadline: deadline - (deadline - verifiedAt) * 0.05)
+                let remaining = deadline - verifiedAt
+                let checkpointBudget: TimeInterval = switch size {
+                case .xs: 0
+                case .small: 5
+                case .medium: 8
+                case .large: 12
+                case .extraLarge: 18
+                }
+                // 共用原時限；長圖保留較多後綴重播時間，也保留危險物提案與分批驗證的時間。
+                let reserve = max(remaining * 0.05, min(checkpointBudget, remaining * 0.4))
+                let diversified = diversifiedHazards(in: result.map, sites: result.sites, runs: runs,
+                                                     viewport: viewport, deadline: deadline - reserve)
                 try checkBudget()
-                return map
+                guard let primary = diversified.runs.first, let entry = primary.witnesses.first else {
+                    throw LevelError.invalid("未能確認最終地形的單人通關路線。")
+                }
+                if size == .xs { return (diversified.map, entry) }
+                guard let basePrimary = runs.first,
+                      let finish = diversified.map.objects.first(where: { $0.kind == .finish }) else {
+                    throw LevelError.invalid("缺少檢查點所需的起跑或終點資料。")
+                }
+                func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
+                let initial = try RunSimulation(level: diversified.map, start: primary.start,
+                                                initialViewportWidth: viewport.width, parameters: primary.rules,
+                                                isCancelled: stopped)
+                let tickLimit = Int(ceil(diversified.map.dimensions.width /
+                    (CGFloat(primary.rules.singleWorldSpeed) * RunSimulation.tick))) + 2
+                var map = diversified.map
+                // 多人仍移除檢查點；只在最後定案的地形與單人物理上證明重生續跑。
+                map.objects += try checkpoints(from: initial, finishX: finish.position.x, gaps: result.gaps,
+                                               witnesses: primary.witnesses + basePrimary.checkpointHints,
+                                               tickLimit: tickLimit, deadline: deadline)
+                try map.validateForPlay(startX: primary.start.position.x, isCancelled: stopped)
+                try checkBudget()
+                return (map, entry)
             } catch {
                 try checkBudget()
                 if error is CancellationError, attempt < 3 { continue }
@@ -843,9 +880,10 @@ struct MapRecipe: Sendable {
     }
 
     private func diversifiedHazards(in base: LevelDocument, sites: [HazardSite], runs: [VerifiedRun],
-                                    viewport: CGSize, deadline: TimeInterval) -> LevelDocument {
+                                    viewport: CGSize, deadline: TimeInterval)
+        -> (map: LevelDocument, runs: [VerifiedRun]) {
         // XS 的 2～4 個缺口留給難度與換線；矮圖則保留依高度上限調整過的短遮罩。
-        guard size != .xs, base.canvasHeight >= 360 else { return base }
+        guard size != .xs, base.canvasHeight >= 360 else { return (base, runs) }
         func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
         var placementDeadline = ProcessInfo.processInfo.systemUptime
         func placementStopped() -> Bool { stopped() || ProcessInfo.processInfo.systemUptime >= placementDeadline }
@@ -854,14 +892,14 @@ struct MapRecipe: Sendable {
         for verified in runs {
             guard let initial = try? RunSimulation(level: base, start: verified.start,
                                                   initialViewportWidth: viewport.width, parameters: verified.rules,
-                                                  isCancelled: stopped) else { return base }
+                                                  isCancelled: stopped) else { return (base, runs) }
             for witness in verified.witnesses {
                 var run = initial
                 var swept: [Int: CGRect] = [:]
                 var flips = witness.flipTicks.makeIterator()
                 var next = flips.next()
                 for tick in 0..<witness.finishTick {
-                    if stopped() { return base }
+                    if stopped() { return (base, runs) }
                     if next == tick { run.flip(); next = flips.next() }
                     let old = run.playerBounds
                     run.step(RunSimulation.tick)
@@ -890,6 +928,7 @@ struct MapRecipe: Sendable {
             let validate: (HazardScene) -> Bool
         }
         var verified = base
+        var verifiedRuns = runs
         var accepted: [Placement] = []
         var pending: [Placement] = []
         func touchesWitness(_ tile: EditorObject) -> Bool {
@@ -959,8 +998,9 @@ struct MapRecipe: Sendable {
             if affected.allSatisfy({
                 !stoppedBatch() && $0.validate(scene(in: trial, at: $0.x, stopped: stoppedBatch))
             }), preservesTerrain(trial.objects),
-               (try? verifyHazardVariant(trial, runs: runs, viewport: viewport, stopped: stoppedBatch)) == true {
+               let replayed = try? verifyHazardVariant(trial, runs: runs, viewport: viewport, stopped: stoppedBatch) {
                 verified = trial
+                verifiedRuns = replayed
                 accepted.append(contentsOf: placements)
             } else if placements.count > 1 {
                 let middle = placements.index(placements.startIndex, offsetBy: placements.count / 2)
@@ -1053,25 +1093,26 @@ struct MapRecipe: Sendable {
             }
         }
         commit(pending[...], by: deadline)
-        return verified
+        return (verified, verifiedRuns)
     }
 
     private func verifyHazardVariant(_ map: LevelDocument, runs: [VerifiedRun], viewport: CGSize,
-                                     stopped: () -> Bool) throws -> Bool {
+                                      stopped: () -> Bool) throws -> [VerifiedRun]? {
         let width = viewport.width
         let startX = LevelDocument.centeredStartX(viewportWidth: width)
         try map.validateForPlay(startX: startX, isCancelled: stopped)
         let starts = try map.startConfigurations(x: startX, isCancelled: stopped)
-        guard starts.count == players else { return false }
+        guard starts.count == players else { return nil }
+        var replayed: [VerifiedRun] = []
         for run in runs {
-            guard !stopped(), starts.contains(run.start) else { return false }
+            guard !stopped(), starts.contains(run.start) else { return nil }
             let initial = try RunSimulation(level: map, start: run.start, initialViewportWidth: width,
                                             parameters: run.rules, isCancelled: stopped)
             var idle = initial
             while idle.status == .running && !stopped() { idle.step(RunSimulation.tick) }
             guard idle.status == .dead, idle.position.x - startX >= RunSimulation.startRunwayDistance,
                   size != .xs || idle.position.y < RunSimulation.radius ||
-                    idle.position.y > map.canvasHeight - RunSimulation.radius else { return false }
+                     idle.position.y > map.canvasHeight - RunSimulation.radius else { return nil }
             let primary = run.witnesses.count == 2
             var limits = PlayabilityAnalyzer.Limits.forMap(map, compact: true)
             // 只給原見證及起跑緩衝的步數；碰撞或分路改變時退回已驗證的候選。
@@ -1083,9 +1124,10 @@ struct MapRecipe: Sendable {
                 startingWitnesses: run.witnesses, continuingFrom: primary ? nil : run.start,
                 parameters: run.rules, isCancelled: stopped
             )
-            guard report.verdict == .playable, report.witnesses.count == run.witnesses.count else { return false }
+            guard report.verdict == .playable, report.witnesses.count == run.witnesses.count else { return nil }
+            replayed.append(VerifiedRun(rules: run.rules, start: run.start, witnesses: report.witnesses))
         }
-        return true
+        return replayed
     }
 
     private func routeHints(from initial: RunSimulation, gaps: [Gap], tickLimit: Int, witnessLimit: Int,
@@ -1215,6 +1257,133 @@ struct MapRecipe: Sendable {
         return witnesses
     }
 
+    private func checkpoints(from initial: RunSimulation, finishX: CGFloat, gaps: [Gap],
+                             witnesses: [PlayabilityAnalyzer.Witness], tickLimit: Int,
+                             deadline: TimeInterval) throws -> [EditorObject] {
+        let startX = initial.position.x
+        let distance = finishX - startX
+        let minimum: CGFloat = 4000
+        let maximum: CGFloat = 6000
+        let target: CGFloat = 5000
+        guard size != .xs, distance > maximum else { return [] }
+        let lastPossibleX = finishX - RunSimulation.startRunwayDistance - 2 * RunSimulation.radius
+        let preferredCount = max(1, Int((distance / target).rounded()) - 1)
+        let minimumCount = Int(ceil(distance / maximum)) - 1
+        let maximumCount = Int((lastPossibleX - startX) / minimum)
+        let counts = (minimumCount...maximumCount).sorted { abs($0 - preferredCount) < abs($1 - preferredCount) }
+        func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
+
+        let height = initial.level.canvasHeight
+        let terrain = initial.level.objects.checkpointTerrainStamp(height: height)
+        var replayed: [PlayabilityAnalyzer.Witness] = []
+        var cues: [[PlayabilityAnalyzer.FlipCue]] = []
+        for witness in witnesses where !stopped() && !replayed.contains(witness) {
+            guard let tape = PlayabilityAnalyzer.flipCues(for: witness, from: initial, stopped: stopped) else { continue }
+            replayed.append(witness)
+            cues.append(tape)
+        }
+        guard !cues.isEmpty else { throw LevelError.invalid("未能重播最終地形的單人通關路線。") }
+        var candidates: [EditorObject] = []
+        // 在 #3／#4 的最終地形上取樣，不加長平台或改動缺口、危險物與加速配置。
+        for support in initial.level.objects where Self.isTrack(support) {
+            if stopped() { break }
+            let gravity: CGFloat = support.position.y < height / 2 ? -1 : 1
+            for offset: CGFloat in [-36, 0, 36] {
+                let x = support.position.x + offset
+                guard x >= startX + minimum, x <= lastPossibleX else { continue }
+                let anchor = CheckpointAnchor(supportID: support.id, x: x, gravity: gravity)
+                candidates.append(EditorObject(kind: .checkpoint, position: CGPoint(x: x, y: height / 2),
+                                               spansMapHeight: true, respawnAnchor: anchor))
+            }
+        }
+
+        var proven: [Int: PlayabilityAnalyzer.Witness] = [:]
+        var unsafeRunways = Set<Int>()
+        var suffixTried = Set<Int>()
+        var searchTried = Set<Int>()
+        var deadEnds = Array(repeating: Set<CGFloat>(), count: maximumCount)
+        func schedule(after previous: CGFloat, placing remaining: Int) -> [EditorObject]? {
+            guard !stopped() else { return nil }
+            if remaining == 0 { return finishX - previous <= maximum ? [] : nil }
+            guard deadEnds[remaining - 1].insert(previous).inserted else { return nil }
+            let lower = max(previous + minimum, finishX - maximum * CGFloat(remaining))
+            let upper = min(previous + maximum, lastPossibleX - minimum * CGFloat(remaining - 1))
+            guard lower <= upper else { return nil }
+            let aim = min(upper, max(lower, previous + target))
+            let window = candidates.indices.filter { (lower...upper).contains(candidates[$0].position.x) }
+                .sorted { abs(candidates[$0].position.x - aim) < abs(candidates[$1].position.x - aim) }
+
+            func place(_ index: Int, witness: PlayabilityAnalyzer.Witness) -> [EditorObject]? {
+                proven[index] = witness
+                var marker = candidates[index]
+                guard let rest = schedule(after: marker.position.x, placing: remaining - 1) else { return nil }
+                marker.respawnAnchor?.proof = initial.checkpointProof(terrain: terrain, witness: witness)
+                return [marker] + rest
+            }
+
+            var searchOptions: [(Int, RunSimulation)] = []
+            for index in window {
+                guard !stopped() else { return nil }
+                if let witness = proven[index] {
+                    if let result = place(index, witness: witness) { return result }
+                    continue
+                }
+                guard !unsafeRunways.contains(index), !searchTried.contains(index) else { continue }
+                guard let runway = initial.checkpointRunway(for: candidates[index], isCancelled: stopped) else {
+                    unsafeRunways.insert(index)
+                    continue
+                }
+                if suffixTried.insert(index).inserted {
+                    var witness: PlayabilityAnalyzer.Witness?
+                    for tape in cues where witness == nil && !stopped() {
+                        for lead: CGFloat in [0, 1, -1] where witness == nil && !stopped() {
+                            witness = PlayabilityAnalyzer.replaySuffix(tape, from: runway, tickLimit: tickLimit,
+                                                                       lead: lead, stopped: stopped)
+                        }
+                    }
+                    if let witness {
+                        if let result = place(index, witness: witness) { return result }
+                        continue
+                    }
+                }
+                if searchOptions.count < 6 { searchOptions.append((index, runway)) }
+            }
+
+            // 後綴重播找不到時才針對少量落點做局部引導和有限搜尋，仍沿用本候選時限。
+            for (index, runway) in searchOptions where !stopped() && searchTried.insert(index).inserted {
+                let now = ProcessInfo.processInfo.systemUptime
+                let localBudget = 0.75 + min(1.5, TimeInterval(finishX - runway.position.x) / 20_000)
+                let searchEnd = now + min(localBudget, (deadline - now) / Double(remaining))
+                func searchStopped() -> Bool { stopped() || ProcessInfo.processInfo.systemUptime >= searchEnd }
+                let hintEnd = searchEnd - min(0.2, (searchEnd - now) * 0.2)
+                let hints = routeHints(from: runway, gaps: gaps, tickLimit: tickLimit, witnessLimit: 1,
+                                       stopped: { searchStopped() || ProcessInfo.processInfo.systemUptime >= hintEnd })
+                var witness = hints.first { hint in
+                    var replay = runway
+                    return replay.replayToFinish(hint, isCancelled: searchStopped)
+                }
+                if witness == nil && !searchStopped() {
+                    var limits = PlayabilityAnalyzer.Limits.forMap(runway.level, compact: true)
+                    limits.maxTicks = tickLimit
+                    limits.timeLimit = searchEnd - ProcessInfo.processInfo.systemUptime
+                    let report = PlayabilityAnalyzer.analyze(continuingFrom: runway, limits: limits,
+                                                             isCancelled: searchStopped)
+                    if report.verdict == .playable && !searchStopped() {
+                        // 分析器已用此緩衝狀態逐 tick 重播，沿用見證即可。
+                        witness = report.witnesses.first
+                    }
+                }
+                if let witness, let result = place(index, witness: witness) { return result }
+            }
+            return nil
+        }
+        for count in counts where !stopped() {
+            if let markers = schedule(after: startX, placing: count), !stopped() { return markers }
+        }
+        try Task.checkCancellation()
+        throw LevelError.invalid("未能確認檢查點間距及安全重生後的通關路線。")
+    }
+
     private func verify(_ map: LevelDocument, gaps: [Gap], viewport: CGSize, parameters: GameParameters,
                         deadline: TimeInterval) throws -> [VerifiedRun] {
         func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
@@ -1272,7 +1441,9 @@ struct MapRecipe: Sendable {
                     throw LevelError.invalid("目前速度下未能確認兩條通關路線及指定人數：\(report.reason)")
                 }
                 if isPrimary { primaryWitnesses = report.witnesses }
-                runs.append(VerifiedRun(rules: rules, start: configuration, witnesses: report.witnesses))
+                let checkpointHints = isPrimary && rules == parameters && size != .xs ? hints : []
+                runs.append(VerifiedRun(rules: rules, start: configuration, witnesses: report.witnesses,
+                                        checkpointHints: checkpointHints))
             }
         }
         return runs

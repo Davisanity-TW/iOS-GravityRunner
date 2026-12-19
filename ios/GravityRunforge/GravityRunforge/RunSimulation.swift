@@ -51,6 +51,12 @@ struct GameParameters: Codable, Hashable, Sendable {
     var computerLookaheadTicks: Int { 36 + computerStrength * 32 }
 }
 
+struct RunWitness: Codable, Equatable, Sendable {
+    // 0 表示第一步之前翻轉；finishTick 是抵達終點時已執行的步數。
+    let flipTicks: [Int]
+    let finishTick: Int
+}
+
 struct RunSimulation {
     enum Status { case running, dead, won }
     static let radius: CGFloat = 14
@@ -80,7 +86,8 @@ struct RunSimulation {
         let boostsSpeed: Bool
     }
     private let solidBuckets: [[Solid]]
-    private let markers: [EditorObject]
+    private var markers: [EditorObject]
+    private let checkpointTerrain: UInt64?
     private static let solidBucketWidth: CGFloat = 160
     private var practiceStart: ForwardState?
     private(set) var position: CGPoint
@@ -92,10 +99,19 @@ struct RunSimulation {
     private(set) var isBlocked = false
     private(set) var viewportWidth: CGFloat = 850
     private var verticalSpeed: CGFloat = 0
-    private var checkpoint: CGPoint
-    private var checkpointGravity: CGFloat
-    private var checkpointSpeed: CGFloat = 0
-    private var checkpointGrounded = true
+    private struct RespawnState {
+        let position: CGPoint
+        let gravity: CGFloat
+        var verticalSpeed: CGFloat = 0
+        var grounded = true
+    }
+    private struct GeneratedCheckpoint {
+        let marker: EditorObject
+        let respawn: RespawnState
+        let context: CheckpointProof.Context
+    }
+    private var checkpoint: RespawnState
+    private var generatedCheckpoints = [GeneratedCheckpoint]()
     private var visited = Set<UUID>()
     private var onSpeedSurface = false
     private var bonusSpeed: CGFloat = 0
@@ -121,6 +137,7 @@ struct RunSimulation {
     }
 
     var speed: CGFloat { movementBaseSpeed + bonusSpeed }
+    var minimumProgressSpeed: CGFloat { isPractice ? movementBaseSpeed : minimumWorldSpeed }
     var isAtRightEdge: Bool {
         !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
     }
@@ -158,12 +175,14 @@ struct RunSimulation {
         minimumWorldSpeed = CGFloat(parameters.singleWorldSpeed)
         boostPerContact = CGFloat(parameters.boostIncrement)
         solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
-        markers = level.objects.filter { raceStart == nil ? $0.kind.isMarker : $0.kind == .finish }
+        let activeMarkers = level.objects.filter { raceStart == nil ? $0.kind.isMarker : $0.kind == .finish }
+        markers = activeMarkers
+        checkpointTerrain = !isPractice && activeMarkers.contains { $0.respawnAnchor?.proof != nil }
+            ? level.objects.checkpointTerrainStamp(height: level.canvasHeight) : nil
         position = start.position
         gravity = start.gravity
         worldProgress = 0
-        checkpoint = position
-        checkpointGravity = gravity
+        checkpoint = RespawnState(position: position, gravity: gravity)
         setViewportWidth(initialViewportWidth ?? viewportWidth)
         if raceStart == nil {
             let onSpeed = try initialSpeedSupport {
@@ -183,13 +202,11 @@ struct RunSimulation {
                                  isCancelled: () -> Bool) throws -> [StartConfiguration] {
         guard let first = candidates.first else { return [] }
         let initial = try RunSimulation(level: level, start: first, initialViewportWidth: viewportWidth,
-                                        parameters: parameters, isCancelled: isCancelled)
+                                        parameters: parameters, isCancelled: isCancelled).withoutCheckpointCapture()
         // 讓每個候選共用同一份碰撞索引，再以實際遊戲物理測量起跑緩衝。
         return try candidates.filter { start in
             var run = initial
-            run.checkpoint = start.position
-            run.checkpointGravity = start.gravity
-            run.restart()
+            run.reset(to: RespawnState(position: start.position, gravity: start.gravity))
             while run.position.x - start.position.x < Self.startRunwayDistance && run.status == .running {
                 if isCancelled() { throw CancellationError() }
                 run.step(Self.tick)
@@ -285,8 +302,8 @@ struct RunSimulation {
     }
 
     mutating func restart() {
-        finishFraction = nil
         if let practiceStart {
+            finishFraction = nil
             position = practiceStart.position
             gravity = practiceStart.gravity
             verticalSpeed = practiceStart.verticalSpeed
@@ -299,18 +316,120 @@ struct RunSimulation {
             followPracticePlayer()
             return
         }
-        position = checkpoint
+        let context = checkpointContext
+        // 由新到舊重驗，只淘汰目前已失效的存點；手工存點或起點仍可作為回退。
+        while let saved = generatedCheckpoints.last {
+            if saved.context == context {
+                reset(to: saved.respawn)
+                return
+            }
+            if let updated = verifiedCheckpoint(for: saved.marker, revalidating: true) {
+                generatedCheckpoints[generatedCheckpoints.count - 1] = updated
+                reset(to: updated.respawn)
+                return
+            }
+            generatedCheckpoints.removeLast()
+        }
+        reset(to: checkpoint)
+    }
+
+    private mutating func reset(to respawn: RespawnState) {
+        finishFraction = nil
+        position = respawn.position
         hasAdvanced = false
         setViewportWidth(viewportWidth)
-        gravity = checkpointGravity
-        verticalSpeed = checkpointSpeed
-        grounded = checkpointGrounded
+        gravity = respawn.gravity
+        verticalSpeed = respawn.verticalSpeed
+        grounded = respawn.grounded
         status = .running
         isBlocked = false
         bonusSpeed = 0
         onSpeedSurface = false
         accumulatedTime = 0
         if grounded { updateSpeedSupport(initialSpeedSupport {}) }
+    }
+
+    func withoutCheckpointCapture() -> Self {
+        var run = self
+        run.markers.removeAll { $0.kind == .checkpoint }
+        run.generatedCheckpoints.removeAll()
+        return run
+    }
+
+    private var checkpointContext: CheckpointProof.Context {
+        .init(viewportWidth: viewportWidth, playerSpeed: movementBaseSpeed, worldSpeed: minimumWorldSpeed,
+              boostIncrement: boostPerContact)
+    }
+
+    func checkpointProof(terrain: UInt64, witness: RunWitness) -> CheckpointProof {
+        .init(terrain: terrain, mapSize: level.mapSize, context: checkpointContext, witness: witness)
+    }
+
+    private func verifiedCheckpoint(for marker: EditorObject, revalidating: Bool = false) -> GeneratedCheckpoint? {
+        // 地形編輯後即使前 200 點安全，也不能採用此存點。
+        guard let proof = marker.respawnAnchor?.proof, proof.terrain == checkpointTerrain,
+              proof.mapSize == level.mapSize,
+              var buffered = checkpointRunway(for: marker, isCancelled: { false }) else { return nil }
+        if revalidating || proof.context != checkpointContext {
+            // 用完成緩衝的同一份物理狀態重播已存輸入。
+            let slowest = CGFloat(GameParameters.speedRange.lowerBound)
+            let tickLimit = Int(ceil(level.dimensions.width / (slowest * Self.tick))) + 2
+            guard proof.witness.finishTick <= tickLimit,
+                  buffered.replayToFinish(proof.witness, isCancelled: { false }) else { return nil }
+        }
+        return GeneratedCheckpoint(marker: marker, respawn: buffered.checkpoint, context: checkpointContext)
+    }
+
+    mutating func replayToFinish(_ witness: RunWitness, isCancelled: () -> Bool,
+                                 onFlip: (CGPoint, CGFloat) -> Void = { _, _ in }) -> Bool {
+        guard witness.finishTick > 0 else { return false }
+        var inputs = witness.flipTicks[...]
+        for tick in 0..<witness.finishTick {
+            guard status == .running, !isCancelled() else { return false }
+            if inputs.first == tick {
+                guard grounded else { return false }
+                onFlip(position, gravity)
+                flip()
+                inputs.removeFirst()
+            }
+            step(Self.tick)
+        }
+        return !isCancelled() && inputs.isEmpty && status == .won
+    }
+
+    func checkpointRunway(for marker: EditorObject, isCancelled: () -> Bool) -> Self? {
+        guard !isPractice, !isCancelled(), marker.kind == .checkpoint,
+              let anchor = marker.respawnAnchor, anchor.x == marker.position.x,
+              anchor.gravity == 1 || anchor.gravity == -1,
+              let support = level.objects.first(where: { $0.id == anchor.supportID }),
+              support.kind == .platform || support.kind == .speed else { return nil }
+        let bounds = support.bounds
+        guard anchor.x > bounds.minX, anchor.x < bounds.maxX else { return nil }
+
+        // 依目前地圖高度找實際支撐面，模擬正式重生與無輸入緩衝。
+        let face = anchor.gravity > 0 ? bounds.minY : bounds.maxY
+        let position = CGPoint(x: anchor.x, y: face - anchor.gravity * Self.radius)
+        let radius = Self.radius
+        let player = CGRect(x: position.x - radius, y: position.y - radius, width: radius * 2, height: radius * 2)
+        let mapBounds = CGRect(origin: .zero, size: level.dimensions)
+        guard mapBounds.contains(player), mapBounds.contains(bounds) else { return nil }
+        let bucket = min(solidBuckets.count - 1, Int(player.minX / Self.solidBucketWidth))
+        guard !solidBuckets[bucket].contains(where: {
+            let overlap = $0.bounds.intersection(player)
+            return !overlap.isNull && overlap.width > 0.000001 && overlap.height > 0.000001
+        }) else { return nil }
+
+        var run = withoutCheckpointCapture()
+        let respawn = RespawnState(position: position, gravity: anchor.gravity)
+        run.checkpoint = respawn
+        // 評估只初始化物理，不能進入正式 restart 的存點重驗。
+        run.reset(to: respawn)
+        while run.position.x - position.x < Self.startRunwayDistance {
+            if isCancelled() { return nil }
+            run.step(Self.tick)
+            guard run.status == .running, !run.isBlocked else { return nil }
+        }
+        return run
     }
 
     private mutating func followPracticePlayer() {
@@ -549,10 +668,16 @@ struct RunSimulation {
         let contacts = markers.filter { $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds) }
         for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
             visited.insert(object.id)
-            checkpoint = position
-            checkpointGravity = gravity
-            checkpointSpeed = verticalSpeed
-            checkpointGrounded = grounded
+            if object.respawnAnchor != nil {
+                if let saved = verifiedCheckpoint(for: object) {
+                    generatedCheckpoints.append(saved)
+                }
+                continue
+            }
+            checkpoint = RespawnState(position: position, gravity: gravity,
+                                      verticalSpeed: verticalSpeed, grounded: grounded)
+            // 手工存點保留原本的重生行為；比它更早的生成存點不再是回退候選。
+            generatedCheckpoints.removeAll()
         }
         let finishContacts = contacts.filter { $0.kind == .finish }
         if !finishContacts.isEmpty {

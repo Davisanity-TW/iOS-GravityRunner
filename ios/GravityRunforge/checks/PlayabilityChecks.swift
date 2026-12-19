@@ -2,6 +2,9 @@ import Foundation
 import CoreGraphics
 
 @main struct PlayabilityChecks {
+    private static let fixtureStartX = LevelDocument.centeredStartX(viewportWidth: 850)
+    private static let fixtureOffset = fixtureStartX - RunSimulation.radius
+
     private static func precondition(_ condition: Bool, _ message: String = "條件未成立", line: Int = #line) {
         guard condition else {
             print("PlayabilityChecks 第 \(line) 行：\(message)")
@@ -10,6 +13,7 @@ import CoreGraphics
     }
 
     static func main() throws {
+        try checkCheckpointContinuation()
         let fork = map(divider: true)
         _ = try run(fork, flips: [])
         _ = try run(fork, flips: [0])
@@ -47,8 +51,9 @@ import CoreGraphics
         precondition(PlayabilityAnalyzer.firstPlayableMap(in: [missingFinish, sampleLevel], viewportRatio: ratio,
                                                           bundledMapID: sampleLevel.id)?.id == sampleLevel.id,
                      "正式遊戲跳過不可玩的地圖，採用後續已驗證地圖")
-        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [fork, sampleLevel], viewportRatio: ratio,
-                                                          bundledMapID: sampleLevel.id)?.id == fork.id,
+        let savedFork = map(divider: true, startX: LevelDocument.centeredStartX(viewportWidth: ratio * fork.canvasHeight))
+        precondition(PlayabilityAnalyzer.firstPlayableMap(in: [savedFork, sampleLevel], viewportRatio: ratio,
+                                                           bundledMapID: sampleLevel.id)?.id == savedFork.id,
                      "已存地圖先抽中且通過分析時，不應被內建地圖取代")
         precondition(PlayabilityAnalyzer.firstPlayableMap(in: [missingFinish], viewportRatio: ratio,
                                                           bundledMapID: nil) == nil,
@@ -100,12 +105,12 @@ import CoreGraphics
         try checkFork(bottleneckReport, level: bottleneck)
         for witness in bottleneckReport.witnesses {
             let trace = try run(bottleneck, flips: witness.flipTicks)
-            precondition(trace.first { $0.x >= 300 }!.y > 160, "兩路應共用下方的瓶頸")
+            precondition(trace.first { $0.x >= fixtureOffset + 300 }!.y > 160, "兩路應共用下方的瓶頸")
         }
 
         var earlyFinish = fork
         for index in earlyFinish.objects.indices where earlyFinish.objects[index].kind == .finish {
-            earlyFinish.objects[index].position.x = 165
+            earlyFinish.objects[index].position.x = fixtureOffset + 165
         }
         precondition(PlayabilityAnalyzer.analyze(level: earlyFinish, viewportWidth: 850).verdict == .playable,
                      "終點位於切片中點之前也應保留分岔證據")
@@ -138,15 +143,17 @@ import CoreGraphics
 
         // 近零視窗的左界會在首 tick 超過玩家右側，兩種起始輸入都無解。
         let tinyWidth = CGFloat.leastNonzeroMagnitude
+        let fixedStart = try fork.validatedStartConfiguration(x: fixtureStartX, isCancelled: { false })
         for flip in [false, true] {
-            var sim = try RunSimulation(level: fork)
-            sim.setViewportWidth(tinyWidth)
+            var sim = try RunSimulation(level: fork, start: fixedStart, initialViewportWidth: tinyWidth)
             if flip { sim.flip() }
             sim.step(1.0 / 120)
             precondition(sim.status == .dead)
         }
-        precondition(PlayabilityAnalyzer.analyze(level: fork, viewportWidth: tinyWidth).verdict == .unplayable)
-        precondition(PlayabilityAnalyzer.analyze(level: oneSurface, viewportWidth: tinyWidth).verdict == .unplayable)
+        precondition(PlayabilityAnalyzer.analyze(level: fork, viewportWidth: tinyWidth,
+                                                 startX: fixtureStartX).verdict == .unplayable)
+        precondition(PlayabilityAnalyzer.analyze(level: oneSurface, viewportWidth: tinyWidth,
+                                                 startX: fixtureStartX).verdict == .unplayable)
 
         precondition(PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 850,
                                                limits: .init(maxTransitions: 1)).verdict == .inconclusive)
@@ -175,18 +182,52 @@ import CoreGraphics
         for width: CGFloat in [.nan, .infinity, 0, -1] {
             precondition(PlayabilityAnalyzer.analyze(level: fork, viewportWidth: width).verdict == .inconclusive)
         }
-        let narrow = PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 100)
+        let narrow = PlayabilityAnalyzer.analyze(level: fork, viewportWidth: 100, startX: fixtureStartX)
         precondition(narrow.verdict == .playable, narrow.reason)
         try checkFork(narrow, level: fork, viewportWidth: 100)
         print("PlayabilityChecks 通過")
     }
 
+    private static func checkCheckpointContinuation() throws {
+        let floor = (0..<5).map {
+            EditorObject(kind: $0 == 0 ? .platform : .speed, position: CGPoint(x: 60 + $0 * 120, y: 260))
+        }
+        let ceiling = (2..<8).map {
+            EditorObject(kind: .platform, position: CGPoint(x: 60 + $0 * 120, y: 40))
+        }
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 300, y: 150), spansMapHeight: true,
+                                  respawnAnchor: CheckpointAnchor(supportID: floor[2].id, x: 300, gravity: 1))
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: 850, y: 74))
+        let level = LevelDocument(name: "緩衝後的完整狀態", objects: floor + ceiling + [marker, finish],
+                                  mapSize: .xs, canvasHeight: 300)
+        let initial = try RunSimulation(level: level, initialViewportWidth: 360)
+        guard let buffered = initial.checkpointRunway(for: marker, isCancelled: { false }) else {
+            precondition(false, "檢查點重生後須能前進 200 點")
+            return
+        }
+        precondition(buffered.forwardState.onSpeedSurface && buffered.visibleLeft > 120)
+        var run = buffered
+        run.flip()
+        var ticks = 0
+        while run.status == .running && ticks < 400 {
+            run.step(RunSimulation.tick)
+            ticks += 1
+        }
+        precondition(run.status == .won)
+        let hint = PlayabilityAnalyzer.Witness(flipTicks: [0], finishTick: ticks)
+        let report = PlayabilityAnalyzer.analyze(continuingFrom: buffered, limits: .init(maxTransitions: ticks),
+                                                 startingWitnesses: [hint], isCancelled: { false })
+        precondition(report.verdict == .playable && report.witnesses == [hint],
+                     "分析器須從含相機與加速狀態的同一份模擬重播")
+        var replay = buffered
+        precondition(replay.replayToFinish(hint, isCancelled: { false }))
+        precondition(PlayabilityAnalyzer.flipCues(for: hint, from: buffered, stopped: { true }) == nil)
+    }
+
     private static func checkFixedOrigin() throws {
-        var offset = map(divider: false)
-        offset.objects[0].position.x += 180
-        offset.objects[1].position.x += 135
-        let report = PlayabilityAnalyzer.analyze(level: offset, viewportWidth: 850)
-        precondition(report.verdict == .unplayable && report.reason.contains("左端"),
+        let offset = map(divider: false)
+        let report = PlayabilityAnalyzer.analyze(level: offset, viewportWidth: 850, startX: RunSimulation.radius)
+        precondition(report.verdict == .unplayable && report.reason.contains("起跑線"),
                      "分析器應拒絕左端空白的地圖")
 
         guard case .start? = report.diagnosticTarget else {
@@ -204,8 +245,9 @@ import CoreGraphics
         }
 
         var short = map(divider: false)
-        short.objects[0].size = 40
-        short.objects[0].position.x = 60
+        // 平台須短到角色離面後在 200 點前墜出畫面。
+        short.objects[0].size = 20
+        short.objects[0].position.x = fixtureOffset + 30
         let shortReport = PlayabilityAnalyzer.analyze(level: short, viewportWidth: 850,
                                                       requiresStartRunway: true)
         precondition(shortReport.verdict == .unplayable && shortReport.reason.contains("200"),
@@ -244,41 +286,42 @@ import CoreGraphics
 
     private static func checkDividerWithoutNewSupport() throws {
         let level = LevelDocument(name: "純通道分岔", objects: [
-            EditorObject(kind: .platform, position: CGPoint(x: 180, y: 434), size: 120),
-            EditorObject(kind: .hazard, position: CGPoint(x: 155, y: 323), size: 20),
-            EditorObject(kind: .finish, position: CGPoint(x: 195, y: 360), size: 20),
-            EditorObject(kind: .finish, position: CGPoint(x: 195, y: 126), size: 42)
+            EditorObject(kind: .platform, position: CGPoint(x: fixtureOffset + 180, y: 434), size: 120),
+            EditorObject(kind: .hazard, position: CGPoint(x: fixtureOffset + 155, y: 323), size: 20),
+            EditorObject(kind: .finish, position: CGPoint(x: fixtureOffset + 195, y: 360), size: 20),
+            EditorObject(kind: .finish, position: CGPoint(x: fixtureOffset + 195, y: 126), size: 42)
         ], mapSize: .xs, canvasHeight: 500)
         let bottom = try run(level, flips: [])
         let top = try run(level, flips: [48])
-        precondition(bottom.first { $0.x >= 155 }!.y > 347 && top.first { $0.x >= 155 }!.y < 299)
+        precondition(bottom.first { $0.x >= fixtureOffset + 155 }!.y > 347 &&
+                     top.first { $0.x >= fixtureOffset + 155 }!.y < 299)
         let report = PlayabilityAnalyzer.analyze(level: level, viewportWidth: 850)
         precondition(report.verdict == .playable && report.witnesses.count == 2, report.reason)
         let crossings = try report.witnesses.map {
-            try run(level, flips: $0.flipTicks).first { $0.x >= 155 }!.y
+            try run(level, flips: $0.flipTicks).first { $0.x >= fixtureOffset + 155 }!.y
         }
         precondition(crossings.min()! <= 299 && crossings.max()! >= 347,
                      "沒有新支撐面時，兩條見證仍必須走隔板的不同通道")
 
         var early = level
-        early.objects[2].position.x = 169
-        early.objects[3].position = CGPoint(x: 166, y: 230)
+        early.objects[2].position.x = fixtureOffset + 169
+        early.objects[3].position = CGPoint(x: fixtureOffset + 166, y: 230)
         let earlyReport = PlayabilityAnalyzer.analyze(level: early, viewportWidth: 850)
         precondition(earlyReport.verdict == .playable && earlyReport.witnesses.count == 2, earlyReport.reason)
         for witness in earlyReport.witnesses {
             let trace = try run(early, flips: witness.flipTicks)
-            precondition((131..<155).contains(trace.last!.x),
+            precondition((131..<155).contains(trace.last!.x - fixtureOffset),
                          "純通道見證應在隔板切片內、中點之前通關")
         }
     }
 
     private static func checkSharedSupports() throws {
-        let floor = EditorObject(kind: .platform, position: CGPoint(x: 180, y: 240), size: 120)
-        let ceiling = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 70), size: 40)
-        let ceilingSeam = EditorObject(kind: .hazard, position: CGPoint(x: 140, y: 70), size: 40)
-        let ceilingEnd = EditorObject(kind: .speed, position: CGPoint(x: 280, y: 50), size: 80)
+        let floor = EditorObject(kind: .platform, position: CGPoint(x: fixtureOffset + 180, y: 240), size: 120)
+        let ceiling = EditorObject(kind: .platform, position: CGPoint(x: fixtureOffset + 60, y: 70), size: 40)
+        let ceilingSeam = EditorObject(kind: .hazard, position: CGPoint(x: fixtureOffset + 140, y: 70), size: 40)
+        let ceilingEnd = EditorObject(kind: .speed, position: CGPoint(x: fixtureOffset + 280, y: 50), size: 80)
         // 終點只伸出天花板 0.001 點，合成關卡的固定步進須先碰到支撐面。
-        let finish = EditorObject(kind: .finish, position: CGPoint(x: 280, y: 84.001), size: 12)
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: fixtureOffset + 280, y: 84.001), size: 12)
         let level = LevelDocument(name: "同一組支撐面", objects: [floor, ceiling, ceilingSeam, ceilingEnd, finish],
                                   mapSize: .xs, canvasHeight: 320)
         let early = try run(level, flips: [0])
@@ -293,7 +336,8 @@ import CoreGraphics
                      "共平面接縫及重複翻轉不可多算路線：\(report.witnesses.map(\.flipTicks))")
     }
 
-    private static func map(divider: Bool, bottleneck: Bool = false) -> LevelDocument {
+    private static func map(divider: Bool, bottleneck: Bool = false,
+                            startX: CGFloat = PlayabilityChecks.fixtureStartX) -> LevelDocument {
         var objects = [
             EditorObject(kind: .platform, position: CGPoint(x: 180, y: 240), size: 120),
             EditorObject(kind: .platform, position: CGPoint(x: 162, y: 45), size: 90),
@@ -306,6 +350,10 @@ import CoreGraphics
             objects.append(EditorObject(kind: .hazard, position: CGPoint(x: 370, y: 75), size: 150))
         } else {
             objects.append(EditorObject(kind: .finish, position: CGPoint(x: 260, y: 104), size: 20))
+        }
+        // 保留起跑到隔板與終點的距離，將地形對齊正式的視窗中央起跑線。
+        for index in objects.indices {
+            objects[index].position.x += startX - RunSimulation.radius
         }
         return LevelDocument(name: "合成關卡", objects: objects, mapSize: .xs, canvasHeight: 300)
     }
@@ -323,8 +371,8 @@ import CoreGraphics
     }
 
     private static func run(_ level: LevelDocument, flips: [Int], viewportWidth: CGFloat = 850) throws -> [CGPoint] {
-        var sim = try RunSimulation(level: level)
-        sim.setViewportWidth(viewportWidth)
+        let start = try level.validatedStartConfiguration(x: fixtureStartX, isCancelled: { false })
+        var sim = try RunSimulation(level: level, start: start, initialViewportWidth: viewportWidth)
         let inputs = Set(flips)
         var used = [Int]()
         var trace = [sim.position]

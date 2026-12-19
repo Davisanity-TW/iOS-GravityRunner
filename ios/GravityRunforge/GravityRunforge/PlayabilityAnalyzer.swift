@@ -4,10 +4,45 @@ import CoreGraphics
 struct PlayabilityAnalyzer {
     enum Verdict: Sendable { case playable, unplayable, inconclusive }
 
-    struct Witness: Sendable {
-        // 0 表示第一步之前翻轉；finishTick 是抵達終點時已執行的步數。
-        let flipTicks: [Int]
-        let finishTick: Int
+    typealias Witness = RunWitness
+
+    struct FlipCue {
+        let x: CGFloat
+        let gravity: CGFloat
+    }
+
+    static func flipCues(for witness: Witness, from initial: RunSimulation, stopped: () -> Bool) -> [FlipCue]? {
+        var run = initial.withoutCheckpointCapture()
+        var cues: [FlipCue] = []
+        let won = run.replayToFinish(witness, isCancelled: stopped) { position, gravity in
+            cues.append(FlipCue(x: position.x, gravity: gravity))
+        }
+        return won ? cues : nil
+    }
+
+    static func replaySuffix(_ cues: [FlipCue], from initial: RunSimulation, tickLimit: Int,
+                             lead: CGFloat, stopped: () -> Bool) -> Witness? {
+        // 重生後的相機及加速和原路線不同，沿 X 重新對時；最後紀錄此趟實際輸入的 tick。
+        var pending = cues.drop(while: { $0.x < initial.position.x })
+        var run = initial.withoutCheckpointCapture()
+        var flips: [Int] = []
+        for tick in 0..<tickLimit {
+            guard run.status == .running, !stopped() else { return nil }
+            if let cue = pending.first {
+                guard run.gravity == cue.gravity, run.position.x <= cue.x + 20 else { return nil }
+                let tolerance = run.speed * CGFloat(RunSimulation.tick) / 2
+                if run.grounded && run.position.x >= cue.x - (run.isBlocked ? tolerance : tolerance + lead) {
+                    run.flip()
+                    flips.append(tick)
+                    pending.removeFirst()
+                }
+            }
+            run.step(RunSimulation.tick)
+            if run.status == .won, !stopped() {
+                return Witness(flipTicks: flips, finishTick: tick + 1)
+            }
+        }
+        return nil
     }
 
     // 置中版 Success-1 在 874 點視窗的輸入，仍依實際視窗和物理重播。
@@ -124,6 +159,24 @@ struct PlayabilityAnalyzer {
                         requiresStartRunway: Bool = false, startingWitnesses: [Witness] = [],
                         continuingFrom start: StartConfiguration? = nil, startX: CGFloat? = nil, isPractice: Bool = false,
                         parameters: GameParameters = .init(), isCancelled: () -> Bool = { Task<Never, Never>.isCancelled }) -> Report {
+        analyze(level: level, viewportWidth: viewportWidth, limits: limits,
+                requiresStartRunway: requiresStartRunway, startingWitnesses: startingWitnesses,
+                continuingFrom: start, startX: startX, isPractice: isPractice, parameters: parameters,
+                isCancelled: isCancelled, simulation: nil)
+    }
+
+    static func analyze(continuingFrom simulation: RunSimulation, limits: Limits,
+                        startingWitnesses: [Witness] = [], isCancelled: () -> Bool) -> Report {
+        analyze(level: simulation.level, viewportWidth: simulation.viewportWidth, limits: limits,
+                requiresStartRunway: false, startingWitnesses: startingWitnesses, continuingFrom: nil,
+                startX: nil, isPractice: false, parameters: .init(), isCancelled: isCancelled,
+                simulation: simulation)
+    }
+
+    private static func analyze(level: LevelDocument, viewportWidth: CGFloat, limits: Limits,
+                                requiresStartRunway: Bool, startingWitnesses: [Witness],
+                                continuingFrom start: StartConfiguration?, startX: CGFloat?, isPractice: Bool,
+                                parameters: GameParameters, isCancelled: () -> Bool, simulation: RunSimulation?) -> Report {
         guard viewportWidth.isFinite, viewportWidth > 0 else {
             return Report(.inconclusive, "視窗寬度必須為有限正數。")
         }
@@ -161,18 +214,24 @@ struct PlayabilityAnalyzer {
         }
 
         var initial: RunSimulation
-        do {
-            let explicitStart = try start ?? startX.map { x in
-                try level.validatedStartConfiguration(x: x, isCancelled: { interruption() != nil })
+        if let simulation {
+            initial = simulation
+        } else {
+            do {
+                let explicitStart = try start ?? startX.map { x in
+                    try level.validatedStartConfiguration(x: x, isCancelled: { interruption() != nil })
+                }
+                initial = try RunSimulation(level: level, isPractice: isPractice, start: explicitStart,
+                                            initialViewportWidth: viewportWidth, parameters: parameters,
+                                            isCancelled: { interruption() != nil })
+            } catch {
+                if let stopped = interruption() { return stopped }
+                return Report(.unplayable, error.localizedDescription,
+                              diagnosticTarget: (error as? LevelError)?.diagnosticTarget)
             }
-            initial = try RunSimulation(level: level, isPractice: isPractice, start: explicitStart, initialViewportWidth: viewportWidth,
-                                        parameters: parameters, isCancelled: { interruption() != nil })
-        } catch {
-            if let stopped = interruption() { return stopped }
-            return Report(.unplayable, error.localizedDescription,
-                          diagnosticTarget: (error as? LevelError)?.diagnosticTarget)
+            initial.setViewportWidth(viewportWidth)
         }
-        initial.setViewportWidth(viewportWidth)
+        initial = initial.withoutCheckpointCapture()
 
         if requiresStartRunway {
             var runway = initial
@@ -204,8 +263,9 @@ struct PlayabilityAnalyzer {
         }
 
         // 觸發終點時玩家右緣至多在最後終點右方一個身寬，且畫面左界每步至少推進世界基速。
-        let minimumProgressSpeed = isPractice ? parameters.playerSpeed : parameters.singleWorldSpeed
-        let completeTicks = Int(ceil(finishSearchDistance(level) / (CGFloat(minimumProgressSpeed) * RunSimulation.tick))) + 2
+        let minimumProgressSpeed = initial.minimumProgressSpeed
+        let remainingDistance = max(0, finishSearchDistance(level) - (simulation?.visibleLeft ?? 0))
+        let completeTicks = Int(ceil(remainingDistance / (minimumProgressSpeed * CGFloat(RunSimulation.tick)))) + 2
         let tickLimit = min(limits.maxTicks ?? completeTicks, completeTicks)
         let initialContact = supports.contact(initial, fromX: initial.position.x)
         var initialRoute = Route()
@@ -219,7 +279,7 @@ struct PlayabilityAnalyzer {
             guard let replayed = replay(witness, initial: initial, slices: slices, supports: supports,
                                         takeStep: { replayHasBudget() && takeStep() }), !shouldStop() else { return nil }
             sawWin = true
-            if start != nil {
+            if start != nil || simulation != nil {
                 return report(.playable, "已重播確認能從此起點抵達終點。", witnesses: [witness])
             }
             if singleFloor {
