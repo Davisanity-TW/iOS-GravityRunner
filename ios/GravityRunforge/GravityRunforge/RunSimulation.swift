@@ -2,7 +2,8 @@ import Foundation
 import CoreGraphics
 
 struct GameParameters: Codable, Hashable, Sendable {
-    static let storageKey = "runner.gameParameters.v1"
+    static let storageKey = "runner.gameParameters.v2"
+    private static let legacyStorageKey = "runner.gameParameters.v1"
     static let speedRange = 120...300
     static let boostRange = 0...120
     static let strengthRange = 1...5
@@ -10,19 +11,25 @@ struct GameParameters: Codable, Hashable, Sendable {
     var playerSpeed = 180
     var computerSpeed = 180
     var singleWorldSpeed = 185
-    var multiplayerWorldSpeed = 180
+    var multiplayerWorldSpeed = 170
     var computerStrength = 3
     var boostIncrement = 60
 
     static func load(from defaults: UserDefaults = .standard) -> Self {
-        guard let data = defaults.data(forKey: storageKey),
-              var value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        let currentData = defaults.data(forKey: storageKey)
+        guard let data = currentData ?? defaults.data(forKey: legacyStorageKey),
+               var value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        // v1 的 180 無法區分舊預設與手調值；僅升版時遷移，v2 可再手調 180。
+        if currentData == nil && value.multiplayerWorldSpeed == 180 {
+            value.multiplayerWorldSpeed = 170
+        }
         value.playerSpeed = Self.clamp(value.playerSpeed, to: speedRange)
         value.computerSpeed = Self.clamp(value.computerSpeed, to: speedRange)
         value.singleWorldSpeed = Self.clamp(value.singleWorldSpeed, to: speedRange)
         value.multiplayerWorldSpeed = Self.clamp(value.multiplayerWorldSpeed, to: speedRange)
         value.computerStrength = Self.clamp(value.computerStrength, to: strengthRange)
         value.boostIncrement = Self.clamp(value.boostIncrement, to: boostRange)
+        if currentData == nil { value.save(to: defaults) }
         return value
     }
 
@@ -62,7 +69,7 @@ struct RunSimulation {
     static let radius: CGFloat = 14
     static let baseSpeed = CGFloat(GameParameters().playerSpeed)
     static let worldSpeed = CGFloat(GameParameters().singleWorldSpeed)
-    static let worldFollowSpeedOffset: CGFloat = 10
+    static let worldFollowSpeedOffset: CGFloat = 40
     static let rightEdgeFraction: CGFloat = 2.0 / 3.0
     static let boostIncrement = CGFloat(GameParameters().boostIncrement)
     static let maximumSpeed: CGFloat = 300

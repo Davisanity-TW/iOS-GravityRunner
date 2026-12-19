@@ -1164,12 +1164,98 @@ final class GravityRunforgeTests: XCTestCase {
         level.objects.append(EditorObject(kind: .speed, position: CGPoint(x: 60, y: 220)))
         let runner = try RunSimulation(level: level, parameters: rules)
         XCTAssertEqual(runner.speed, 235)
-        XCTAssertEqual(runner.effectiveWorldSpeed, 225)
+        XCTAssertEqual(runner.effectiveWorldSpeed, 200)
         let roster = LocalRaceParticipant.configured(from: [.human, .computer, .empty, .empty])
         let starts = Array(try level.startConfigurations().prefix(2))
         let race = try LocalRace(level: level, starts: starts, participants: roster, parameters: rules)
         XCTAssertEqual(race.players.map(\.speed), [210, 150])
         XCTAssertEqual(rules.multiplayerValidation.singleWorldSpeed, 170)
+    }
+
+    func testGameParametersV1MigrationAndV2RoundTrip() throws {
+        let suite = "game-parameters-migration-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(GameParameters.storageKey, "runner.gameParameters.v2")
+        XCTAssertEqual(GameParameters.load(from: defaults), GameParameters())
+        XCTAssertEqual(GameParameters().multiplayerWorldSpeed, 170)
+
+        for oldMultiplayerSpeed in [180, 195] {
+            defaults.removePersistentDomain(forName: suite)
+            let legacy: [String: Int] = [
+                "playerSpeed": 210, "computerSpeed": 150, "singleWorldSpeed": 200,
+                "multiplayerWorldSpeed": oldMultiplayerSpeed, "computerStrength": 5, "boostIncrement": 25
+            ]
+            let data = try JSONSerialization.data(withJSONObject: legacy)
+            defaults.set(data, forKey: "runner.gameParameters.v1")
+            var expected = GameParameters(playerSpeed: 210, computerSpeed: 150, singleWorldSpeed: 200,
+                                          multiplayerWorldSpeed: oldMultiplayerSpeed == 180 ? 170 : 195,
+                                          computerStrength: 5, boostIncrement: 25)
+            XCTAssertEqual(GameParameters.load(from: defaults), expected)
+            let migratedData = try XCTUnwrap(defaults.data(forKey: GameParameters.storageKey))
+            XCTAssertEqual(try JSONDecoder().decode(GameParameters.self, from: migratedData), expected)
+            XCTAssertEqual(GameParameters.load(from: defaults), expected)
+            XCTAssertEqual(defaults.data(forKey: "runner.gameParameters.v1"), data)
+            expected.multiplayerWorldSpeed = 180
+            expected.save(to: defaults)
+            XCTAssertEqual(GameParameters.load(from: defaults), expected, "v2 手調 180 不再遷移")
+            XCTAssertEqual(try JSONDecoder().decode(GameParameters.self, from:
+                XCTUnwrap(defaults.data(forKey: GameParameters.storageKey))), expected)
+        }
+    }
+
+    func testNewWorldParametersProduceActualSoloAndRaceDisplacement() throws {
+        let rails = (0..<16).flatMap { column in
+            [20, 380].map { y in
+                EditorObject(kind: .platform, position: CGPoint(x: column * 120 + 60, y: y))
+            }
+        }
+        var map = LevelDocument(name: "速度位移回歸", objects: rails + [
+            EditorObject(kind: .finish, position: CGPoint(x: 1750, y: 200), spansMapHeight: true)
+        ], mapSize: .xs, canvasHeight: 400)
+        let starts = [
+            StartConfiguration(position: CGPoint(x: 200, y: 346), gravity: 1),
+            StartConfiguration(position: CGPoint(x: 200, y: 54), gravity: -1)
+        ]
+        for boosted in [false, true] {
+            if boosted {
+                map.objects = map.objects.map {
+                    $0.kind == .platform && $0.position.y == 380
+                        ? EditorObject(kind: .speed, position: $0.position) : $0
+                }
+            }
+            var solo = try RunSimulation(level: map, start: starts[0], initialViewportWidth: 400)
+            var race = try LocalRace(level: map, starts: starts)
+            race.setViewportWidth(400)
+            race.press(player: 0)
+            race.press(player: 1)
+            race.advance(3)
+            for _ in 0..<60 {
+                solo.step(RunSimulation.tick)
+                race.advance(RunSimulation.tick)
+            }
+            XCTAssertEqual(solo.status, .running)
+            XCTAssertEqual(race.phase, .running)
+            XCTAssertEqual(solo.position.x - 200, boosted ? 120 : 90, accuracy: 1e-8)
+            XCTAssertEqual(solo.worldProgress, boosted ? 100 : 92.5, accuracy: 1e-8)
+            // 多人第一步以基速接觸加速面，第二步才用最快存活者的 240。
+            XCTAssertEqual(race.worldProgress, boosted ? 99.75 : 85, accuracy: 1e-8)
+            XCTAssertEqual(race.players[0].position.x - 200, boosted ? 119.5 : 90, accuracy: 1e-8)
+            XCTAssertEqual(race.players[1].position.x - 200, 90, accuracy: 1e-8)
+            if boosted {
+                solo.setViewportWidth(20)
+                let left = solo.worldProgress
+                let x = solo.position.x
+                solo.step(RunSimulation.tick)
+                XCTAssertEqual(solo.worldProgress - left, 240 * RunSimulation.tick, accuracy: 1e-8)
+                XCTAssertEqual(solo.position.x - x, 240 * RunSimulation.tick, accuracy: 1e-8)
+                for _ in 0..<240 { race.advance(RunSimulation.tick) }
+                XCTAssertTrue(race.players[0].isAtRightEdge)
+                let progress = race.worldProgress
+                race.advance(RunSimulation.tick)
+                XCTAssertEqual(race.worldProgress - progress, 240 * RunSimulation.tick, accuracy: 1e-8)
+            }
+        }
     }
 
     func testDifferentHumanAndComputerSpeedsCanUseDifferentStarts() {
@@ -1300,11 +1386,14 @@ final class GravityRunforgeTests: XCTestCase {
 
     func testWorldScrollFloorOffsetAndRightEdgeOverride() throws {
         XCTAssertEqual(RunSimulation.baseSpeed, 180)
-        XCTAssertEqual(RunSimulation.worldFollowSpeedOffset, 10)
+        XCTAssertEqual(RunSimulation.worldFollowSpeedOffset, 40)
         XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 180, rightEdgeReached: false), 185)
         XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 180, rightEdgeReached: true), 185)
         XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 190, rightEdgeReached: false), 185)
-        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 240, rightEdgeReached: false), 230)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 225, rightEdgeReached: false), 185)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 226, rightEdgeReached: false), 186)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 240, rightEdgeReached: false), 200)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 300, rightEdgeReached: false), 260)
         XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 240, rightEdgeReached: true), 240)
 
         var solo = try RunSimulation(level: makeLevel())
@@ -1316,9 +1405,13 @@ final class GravityRunforgeTests: XCTestCase {
 
         var baseRace = try startRace(makeLevel(), count: 4)
         baseRace.advance(RunSimulation.tick)
-        XCTAssertEqual(baseRace.worldProgress, 180 * RunSimulation.tick, accuracy: 1e-8)
+        XCTAssertEqual(baseRace.worldProgress, 170 * RunSimulation.tick, accuracy: 1e-8)
         XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 194, rightEdgeReached: false,
-                                                     minimumSpeed: LocalRace.minimumWorldSpeed), 184)
+                                                     minimumSpeed: LocalRace.minimumWorldSpeed), 170)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 211, rightEdgeReached: false,
+                                                     minimumSpeed: LocalRace.minimumWorldSpeed), 171)
+        XCTAssertEqual(RunSimulation.worldScrollSpeed(fastestPlayerSpeed: 150, rightEdgeReached: true,
+                                                     minimumSpeed: LocalRace.minimumWorldSpeed), 170)
 
         var map = makeLevel()
         map.objects.removeAll { $0.position == CGPoint(x: 60, y: 220) }
@@ -1328,7 +1421,7 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(race.players.map(\.speed).max(), 240)
         let progress = race.worldProgress
         race.advance(RunSimulation.tick)
-        XCTAssertEqual(race.worldProgress - progress, 230 * RunSimulation.tick, accuracy: 1e-8)
+        XCTAssertEqual(race.worldProgress - progress, 200 * RunSimulation.tick, accuracy: 1e-8)
     }
 
     func testCenteredStartIgnoresLeftEdgeAndUsesActualViewportWidth() throws {

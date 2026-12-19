@@ -268,7 +268,43 @@ import CoreGraphics
         }
     }
 
+    static func checkParameterStorageVersions() throws {
+        let suite = "run-rules-parameters-" + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            require(false, "須能建立獨立設定測例")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        require(GameParameters.storageKey == "runner.gameParameters.v2", "新版使用 v2 儲存")
+        require(GameParameters.load(from: defaults) == GameParameters(), "無存檔採用新預設")
+        require(GameParameters().playerSpeed == 180 && GameParameters().singleWorldSpeed == 185 &&
+                GameParameters().multiplayerWorldSpeed == 170 && RunSimulation.worldFollowSpeedOffset == 40,
+                "新預設為玩家180、單人185、多人170、偏移40")
+        for custom in [false, true] {
+            defaults.removePersistentDomain(forName: suite)
+            let legacy = custom
+                ? GameParameters(playerSpeed: 205, computerSpeed: 155, singleWorldSpeed: 195,
+                                 multiplayerWorldSpeed: 190, computerStrength: 4, boostIncrement: 35)
+                : GameParameters(multiplayerWorldSpeed: 180)
+            let data = try JSONEncoder().encode(legacy)
+            defaults.set(data, forKey: "runner.gameParameters.v1")
+            var expected = legacy
+            if !custom { expected.multiplayerWorldSpeed = 170 }
+            require(GameParameters.load(from: defaults) == expected, "v1 預設遷移，自訂欄位完整保留")
+            require(GameParameters.load(from: defaults) == expected, "遷移後 v2 重載相同")
+            guard let migrated = defaults.data(forKey: GameParameters.storageKey) else {
+                require(false, "v1 遷移須立即寫入 v2")
+                return
+            }
+            require(try JSONDecoder().decode(GameParameters.self, from: migrated) == expected, "v2 存檔往返")
+            expected.multiplayerWorldSpeed = 180
+            expected.save(to: defaults)
+            require(GameParameters.load(from: defaults) == expected, "v2 手調180不受殘留v1影響")
+        }
+    }
+
     static func main() throws {
+        try checkParameterStorageVersions()
         try checkFullHeightMarkers()
         try checkEditedGeneratedCheckpoint()
         for mirrored in [false, true] {
@@ -289,15 +325,23 @@ import CoreGraphics
         advance(&cruising, 60)
         require(abs(cruising.visibleLeft - initialLeft - 92.5) < 0.000001, "世界以185下限從起跑捲動")
         require(abs(cruising.position.x - cruising.visibleLeft - (initialX - initialLeft) + 2.5) < 0.000001, "基速玩家每秒比世界慢5點")
+        var multiplayerRules = try RunSimulation(level: straight, parameters: GameParameters().multiplayerValidation)
+        advance(&multiplayerRules, 60)
+        require(abs(multiplayerRules.worldProgress - 85) < 0.000001 &&
+                abs(multiplayerRules.position.x - initialX - 90) < 0.000001,
+                "多人驗證共用170下限，半秒世界85點、玩家90點")
         var accelerated = straight
         accelerated.objects = straight.objects.map {
             $0.kind == .platform ? EditorObject(kind: .speed, position: $0.position, size: $0.size) : $0
         }
         var boosted = try RunSimulation(level: accelerated); advance(&boosted, 60)
-        require(abs(boosted.visibleLeft - 115) < 0.000001, "玩家速度240時世界半秒前進115點")
-        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 230, "非右界以玩家速度240扣除偏移量10")
+        require(abs(boosted.visibleLeft - 100) < 0.000001, "玩家速度240時世界半秒前進100點")
+        require(boosted.speed == 240 && boosted.effectiveWorldSpeed == 200, "非右界以玩家速度240扣除偏移量40")
+        require(abs(boosted.position.x - initialX - 120) < 0.000001, "新偏移不改變玩家240的實際位移")
         require(RunSimulation.worldSpeed == 185 && RunSimulation.baseSpeed == 180, "世界基速185、玩家基速180")
-        require(boosted.position.x - boosted.visibleLeft > cruising.position.x - cruising.visibleLeft + 7.49, "加速時追回畫面右方更快")
+        require(abs((boosted.position.x - boosted.visibleLeft) -
+                    (cruising.position.x - cruising.visibleLeft) - 22.5) < 0.000001,
+                "新偏移下加速玩家半秒比基速玩家多追回22.5點")
         for width: CGFloat in [80, 200, 400] {
             boosted = try RunSimulation(level: accelerated); boosted.setViewportWidth(width)
             advance(&boosted, width == 400 ? 3100 : width == 200 ? 1500 : 360)
@@ -321,10 +365,10 @@ import CoreGraphics
             if blockedBoost.isBlocked { break }
         }
         require(sawEdgeBoost && blockedBoost.status == .running && blockedBoost.isBlocked, "加速玩家先到右界再側撞，保留原碰撞")
-        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 230, "側撞離開右界後採用230，不清除玩家加速")
+        require(blockedBoost.speed == 240 && blockedBoost.effectiveWorldSpeed == 200, "側撞離開右界後採用200，不清除玩家加速")
         let blockedLeft = blockedBoost.visibleLeft
         advance(&blockedBoost, 1)
-        require(abs(blockedBoost.visibleLeft - blockedLeft - (230.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以230推進")
+        require(abs(blockedBoost.visibleLeft - blockedLeft - (200.0 / 120.0)) < 0.000001, "側撞後下一120Hz步以200推進")
         var offsetStart = fixture()
         offsetStart.objects[0].position.x = 600
         offsetStart.objects[1].position.x = 1000
@@ -439,11 +483,11 @@ import CoreGraphics
         ceilingOnly.objects[0] = EditorObject(kind: .speed, position: ceilingOnly.objects[0].position, size: 200)
         ceilingOnly.objects.append(EditorObject(kind: .checkpoint, position: CGPoint(x: 80, y: 214), size: 20))
         run = try RunSimulation(level: ceilingOnly)
-        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 230,
+        require(run.forwardState.onSpeedSurface && run.speed == 240 && run.effectiveWorldSpeed == 200,
                 "向上起跑應立即採用下表面的加速和世界速度")
         advance(&run, 1)
         require(run.gravity == -1 && run.grounded && run.forwardState.onSpeedSurface &&
-                run.speed == 240 && run.worldProgress == (230.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
+                run.speed == 240 && run.worldProgress == (200.0 / 120.0), "起跑與世界步進採用相同重力和速度支撐")
         advance(&run, 35); run.flip(); run.restart()
         require(run.position.x > 60 && run.gravity == -1 && run.grounded && run.speed == 240,
                 "取得天花板 checkpoint 後重試恢復其向上附著和加速狀態")
