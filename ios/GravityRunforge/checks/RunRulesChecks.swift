@@ -209,14 +209,20 @@ import CoreGraphics
             terrain: map.objects.checkpointTerrainStamp(height: map.canvasHeight), witness: witness
         )
         map.objects[floor.count + 1] = marker
+        func applyValidation(to run: inout RunSimulation) {
+            if run.needsCheckpointValidation, let validation = run.validateCheckpoints(isCancelled: { false }) {
+                run.applyCheckpointValidation(validation)
+            }
+        }
         func capture(in level: LevelDocument) throws -> RunSimulation {
             var run = try RunSimulation(level: level, initialViewportWidth: 360)
+            applyValidation(to: &run)
             advance(&run, 120)
             return run
         }
         func restarted(in level: LevelDocument) throws -> RunSimulation {
             var run = try capture(in: level)
-            run.restart()
+            require(run.restart(), "存點驗證完成後應能重試")
             return run
         }
         let decoded = try JSONDecoder().decode(LevelDocument.self, from: JSONEncoder().encode(map))
@@ -226,7 +232,8 @@ import CoreGraphics
         let captured = try capture(in: decoded)
         var wider = captured
         wider.setViewportWidth(480)
-        wider.restart()
+        applyValidation(to: &wider)
+        require(wider.restart(), "放寬畫框並重驗後應能重試")
         require(wider.position == original.position, "視窗放寬後仍應從已取得的錨點重生")
         for _ in 0..<200 where wider.position.x - marker.position.x < RunSimulation.startRunwayDistance {
             wider.step(RunSimulation.tick)
@@ -243,7 +250,8 @@ import CoreGraphics
         }
         require(!narrowBuffer.replayToFinish(witness, isCancelled: { false }) && narrowBuffer.status == .dead,
                 "200 點後才被左界追上，仍不得採用此生成存點")
-        narrower.restart()
+        applyValidation(to: &narrower)
+        require(narrower.restart(), "窄畫框重驗完成後應能回退")
         require(manual.bounds.intersects(narrower.playerBounds), "續跑重驗失敗時保留原手工存點")
 
         var resized = decoded
