@@ -64,8 +64,8 @@ struct RunWitness: Codable, Equatable, Sendable {
     let finishTick: Int
 }
 
-struct RunSimulation {
-    enum Status { case running, dead, won }
+struct RunSimulation: Sendable {
+    enum Status: Sendable { case running, dead, won }
     static let radius: CGFloat = 14
     static let baseSpeed = CGFloat(GameParameters().playerSpeed)
     static let worldSpeed = CGFloat(GameParameters().singleWorldSpeed)
@@ -88,7 +88,7 @@ struct RunSimulation {
     private let movementBaseSpeed: CGFloat
     private let minimumWorldSpeed: CGFloat
     private let boostPerContact: CGFloat
-    private struct Solid {
+    private struct Solid: Sendable {
         let bounds: CGRect
         let boostsSpeed: Bool
     }
@@ -106,19 +106,22 @@ struct RunSimulation {
     private(set) var isBlocked = false
     private(set) var viewportWidth: CGFloat = 850
     private var verticalSpeed: CGFloat = 0
-    private struct RespawnState {
+    fileprivate struct RespawnState: Sendable {
         let position: CGPoint
         let gravity: CGFloat
         var verticalSpeed: CGFloat = 0
         var grounded = true
     }
-    private struct GeneratedCheckpoint {
-        let marker: EditorObject
-        let respawn: RespawnState
-        let context: CheckpointProof.Context
+    struct CheckpointValidation: Sendable {
+        fileprivate let levelID: UUID
+        fileprivate let terrain: UInt64
+        fileprivate let context: CheckpointProof.Context
+        fileprivate let respawns: [UUID: RespawnState]
     }
     private var checkpoint: RespawnState
-    private var generatedCheckpoints = [GeneratedCheckpoint]()
+    private var checkpointValidation: CheckpointValidation?
+    private var capturedCheckpoints = [UUID: CGFloat]()
+    private var pendingCheckpoints = [UUID: CGFloat]()
     private var visited = Set<UUID>()
     private var onSpeedSurface = false
     private var bonusSpeed: CGFloat = 0
@@ -289,6 +292,7 @@ struct RunSimulation {
 
     mutating func setViewportWidth(_ width: CGFloat) {
         guard width.isFinite, width > 0 else { return }
+        if viewportWidth != width { checkpointValidation = nil }
         viewportWidth = width
         // 開跑前使用實際視窗定位；開跑後resize只守住右界，不重設追趕進度。
         if isPractice {
@@ -308,7 +312,9 @@ struct RunSimulation {
         onSpeedSurface = false
     }
 
-    mutating func restart() {
+    // false 表示已取得或已碰到的生成存點仍在驗證，呼叫端可等結果再重試。
+    @discardableResult
+    mutating func restart() -> Bool {
         if let practiceStart {
             finishFraction = nil
             position = practiceStart.position
@@ -321,23 +327,18 @@ struct RunSimulation {
             isBlocked = false
             accumulatedTime = 0
             followPracticePlayer()
-            return
+            return true
         }
-        let context = checkpointContext
-        // 由新到舊重驗，只淘汰目前已失效的存點；手工存點或起點仍可作為回退。
-        while let saved = generatedCheckpoints.last {
-            if saved.context == context {
-                reset(to: saved.respawn)
-                return
-            }
-            if let updated = verifiedCheckpoint(for: saved.marker, revalidating: true) {
-                generatedCheckpoints[generatedCheckpoints.count - 1] = updated
-                reset(to: updated.respawn)
-                return
-            }
-            generatedCheckpoints.removeLast()
+        if let validation = checkpointValidation {
+            // 不合用的存點仍留在歷史；恢復畫框後可以再次採用。
+            let latest = capturedCheckpoints.lazy.filter { validation.respawns[$0.key] != nil }
+                .max { $0.value < $1.value }
+            reset(to: latest.flatMap { validation.respawns[$0.key] } ?? checkpoint)
+        } else {
+            guard capturedCheckpoints.isEmpty, pendingCheckpoints.isEmpty else { return false }
+            reset(to: checkpoint)
         }
-        reset(to: checkpoint)
+        return true
     }
 
     private mutating func reset(to respawn: RespawnState) {
@@ -359,32 +360,67 @@ struct RunSimulation {
     func withoutCheckpointCapture() -> Self {
         var run = self
         run.markers.removeAll { $0.kind == .checkpoint }
-        run.generatedCheckpoints.removeAll()
+        run.checkpointValidation = nil
+        run.capturedCheckpoints.removeAll()
+        run.pendingCheckpoints.removeAll()
         return run
     }
 
+    // 修改會影響存點重播的物理時，須遞增此版本。
+    private static let checkpointPhysicsVersion = 1
+
     private var checkpointContext: CheckpointProof.Context {
         .init(viewportWidth: viewportWidth, playerSpeed: movementBaseSpeed, worldSpeed: minimumWorldSpeed,
-              boostIncrement: boostPerContact)
+              boostIncrement: boostPerContact, physicsVersion: Self.checkpointPhysicsVersion,
+              worldFollowSpeedOffset: Self.worldFollowSpeedOffset)
     }
 
     func checkpointProof(terrain: UInt64, witness: RunWitness) -> CheckpointProof {
         .init(terrain: terrain, mapSize: level.mapSize, context: checkpointContext, witness: witness)
     }
 
-    private func verifiedCheckpoint(for marker: EditorObject, revalidating: Bool = false) -> GeneratedCheckpoint? {
+    private func checkpointProof(for marker: EditorObject) -> CheckpointProof? {
         // 地形編輯後即使前 200 點安全，也不能採用此存點。
         guard let proof = marker.respawnAnchor?.proof, proof.terrain == checkpointTerrain,
-              proof.mapSize == level.mapSize,
-              var buffered = checkpointRunway(for: marker, isCancelled: { false }) else { return nil }
-        if revalidating || proof.context != checkpointContext {
-            // 用完成緩衝的同一份物理狀態重播已存輸入。
-            let slowest = CGFloat(GameParameters.speedRange.lowerBound)
-            let tickLimit = Int(ceil(level.dimensions.width / (slowest * Self.tick))) + 2
-            guard proof.witness.finishTick <= tickLimit,
-                  buffered.replayToFinish(proof.witness, isCancelled: { false }) else { return nil }
+              proof.mapSize == level.mapSize else { return nil }
+        return proof
+    }
+
+    var needsCheckpointValidation: Bool {
+        checkpointValidation == nil && markers.contains { checkpointProof(for: $0) != nil }
+    }
+
+    // 用不可變快照在背景驗證；捕獲與重生只讀取結果。
+    func validateCheckpoints(isCancelled: () -> Bool) -> CheckpointValidation? {
+        guard let terrain = checkpointTerrain else { return nil }
+        let context = checkpointContext
+        let slowest = CGFloat(GameParameters.speedRange.lowerBound)
+        let tickLimit = Int(ceil(level.dimensions.width / (slowest * Self.tick))) + 2
+        var respawns = [UUID: RespawnState]()
+        for marker in markers {
+            if isCancelled() { return nil }
+            guard let proof = checkpointProof(for: marker),
+                  var buffered = checkpointRunway(for: marker, isCancelled: isCancelled) else { continue }
+            // 物理條件改變時，從完成 200 點緩衝的同一份狀態重播通關後綴。
+            guard proof.context == context ||
+                    (proof.witness.finishTick <= tickLimit &&
+                     buffered.replayToFinish(proof.witness, isCancelled: isCancelled)) else { continue }
+            respawns[marker.id] = buffered.checkpoint
         }
-        return GeneratedCheckpoint(marker: marker, respawn: buffered.checkpoint, context: checkpointContext)
+        guard !isCancelled() else { return nil }
+        return CheckpointValidation(levelID: level.id, terrain: terrain, context: context, respawns: respawns)
+    }
+
+    mutating func applyCheckpointValidation(_ validation: CheckpointValidation) {
+        guard validation.levelID == level.id, validation.terrain == checkpointTerrain,
+              validation.context == checkpointContext else { return }
+        checkpointValidation = validation
+        // 光束可能已在驗證期間通過；成功後補登，失敗仍可在其他畫框重新捕獲。
+        for (id, x) in pendingCheckpoints where validation.respawns[id] != nil {
+            visited.insert(id)
+            capturedCheckpoints[id] = x
+        }
+        pendingCheckpoints.removeAll()
     }
 
     mutating func replayToFinish(_ witness: RunWitness, isCancelled: () -> Bool,
@@ -429,7 +465,7 @@ struct RunSimulation {
         var run = withoutCheckpointCapture()
         let respawn = RespawnState(position: position, gravity: anchor.gravity)
         run.checkpoint = respawn
-        // 評估只初始化物理，不能進入正式 restart 的存點重驗。
+        // 驗證與正式重生共用相同的物理初始狀態。
         run.reset(to: respawn)
         while run.position.x - position.x < Self.startRunwayDistance {
             if isCancelled() { return nil }
@@ -674,17 +710,23 @@ struct RunSimulation {
         }
         let contacts = markers.filter { $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds) }
         for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
-            visited.insert(object.id)
             if object.respawnAnchor != nil {
-                if let saved = verifiedCheckpoint(for: object) {
-                    generatedCheckpoints.append(saved)
+                if let checkpointValidation {
+                    if checkpointValidation.respawns[object.id] != nil {
+                        visited.insert(object.id)
+                        capturedCheckpoints[object.id] = object.position.x
+                    }
+                } else if checkpointProof(for: object) != nil {
+                    pendingCheckpoints[object.id] = object.position.x
                 }
                 continue
             }
+            visited.insert(object.id)
             checkpoint = RespawnState(position: position, gravity: gravity,
                                       verticalSpeed: verticalSpeed, grounded: grounded)
             // 手工存點保留原本的重生行為；比它更早的生成存點不再是回退候選。
-            generatedCheckpoints.removeAll()
+            capturedCheckpoints.removeAll()
+            pendingCheckpoints.removeAll()
         }
         let finishContacts = contacts.filter { $0.kind == .finish }
         if !finishContacts.isEmpty {

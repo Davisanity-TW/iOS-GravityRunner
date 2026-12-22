@@ -6,10 +6,7 @@ struct PlayabilityAnalyzer {
 
     typealias Witness = RunWitness
 
-    struct FlipCue {
-        let x: CGFloat
-        let gravity: CGFloat
-    }
+    typealias FlipCue = CheckpointProof.EntryRoute.Cue
 
     static func flipCues(for witness: Witness, from initial: RunSimulation, stopped: () -> Bool) -> [FlipCue]? {
         var run = initial.withoutCheckpointCapture()
@@ -95,13 +92,16 @@ struct PlayabilityAnalyzer {
     }
 
     static func analyzeForPlay(_ map: LevelDocument, viewportWidth: CGFloat, bundledMapID: UUID?,
-                               parameters: GameParameters = .init(), deadline: TimeInterval? = nil) -> Report {
-        let hints = map.id == bundledMapID ? bundledSampleWitnesses : []
+                               parameters: GameParameters = .init(), deadline: TimeInterval? = nil,
+                               startingWitnesses: [Witness] = []) -> Report {
         // 先用較小前緣搜尋，未確認時才用剩餘預算擴大搜尋。
         var compactLimits = Limits.forMap(map, compact: true)
         let started = ProcessInfo.processInfo.systemUptime
         let end = min(deadline ?? .infinity, started + max(24, compactLimits.timeLimit))
-        compactLimits.timeLimit = min(compactLimits.timeLimit, end - started)
+        let generated = generatedEntryWitnesses(in: map, viewportWidth: viewportWidth, parameters: parameters,
+                                                stopped: { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= end })
+        let hints = startingWitnesses + (map.id == bundledMapID ? bundledSampleWitnesses : []) + generated
+        compactLimits.timeLimit = min(compactLimits.timeLimit, end - ProcessInfo.processInfo.systemUptime)
         guard compactLimits.timeLimit > 0 else { return Report(.inconclusive, "分析逾時，無法確認通關路線。") }
         let compact = analyze(level: map, viewportWidth: viewportWidth, limits: compactLimits,
                               requiresStartRunway: true, startingWitnesses: hints, parameters: parameters)
@@ -112,7 +112,31 @@ struct PlayabilityAnalyzer {
         expandedLimits.timeLimit = min(expandedLimits.timeLimit, remaining)
         guard expandedLimits.timeLimit > 0 else { return compact }
         return analyze(level: map, viewportWidth: viewportWidth, limits: expandedLimits, requiresStartRunway: true,
-                       parameters: parameters)
+                       startingWitnesses: startingWitnesses + generated, parameters: parameters)
+    }
+
+    static func generatedEntryWitnesses(in map: LevelDocument, viewportWidth: CGFloat, parameters: GameParameters,
+                                        stopped: () -> Bool) -> [Witness] {
+        guard let routes = map.objects.lazy.compactMap({ $0.respawnAnchor?.proof?.entryRoutes }).first,
+              !routes.isEmpty, !stopped(), viewportWidth.isFinite, viewportWidth > 0,
+              let initial = try? RunSimulation(level: map, initialViewportWidth: viewportWidth,
+                                               parameters: parameters, isCancelled: stopped) else { return [] }
+        let tickLimit = Int(ceil(map.dimensions.width / (initial.minimumProgressSpeed * RunSimulation.tick))) + 2
+        var hints: [Witness] = []
+        for route in routes.prefix(2) where !stopped() {
+            var replay = initial.withoutCheckpointCapture()
+            if route.witness.finishTick <= tickLimit && replay.replayToFinish(route.witness, isCancelled: stopped) {
+                hints.append(route.witness)
+                continue
+            }
+            for lead: CGFloat in [0, 1, -1] where !stopped() {
+                if let witness = replaySuffix(route.cues, from: initial, tickLimit: tickLimit, lead: lead, stopped: stopped) {
+                    hints.append(witness)
+                    break
+                }
+            }
+        }
+        return hints
     }
 
     static func verifiedStarts(in map: LevelDocument, runway: [StartConfiguration], viewportWidth: CGFloat,

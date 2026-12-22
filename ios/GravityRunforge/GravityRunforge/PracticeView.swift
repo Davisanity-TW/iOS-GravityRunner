@@ -352,6 +352,8 @@ struct RunMapPicker: View {
         let starts: [StartConfiguration]
         let humanCandidates: [StartConfiguration]
         let computerCandidates: [StartConfiguration]
+        let checkedWidth: CGFloat
+        let witnesses: [RunWitness]
 
         var id: UUID { map.id }
     }
@@ -375,7 +377,9 @@ struct RunMapPicker: View {
                               computerCandidates: selection.computerCandidates,
                               participants: participants, parameters: parameters)
             } else {
-                GameView(level: selection.map, showsMapName: true, start: selection.starts.first, parameters: parameters)
+                SingleRunView(level: selection.map, showsMapName: true, start: selection.starts.first,
+                              parameters: parameters, checkedWidth: selection.checkedWidth,
+                              witnesses: selection.witnesses, back: { self.selection = nil })
             }
         } else {
             GeometryReader { screen in
@@ -508,9 +512,25 @@ struct RunMapPicker: View {
             }
             guard scanID == requestID, !Task.isCancelled else { return }
             if starts.count == count {
+                let playableMap: LevelDocument
+                do {
+                    if roster == nil {
+                        playableMap = try await cache.singleRunMap(for: human)
+                    } else {
+                        playableMap = map
+                    }
+                } catch {
+                    guard scanID == requestID, !Task.isCancelled else { return }
+                    notice = [notice, "\(map.name)：\(error.localizedDescription)"].compactMap { $0 }.joined(separator: "\n")
+                    continue
+                }
+                guard scanID == requestID, !Task.isCancelled else { return }
                 // 多人僅保留驗證候選，不把掃描時的分配固定成每局起點；單人沿用原行為。
-                entries.append(Entry(map: map, starts: roster == nil ? starts : [],
-                                     humanCandidates: human.starts, computerCandidates: computerStarts))
+                entries.append(Entry(map: playableMap, starts: roster == nil ? starts : [],
+                                     humanCandidates: human.starts, computerCandidates: computerStarts,
+                                     checkedWidth: viewportRatio * map.canvasHeight, witnesses: human.report.witnesses))
+            } else if roster == nil && map.hasGeneratedCheckpoints {
+                notice = [notice, "\(map.name)：未能確認可玩路線及生成檢查點。"].compactMap { $0 }.joined(separator: "\n")
             }
         }
         finished = true
@@ -530,6 +550,7 @@ final class MapMetadataCache {
 
     private(set) var warmup: Task<Void, Never>?
     private var tasks: [Key: Task<Item, Never>] = [:]
+    private var singleRunTasks: [Key: (id: UUID, task: Task<LevelDocument, Error>)] = [:]
     private var practiceTasks: [Key: Task<[RunSimulation.PracticeSection]?, Never>] = [:]
 
     struct Key: Hashable {
@@ -587,6 +608,7 @@ final class MapMetadataCache {
         for key in Array(tasks.keys) where revisions[key.id] != key.revision ||
             key.ratio != ratio || !rules.contains(key.parameters) {
             tasks.removeValue(forKey: key)?.cancel()
+            singleRunTasks.removeValue(forKey: key)?.task.cancel()
             practiceTasks.removeValue(forKey: key)?.cancel()
         }
         warmup = Task {
@@ -619,6 +641,23 @@ final class MapMetadataCache {
         }
         tasks[key] = task
         return await task.value
+    }
+
+    func singleRunMap(for item: Item) async throws -> LevelDocument {
+        guard item.map.hasGeneratedCheckpoints else { return item.map }
+        if let pending = singleRunTasks[item.key] { return try await pending.task.value }
+        let id = UUID()
+        let task = Task.detached(priority: .utility) {
+            try MapRecipe.preparingCheckpoints(in: item.map, viewportWidth: item.key.ratio * item.map.canvasHeight,
+                                               parameters: item.key.parameters, witnesses: item.report.witnesses)
+        }
+        singleRunTasks[item.key] = (id, task)
+        do {
+            return try await task.value
+        } catch {
+            if singleRunTasks[item.key]?.id == id { singleRunTasks.removeValue(forKey: item.key) }
+            throw error
+        }
     }
 
     func sections(for item: Item) async -> [RunSimulation.PracticeSection]? {

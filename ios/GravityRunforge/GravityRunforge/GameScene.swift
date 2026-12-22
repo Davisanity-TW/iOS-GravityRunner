@@ -75,6 +75,8 @@ final class GameScene: SKScene {
     private var lastUpdate: TimeInterval?
     private var runningFramePhase: TimeInterval = 0
     private var active = false
+    private var checkpointValidationTask: Task<Void, Never>?
+    private var waitingForCheckpointRestart = false
 
     private let isPractice: Bool
     private let practiceSection: RunSimulation.PracticeSection?
@@ -108,6 +110,8 @@ final class GameScene: SKScene {
         super.init(coder: coder)
     }
 
+    deinit { checkpointValidationTask?.cancel() }
+
     override func didMove(to view: SKView) {
         guard followCamera.parent == nil else { return }
         addChild(followCamera)
@@ -136,6 +140,7 @@ final class GameScene: SKScene {
         size = CGSize(width: viewport.width * document.canvasHeight / viewport.height,
                       height: document.canvasHeight)
         scaleMode = .aspectFit
+        let previousWidth = run?.viewportWidth
         if run == nil {
             do {
                 run = try RunSimulation(level: document, isPractice: isPractice, section: practiceSection,
@@ -144,8 +149,27 @@ final class GameScene: SKScene {
         } else {
             run?.setViewportWidth(size.width)
         }
+        if previousWidth != run?.viewportWidth { prepareCheckpoints() }
         message.position = CGPoint(x: 0, y: -size.height / 2 + 24)
         render()
+    }
+
+    private func prepareCheckpoints() {
+        checkpointValidationTask?.cancel()
+        checkpointValidationTask = nil
+        guard let snapshot = run, snapshot.needsCheckpointValidation else { return }
+        checkpointValidationTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .userInitiated) {
+                snapshot.validateCheckpoints(isCancelled: { Task.isCancelled })
+            }
+            let validation = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, let validation else { return }
+            self.run?.applyCheckpointValidation(validation)
+            if self.waitingForCheckpointRestart { self.restartFromCheckpoint() }
+        }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { activate() }
@@ -156,7 +180,7 @@ final class GameScene: SKScene {
     }
 
     func activate() {
-        guard active else { return }
+        guard active, !waitingForCheckpointRestart else { return }
         let wasRunning = run?.status == .running
         // 輸入與畫面共用單調時鐘，先補跑到點擊時刻再判斷能否翻轉。
         advance(to: CACurrentMediaTime())
@@ -170,7 +194,7 @@ final class GameScene: SKScene {
     }
 
     func restartFromCheckpoint() {
-        run?.restart()
+        waitingForCheckpointRestart = run?.restart() == false
         lastUpdate = nil
         runningFramePhase = 0
         render()
@@ -182,6 +206,8 @@ final class GameScene: SKScene {
         let section = usePracticeSection ? practiceSection : nil
         run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start,
                                  initialViewportWidth: size.width, parameters: parameters)
+        waitingForCheckpointRestart = false
+        prepareCheckpoints()
         lastUpdate = nil
         runningFramePhase = 0
         render()
@@ -199,7 +225,7 @@ final class GameScene: SKScene {
     }
 
     private func advance(to time: TimeInterval) {
-        guard time.isFinite else { return }
+        guard time.isFinite, !waitingForCheckpointRestart else { return }
         if let lastUpdate {
             guard time >= lastUpdate else { return }
             let elapsed = min(time - lastUpdate, 0.1)
@@ -220,6 +246,10 @@ final class GameScene: SKScene {
         followCamera.position = CGPoint(
             x: run.cameraCenterX,
             y: run.level.canvasHeight / 2)
+        if waitingForCheckpointRestart {
+            message.text = "確認生成檢查點…"
+            return
+        }
         switch run.status {
         case .running: message.text = run.isBlocked ? "被擋住了 · 翻轉脫困" : "點擊翻轉重力"
         case .dead: message.text = "失敗了 · 點擊從檢查點重試"

@@ -72,17 +72,32 @@ struct CheckpointAnchor: Codable, Equatable, Sendable {
 }
 
 struct CheckpointProof: Codable, Equatable, Sendable {
+    struct EntryRoute: Codable, Equatable, Sendable {
+        struct Cue: Codable, Equatable, Sendable {
+            let x: CGFloat
+            let gravity: CGFloat
+        }
+
+        let witness: RunWitness
+        let cues: [Cue]
+    }
+
     struct Context: Codable, Equatable, Sendable {
         let viewportWidth: CGFloat
         let playerSpeed: CGFloat
         let worldSpeed: CGFloat
         let boostIncrement: CGFloat
+        // 舊存檔缺少這兩欄，解碼為 nil，不能直接沿用其見證。
+        var physicsVersion: Int? = nil
+        var worldFollowSpeedOffset: CGFloat? = nil
     }
 
     var terrain: UInt64
     let mapSize: MapSizeOption
     var context: Context?
     let witness: RunWitness
+    // 只在一個標記上保存生成時的入口路線，供選圖在不同物理條件下重播。
+    var entryRoutes: [EntryRoute]? = nil
 }
 
 struct EditorObject: Identifiable, Codable, Equatable {
@@ -275,6 +290,9 @@ struct StartConfiguration: Equatable, Sendable {
 
 extension LevelDocument {
     var dimensions: CGSize { mapSize.canvasSize(height: canvasHeight) }
+    var hasGeneratedCheckpoints: Bool {
+        objects.contains { $0.kind == .checkpoint && $0.respawnAnchor != nil }
+    }
 
     func editorObjects(at height: CGFloat) -> [EditorObject] {
         // 載入存檔時保留 X；格點吸附只發生在使用者放置、拖曳或縮放時。

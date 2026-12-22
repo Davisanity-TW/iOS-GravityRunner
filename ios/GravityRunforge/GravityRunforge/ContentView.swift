@@ -632,6 +632,102 @@ struct RunPauseOverlay: View {
     }
 }
 
+struct SingleRunView: View {
+    let level: LevelDocument
+    var showsMapName = false
+    var start: StartConfiguration? = nil
+    var parameters: GameParameters = .load()
+    var checkedWidth: CGFloat? = nil
+    var witnesses: [RunWitness] = []
+    var back: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var ready: LevelDocument? = nil
+    @State private var launchStart: StartConfiguration? = nil
+    @State private var failure: String? = nil
+
+    var body: some View {
+        if !level.hasGeneratedCheckpoints {
+            GameView(level: level, showsMapName: showsMapName, start: start, parameters: parameters)
+        } else {
+            GeometryReader { frame in
+                let width = frame.size.height > 0 ? frame.size.width * level.canvasHeight / frame.size.height : 0
+                Group {
+                    if let ready {
+                        GameView(level: ready, showsMapName: showsMapName, start: launchStart, parameters: parameters)
+                    } else {
+                        VStack(spacing: 16) {
+                            if let failure {
+                                Text(failure).multilineTextAlignment(.center)
+                            } else {
+                                ProgressView("確認生成檢查點…").tint(.cyan)
+                            }
+                            BackButton { if let back { back() } else { dismiss() } }
+                        }
+                        .padding()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .task(id: width) { await prepare(width: width) }
+            }
+            .ignoresSafeArea()
+            .background(.black)
+            .foregroundStyle(.white)
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private func prepare(width: CGFloat) async {
+        // 已開跑後由 GameScene resize；不得換掉 scene 或丟失捕獲歷史。
+        guard ready == nil, width.isFinite, width > 0, !Task.isCancelled else { return }
+        failure = nil
+        if width == checkedWidth {
+            launchStart = start
+            ready = level
+            return
+        }
+        let map = level
+        let rules = parameters
+        let previousWitnesses = witnesses
+        let needsStartCheck = checkedWidth.map { abs($0 - width) >= 0.001 } ?? false
+        let isPlaytest = checkedWidth == nil
+        let task = Task.detached(priority: .userInitiated) {
+            let primary = try map.validatedStartConfiguration(x: LevelDocument.centeredStartX(viewportWidth: width),
+                                                               isCancelled: { Task.isCancelled })
+            var hints = previousWitnesses
+            if needsStartCheck {
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: width, bundledMapID: nil,
+                                                               parameters: rules, startingWitnesses: hints)
+                guard report.verdict == .playable else {
+                    throw LevelError.invalid("目前遊戲畫框無法確認可安全起跑及通關。")
+                }
+                hints = report.witnesses
+            } else if isPlaytest {
+                let generated = PlayabilityAnalyzer.generatedEntryWitnesses(in: map, viewportWidth: width,
+                                                                            parameters: rules, stopped: { Task.isCancelled })
+                let report = PlayabilityAnalyzer.analyze(level: map, viewportWidth: width, limits: .forMap(map, compact: true),
+                                                         requiresStartRunway: true, startingWitnesses: generated,
+                                                         continuingFrom: primary, parameters: rules)
+                guard report.verdict == .playable else {
+                    throw LevelError.invalid("目前試玩畫框無法確認能從起點抵達生成檢查點及終點。")
+                }
+                hints = report.witnesses
+            }
+            return try MapRecipe.preparingCheckpoints(in: map, viewportWidth: width, parameters: rules, witnesses: hints)
+        }
+        do {
+            let prepared = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            guard !Task.isCancelled else { return }
+            launchStart = needsStartCheck ? nil : start
+            ready = prepared
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = error.localizedDescription
+        }
+    }
+}
+
 struct GameView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -725,7 +821,7 @@ private struct EditorView: View {
     @State private var storageReady = false
     @State private var editorError: String?
     @State private var playtestMap: SavedMap?
-    @State private var analysisTask: Task<(PlayabilityAnalyzer.Report, Int?), Never>?
+    @State private var analysisTask: Task<(PlayabilityAnalyzer.Report, Int?, String?), Never>?
     @State private var analysisMessage: String?
     @State private var analysisTarget: LevelDocument.DiagnosticTarget?
     @State private var analysisFocus: CGPoint?
@@ -844,7 +940,9 @@ private struct EditorView: View {
                             Button {
                                 let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
                                 do {
-                                    try map.validateForPlay(startX: LevelDocument.centeredStartX(viewportWidth: gameViewportWidth))
+                                    if !map.hasGeneratedCheckpoints {
+                                        try map.validateForPlay(startX: LevelDocument.centeredStartX(viewportWidth: gameViewportWidth))
+                                    }
                                     playtestMap = map
                                 } catch { editorError = error.localizedDescription }
                             } label: {
@@ -1140,7 +1238,7 @@ private struct EditorView: View {
                 autoSaveIfNeeded()
             }
         }
-        .fullScreenCover(item: $playtestMap) { map in GameView(level: map) }
+        .fullScreenCover(item: $playtestMap) { map in SingleRunView(level: map) }
         .onDisappear {
             analysisTask?.cancel(); analysisTask = nil; startTask?.cancel(); startTask = nil
             generationHandoff.hideToast()
@@ -1363,19 +1461,26 @@ private struct EditorView: View {
         let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
         let parameters = GameParameters.load()
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
-        let task = Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) { () -> (PlayabilityAnalyzer.Report, Int?, String?) in
             let report = PlayabilityAnalyzer.analyze(level: map, viewportWidth: viewportWidth, limits: .forMap(map),
                                                       requiresStartRunway: true, parameters: parameters) { Task.isCancelled }
             guard report.verdict == .playable,
                   let runway = try? map.runwayStarts(viewportWidth: viewportWidth, parameters: parameters, isCancelled: { Task.isCancelled })
-            else { return (report, Optional<Int>.none) }
+            else { return (report, nil, nil) }
             let starts = PlayabilityAnalyzer.verifiedStarts(in: map, runway: runway, viewportWidth: viewportWidth,
-                                                             report: report, parameters: parameters)
-            return (report, LevelDocument.supportedStarts(from: starts).count)
+                                                              report: report, parameters: parameters)
+            let capacity = LevelDocument.supportedStarts(from: starts).count
+            do {
+                _ = try MapRecipe.preparingCheckpoints(in: map, viewportWidth: viewportWidth, parameters: parameters,
+                                                       witnesses: report.witnesses)
+                return (report, capacity, nil)
+            } catch {
+                return (report, capacity, error.localizedDescription)
+            }
         }
         analysisTask = task
         Task { @MainActor in
-            let (report, capacity) = await task.value
+            let (report, capacity, checkpointFailure) = await task.value
             guard !task.isCancelled else { return }
             analysisTask = nil
             guard objects == map.objects, mapHeight == map.canvasHeight, mapSizeOption == map.mapSize,
@@ -1393,7 +1498,8 @@ private struct EditorView: View {
             }
             verifiedPlayerCapacity = capacity
             analysisTarget = report.diagnosticTarget
-            analysisMessage = "\(title)\n\(report.reason)\n檢查視窗寬度：\(Int(viewportWidth)) 點；更換裝置或視窗後需重新檢查。"
+            let result = checkpointFailure.map { "單人不可用：\($0)" } ?? title
+            analysisMessage = "\(result)\n\(report.reason)\n檢查視窗寬度：\(Int(viewportWidth)) 點；更換裝置或視窗後需重新檢查。"
         }
     }
 
