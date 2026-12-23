@@ -1088,6 +1088,7 @@ private struct EditorView: View {
                                         let mapSize = mapSizeOption.canvasSize(height: mapHeight)
                                         for point in points {
                                             var object = EditorObject(kind: kind, position: point,
+                                                                      size: kind.editorDefaultSize,
                                                                       spansMapHeight: kind.isMarker ? true : nil)
                                             object.position = object.editorPlacement(at: point, in: mapSize)
                                             if !objects.contains(where: { $0.kind == kind && $0.position == object.position &&
@@ -1902,7 +1903,7 @@ private struct EditorPaintOverlay: View {
     let onPaint: (EditorObjectKind, [CGPoint]) -> Void
     let onErase: ([CGPoint]) -> Void
     let onBlankTap: () -> Void
-    private let cell: CGFloat = 40
+    private var cell: CGFloat { paintKind?.editorGridSpacing ?? 20 }
     @State private var lastPoint: CGPoint?
     @State private var isPainting = false
 
@@ -1952,7 +1953,7 @@ private struct EditorPaintOverlay: View {
         return (0...steps).compactMap { index in
             let progress = CGFloat(index) / CGFloat(steps)
             let touch = CGPoint(x: startInMap.x + dx * progress, y: startInMap.y + dy * progress)
-            let point = isErasing ? touch : touch.snappedToGrid
+            let point = isErasing ? touch : touch.snappedToGrid(spacing: cell)
             let key = "\(point.x):\(point.y)"
             guard seen.insert(key).inserted else { return nil }
             return point
@@ -2006,7 +2007,7 @@ private struct EditorScrollBars: View {
 struct MapGrid: View {
     let mapSize: CGSize
     let startPosition: CGPoint?
-    private let cell: CGFloat = 40
+    private let cell: CGFloat = 20
 
     var body: some View {
         Canvas { context, _ in
@@ -2066,8 +2067,8 @@ struct MapGrid: View {
 }
 
 private extension EditorObject {
-    func editorPlacement(at point: CGPoint, in mapSize: CGSize) -> CGPoint {
-        var snapped = kind.snappedPlacement(point, tileSize: size)
+    func editorPlacement(at point: CGPoint, in mapSize: CGSize, horizontalStep: CGFloat? = nil) -> CGPoint {
+        var snapped = kind.snappedPlacement(point, tileSize: size, horizontalStep: horizontalStep)
             .clampedToMap(size: mapSize, footprint: footprint)
         if isFullHeightMarker { snapped.y = mapSize.height / 2 }
         return snapped
@@ -2075,7 +2076,8 @@ private extension EditorObject {
 
     func resizedInEditor(by scale: CGFloat, mapSize: CGSize) -> EditorObject {
         guard scale != 1 else { return self }
-        let snappedSize = min(max((size * scale).snappedToGrid, 40), 200)
+        let step = kind.editorGridSpacing
+        let snappedSize = min(max((size * scale).snappedToGrid(spacing: step), step), 200)
         guard snappedSize != size else { return self }
         var resized = self
         resized.size = snappedSize
@@ -2185,9 +2187,13 @@ private struct EditorObjectHandle: View {
                     guard let dragStart else { return }
                     let proposed = CGPoint(
                         x: dragStart.x + value.translation.width / max(zoom, 0.01),
-                        y: (dragStart.y + value.translation.height / max(zoom, 0.01)).snappedToGrid
+                        y: (dragStart.y + value.translation.height / max(zoom, 0.01))
+                            .snappedToGrid(spacing: object.kind.editorGridSpacing)
                     )
-                    object.position = object.editorPlacement(at: proposed, in: mapSize)
+                    object.position = object.editorPlacement(
+                        at: proposed, in: mapSize,
+                        horizontalStep: object.kind.isSolid ? object.kind.editorGridSpacing : nil
+                    )
                 }
                 .onEnded { _ in
                     dragStart = nil

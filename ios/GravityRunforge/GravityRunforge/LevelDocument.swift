@@ -17,6 +17,10 @@ enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
 
     var isSolid: Bool { self == .platform || self == .speed || self == .hazard }
 
+    // 僅供手動編輯使用；不改模型預設值、既有存檔或其他 caller。
+    var editorGridSpacing: CGFloat { isSolid ? 20 : 40 }
+    var editorDefaultSize: CGFloat { editorGridSpacing }
+
     // 保留出生點的解碼值以讀取舊地圖，新地圖不再提供此工具。
     static let paletteKinds = allCases.filter { $0 != .spawn }
 
@@ -28,11 +32,12 @@ enum EditorObjectKind: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    func snappedPlacement(_ point: CGPoint, tileSize: CGFloat = 40) -> CGPoint {
+    func snappedPlacement(_ point: CGPoint, tileSize: CGFloat = 40, horizontalStep: CGFloat? = nil) -> CGPoint {
         guard aspectRatio > 1 || self == .hazard else { return point.snappedToGrid }
         let width = tileSize * aspectRatio
+        let step = horizontalStep ?? width
         return CGPoint(
-            x: ((point.x - width / 2) / width).rounded() * width + width / 2,
+            x: ((point.x - width / 2) / step).rounded() * step + width / 2,
             y: point.y
         )
     }
@@ -227,7 +232,11 @@ struct LevelDocument: Identifiable, Codable {
 
 extension CGPoint {
     var snappedToGrid: CGPoint {
-        CGPoint(x: (x / 40).rounded() * 40, y: (y / 40).rounded() * 40)
+        snappedToGrid(spacing: 40)
+    }
+
+    func snappedToGrid(spacing: CGFloat) -> CGPoint {
+        CGPoint(x: x.snappedToGrid(spacing: spacing), y: y.snappedToGrid(spacing: spacing))
     }
 
     func clampedToMap(size: CGSize, objectSize: CGFloat) -> CGPoint {
@@ -248,7 +257,11 @@ extension CGPoint {
 
 extension CGFloat {
     var snappedToGrid: CGFloat {
-        (self / 40).rounded() * 40
+        snappedToGrid(spacing: 40)
+    }
+
+    func snappedToGrid(spacing: CGFloat) -> CGFloat {
+        (self / spacing).rounded() * spacing
     }
 }
 
