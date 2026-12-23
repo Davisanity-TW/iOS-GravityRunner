@@ -8,13 +8,25 @@ struct PlayabilityAnalyzer {
 
     typealias FlipCue = CheckpointProof.EntryRoute.Cue
 
-    static func flipCues(for witness: Witness, from initial: RunSimulation, stopped: () -> Bool) -> [FlipCue]? {
+    static func flipCues(for witness: Witness, from initial: RunSimulation,
+                         onGround: ((CGPoint, CGFloat) -> Void)? = nil,
+                         stopped: () -> Bool) -> [FlipCue]? {
         var run = initial.withoutCheckpointCapture()
         var cues: [FlipCue] = []
-        let won = run.replayToFinish(witness, isCancelled: stopped) { position, gravity in
-            cues.append(FlipCue(x: position.x, gravity: gravity))
+        guard witness.finishTick > 0 else { return nil }
+        var inputs = witness.flipTicks[...]
+        for tick in 0..<witness.finishTick {
+            guard run.status == .running, !stopped() else { return nil }
+            if run.grounded && !run.isBlocked { onGround?(run.position, run.gravity) }
+            if inputs.first == tick {
+                guard run.grounded else { return nil }
+                cues.append(FlipCue(x: run.position.x, gravity: run.gravity))
+                run.flip()
+                inputs.removeFirst()
+            }
+            run.step(RunSimulation.tick)
         }
-        return won ? cues : nil
+        return !stopped() && inputs.isEmpty && run.status == .won ? cues : nil
     }
 
     static func replaySuffix(_ cues: [FlipCue], from initial: RunSimulation, tickLimit: Int,
@@ -649,10 +661,6 @@ private extension PlayabilityAnalyzer {
         let channel: Int
     }
 
-    enum SupportContact: Hashable {
-        case none, ambiguous, surface(Int)
-    }
-
     struct Route: Equatable {
         var channels = [Int: Set<Int>]()
         var groups = Set<Int>()
@@ -963,98 +971,6 @@ private extension PlayabilityAnalyzer {
         }
     }
 
-    struct SupportMap {
-        private struct Height: Hashable {
-            let centerY: CGFloat
-            let downward: Bool
-        }
-
-        private struct Surface {
-            let height: Height
-            let playerX: ClosedRange<CGFloat>
-        }
-
-        private var surfaces = [Surface]()
-        private var surfacesByHeight = [Height: [Int]]()
-
-        init?(level: LevelDocument, shouldStop: () -> Bool) {
-            let solids = level.objects.filter { $0.kind.isSolid }.map(\.bounds)
-            let radius = RunSimulation.radius
-            for downward in [true, false] {
-                var faces: [(y: CGFloat, left: CGFloat, right: CGFloat)] = solids.map {
-                    (downward ? $0.minY : $0.maxY, $0.minX, $0.maxX)
-                }
-                faces.sort { $0.y == $1.y ? $0.left < $1.left : $0.y < $1.y }
-                var merged = [(y: CGFloat, left: CGFloat, right: CGFloat)]()
-                for face in faces {
-                    if shouldStop() { return nil }
-                    if let last = merged.last, last.y == face.y && face.left <= last.right {
-                        merged[merged.count - 1].right = max(last.right, face.right)
-                    } else {
-                        merged.append(face)
-                    }
-                }
-                for face in merged {
-                    let height = Height(centerY: face.y + (downward ? -radius : radius), downward: downward)
-                    let playerX = (face.left - radius)...(face.right + radius)
-                    surfacesByHeight[height, default: []].append(surfaces.count)
-                    surfaces.append(Surface(height: height, playerX: playerX))
-                }
-            }
-        }
-
-        func rightEdge(_ id: Int) -> CGFloat {
-            surfaces[id].playerX.upperBound
-        }
-
-        func contact(_ simulation: RunSimulation, fromX: CGFloat) -> SupportContact {
-            guard simulation.grounded else { return .none }
-            let end = simulation.position
-            let height = Height(centerY: end.y, downward: simulation.gravity > 0)
-            // 碰撞可能發生在 tick 中途；掃過兩個不相連的同高面時，不猜是哪一面。
-            let sweptX = min(fromX, end.x)...max(fromX, end.x)
-            var contact: Int?
-            for id in surfacesByHeight[height] ?? [] where surfaces[id].playerX.overlaps(sweptX) {
-                guard contact == nil else { return .ambiguous }
-                contact = id
-            }
-            return contact.map(SupportContact.surface) ?? .ambiguous
-        }
-
-        func areClose(_ id: Int, _ other: Int) -> Bool {
-            // 夾縫兩面雖不同，玩家中心仍可能幾乎重合。
-            let diameter = RunSimulation.radius * 2
-            let lhs = surfaces[id]
-            let rhs = surfaces[other]
-            let dx = max(0, lhs.playerX.lowerBound - rhs.playerX.upperBound,
-                         rhs.playerX.lowerBound - lhs.playerX.upperBound)
-            let dy = lhs.height.centerY - rhs.height.centerY
-            return dx * dx + dy * dy < diameter * diameter
-        }
-
-        func nearbySurfaces(to id: Int, shouldStop: () -> Bool) -> Set<Int>? {
-            var result = Set<Int>()
-            for other in surfaces.indices {
-                if shouldStop() { return nil }
-                if areClose(id, other) { result.insert(other) }
-            }
-            return result
-        }
-
-        func isSeparated(_ id: Int, from other: Set<Int>, shouldStop: () -> Bool) -> Bool {
-            guard !other.isEmpty else { return false }
-            for reference in other {
-                if shouldStop() || areClose(id, reference) { return false }
-            }
-            return true
-        }
-
-        func separates(_ lhs: Set<Int>, _ rhs: Set<Int>, shouldStop: () -> Bool) -> Bool {
-            lhs.contains { !rhs.contains($0) && isSeparated($0, from: rhs, shouldStop: shouldStop) } ||
-                rhs.contains { !lhs.contains($0) && isSeparated($0, from: lhs, shouldStop: shouldStop) }
-        }
-    }
-
     static func splitSlices(of level: LevelDocument, shouldStop: () -> Bool) -> [Slice]? {
         let radius = RunSimulation.radius
         let right = level.dimensions.width - radius
@@ -1140,5 +1056,105 @@ private extension PlayabilityAnalyzer {
             second.channels[slice].map { $0 != channels } ?? false
         }) { return true }
         return first.complete && second.complete && supports.separates(first.groups, second.groups, shouldStop: shouldStop)
+    }
+}
+
+extension PlayabilityAnalyzer {
+    enum SupportContact: Hashable {
+        case none, ambiguous, surface(Int)
+    }
+
+    struct SupportMap {
+        private struct Height: Hashable {
+            let centerY: CGFloat
+            let downward: Bool
+        }
+
+        private struct Surface {
+            let height: Height
+            let playerX: ClosedRange<CGFloat>
+        }
+
+        private var surfaces = [Surface]()
+        private var surfacesByHeight = [Height: [Int]]()
+
+        init?(level: LevelDocument, shouldStop: () -> Bool) {
+            let solids = level.objects.filter { $0.kind.isSolid }.map(\.bounds)
+            let radius = RunSimulation.radius
+            for downward in [true, false] {
+                var faces: [(y: CGFloat, left: CGFloat, right: CGFloat)] = solids.map {
+                    (downward ? $0.minY : $0.maxY, $0.minX, $0.maxX)
+                }
+                faces.sort { $0.y == $1.y ? $0.left < $1.left : $0.y < $1.y }
+                var merged = [(y: CGFloat, left: CGFloat, right: CGFloat)]()
+                for face in faces {
+                    if shouldStop() { return nil }
+                    // 同高短縫小於角色直徑時，跨縫全程至少仍有一側支撐。
+                    // 歸為同一跑面，避免同一條地形路線因短縫被誤判成模糊接觸。
+                    if let last = merged.last, last.y == face.y && face.left - last.right < 2 * radius {
+                        merged[merged.count - 1].right = max(last.right, face.right)
+                    } else {
+                        merged.append(face)
+                    }
+                }
+                for face in merged {
+                    let height = Height(centerY: face.y + (downward ? -radius : radius), downward: downward)
+                    let playerX = (face.left - radius)...(face.right + radius)
+                    surfacesByHeight[height, default: []].append(surfaces.count)
+                    surfaces.append(Surface(height: height, playerX: playerX))
+                }
+            }
+        }
+
+        func rightEdge(_ id: Int) -> CGFloat {
+            surfaces[id].playerX.upperBound
+        }
+
+        func contact(_ simulation: RunSimulation, fromX: CGFloat) -> SupportContact {
+            guard simulation.grounded else { return .none }
+            let end = simulation.position
+            let height = Height(centerY: end.y, downward: simulation.gravity > 0)
+            // 碰撞可能發生在 tick 中途；掃過兩個不相連的同高面時，不猜是哪一面。
+            let sweptX = min(fromX, end.x)...max(fromX, end.x)
+            var contact: Int?
+            for id in surfacesByHeight[height] ?? [] where surfaces[id].playerX.overlaps(sweptX) {
+                guard contact == nil else { return .ambiguous }
+                contact = id
+            }
+            return contact.map(SupportContact.surface) ?? .ambiguous
+        }
+
+        func areClose(_ id: Int, _ other: Int) -> Bool {
+            // 夾縫兩面雖不同，玩家中心仍可能幾乎重合。
+            let diameter = RunSimulation.radius * 2
+            let lhs = surfaces[id]
+            let rhs = surfaces[other]
+            let dx = max(0, lhs.playerX.lowerBound - rhs.playerX.upperBound,
+                         rhs.playerX.lowerBound - lhs.playerX.upperBound)
+            let dy = lhs.height.centerY - rhs.height.centerY
+            return dx * dx + dy * dy < diameter * diameter
+        }
+
+        func nearbySurfaces(to id: Int, shouldStop: () -> Bool) -> Set<Int>? {
+            var result = Set<Int>()
+            for other in surfaces.indices {
+                if shouldStop() { return nil }
+                if areClose(id, other) { result.insert(other) }
+            }
+            return result
+        }
+
+        func isSeparated(_ id: Int, from other: Set<Int>, shouldStop: () -> Bool) -> Bool {
+            guard !other.isEmpty else { return false }
+            for reference in other {
+                if shouldStop() || areClose(id, reference) { return false }
+            }
+            return true
+        }
+
+        func separates(_ lhs: Set<Int>, _ rhs: Set<Int>, shouldStop: () -> Bool) -> Bool {
+            lhs.contains { !rhs.contains($0) && isSeparated($0, from: rhs, shouldStop: shouldStop) } ||
+                rhs.contains { !lhs.contains($0) && isSeparated($0, from: lhs, shouldStop: shouldStop) }
+        }
     }
 }

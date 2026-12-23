@@ -11,6 +11,161 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    private func referenceTrackComponents(_ objects: [EditorObject]) -> [[Int]] {
+        var remaining = objects.indices.filter { [.platform, .speed].contains(objects[$0].kind) }
+        var components: [[Int]] = []
+        while let seed = remaining.popLast() {
+            var queue = [seed], cursor = 0
+            while cursor < queue.count {
+                let a = objects[queue[cursor]].bounds
+                remaining.removeAll { index in
+                    let b = objects[index].bounds
+                    let dx = max(a.minX, b.minX) - min(a.maxX, b.maxX)
+                    let dy = max(a.minY, b.minY) - min(a.maxY, b.maxY)
+                    guard max(dx, dy) <= 0.000001 else { return false }
+                    queue.append(index)
+                    return true
+                }
+                cursor += 1
+            }
+            components.append(queue.sorted())
+        }
+        return components.sorted { $0[0] < $1[0] }
+    }
+
+    func testClosedTrackComponentsAcrossMaterialsAndCorners() {
+        let a = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 20))
+        let b = EditorObject(kind: .speed, position: CGPoint(x: 180, y: 60))
+        let c = EditorObject(kind: .platform, position: CGPoint(x: 180, y: 100))
+        let d = EditorObject(kind: .speed, position: CGPoint(x: 300, y: 140))
+        let hazard = EditorObject(kind: .hazard, position: CGPoint(x: 380, y: 140))
+        let isolated = EditorObject(kind: .platform, position: CGPoint(x: 460, y: 140))
+        let objects = [a, b, c, d, hazard, isolated]
+        XCTAssertEqual(referenceTrackComponents(objects), [[0, 1, 2, 3], [5]])
+        XCTAssertEqual(TrackConnectivity.components(in: objects), referenceTrackComponents(objects))
+        for (difficulty, maximum) in [(MapRecipe.Difficulty.easy, 6), (.normal, 5), (.hard, 4)] {
+            XCTAssertFalse(difficulty.acceptsTrackComponents(in: objects))
+            for count in 1...7 {
+                let row = (0..<count).map {
+                    EditorObject(kind: $0.isMultiple(of: 2) ? .platform : .speed,
+                                 position: CGPoint(x: $0 * 120 + 60, y: 20))
+                }
+                XCTAssertEqual(difficulty.acceptsTrackComponents(in: row), (2...maximum).contains(count))
+            }
+        }
+    }
+
+    func testPlayableShortTrackSeamsRemainTheSameRouteSurface() throws {
+        for gap in [CGFloat(1.875), 2 * RunSimulation.radius] {
+            let first = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 260))
+            let second = EditorObject(kind: .platform, position: CGPoint(x: 180 + gap, y: 260))
+            let map = LevelDocument(name: "跑面短縫", objects: [first, second], mapSize: .xs, canvasHeight: 300)
+            let support = try XCTUnwrap(PlayabilityAnalyzer.SupportMap(level: map, shouldStop: { false }))
+            let y = first.bounds.minY - RunSimulation.radius
+            let a = StartConfiguration(position: CGPoint(x: 60, y: y), gravity: 1)
+            let b = StartConfiguration(position: CGPoint(x: 180 + gap, y: y), gravity: 1)
+            var left = try RunSimulation(level: map, isPractice: true, start: a)
+            let right = try RunSimulation(level: map, isPractice: true, start: b)
+            let leftContact = support.contact(left, fromX: left.position.x)
+            let rightContact = support.contact(right, fromX: right.position.x)
+            guard case .surface = leftContact, case .surface = rightContact else {
+                return XCTFail("兩側皆須確認實際支撐面")
+            }
+            XCTAssertEqual(referenceTrackComponents(map.objects), [[0], [1]])
+            if gap < 2 * RunSimulation.radius {
+                XCTAssertEqual(leftContact, rightContact)
+                for _ in 0..<100 where left.position.x < b.position.x {
+                    let x = left.position.x
+                    left.step(RunSimulation.tick)
+                    XCTAssertTrue(left.grounded)
+                    XCTAssertFalse(left.isBlocked)
+                    XCTAssertEqual(support.contact(left, fromX: x), leftContact)
+                }
+                XCTAssertGreaterThanOrEqual(left.position.x, b.position.x)
+            } else {
+                XCTAssertNotEqual(leftContact, rightContact)
+            }
+        }
+    }
+
+    func testShortTrackSeamDoesNotMergeDifferentHeightsOrSides() throws {
+        let first = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 260))
+        let placements: [(CGFloat, CGFloat)] = [(259.375, 1), (260, -1)]
+        for (y, gravity) in placements {
+            let second = EditorObject(kind: .platform, position: CGPoint(x: 181.875, y: y))
+            let map = LevelDocument(name: "異高異側短縫", objects: [first, second], mapSize: .xs, canvasHeight: 300)
+            let supports = try XCTUnwrap(PlayabilityAnalyzer.SupportMap(level: map, shouldStop: { false }))
+            func contact(on tile: EditorObject, gravity: CGFloat) throws -> PlayabilityAnalyzer.SupportContact {
+                let face = gravity > 0 ? tile.bounds.minY : tile.bounds.maxY
+                let start = StartConfiguration(position: CGPoint(x: tile.position.x,
+                                                                  y: face - gravity * RunSimulation.radius),
+                                               gravity: gravity)
+                let run = try RunSimulation(level: map, isPractice: true, start: start)
+                return supports.contact(run, fromX: run.position.x)
+            }
+            let left = try contact(on: first, gravity: 1)
+            let right = try contact(on: second, gravity: gravity)
+            guard case .surface = left, case .surface = right else {
+                return XCTFail("兩個落點都應有支撐")
+            }
+            XCTAssertNotEqual(left, right)
+        }
+    }
+
+    func testOppositeIslandCanBlockBeforeTheCurrentSupportEnds() throws {
+        let rail = EditorObject(kind: .platform, position: CGPoint(x: 1249.5, y: 100))
+        let island = EditorObject(kind: .platform, position: CGPoint(x: 1380, y: 150))
+        let column = EditorObject(kind: .hazard, position: CGPoint(x: 1340, y: 110))
+        for obstacle in [island, column] {
+            for railY: CGFloat in [rail.position.y, 40] {
+                var support = rail
+                support.position.y = railY
+                let start = StartConfiguration(position: CGPoint(x: 1250, y: support.bounds.maxY + RunSimulation.radius),
+                                               gravity: -1)
+                let map = LevelDocument(name: "對側障礙接近區", objects: [support, obstacle],
+                                        mapSize: .xs, canvasHeight: 300)
+                var run = try RunSimulation(level: map, isPractice: true, start: start)
+                for _ in 0..<60 where !run.isBlocked && run.position.x < 1320 { run.step(RunSimulation.tick) }
+                if railY == rail.position.y {
+                    XCTAssertTrue(run.grounded)
+                    XCTAssertTrue(run.isBlocked)
+                    XCTAssertEqual(run.position.x, obstacle.bounds.minX - RunSimulation.radius, accuracy: 0.001)
+                } else {
+                    XCTAssertFalse(run.isBlocked)
+                    XCTAssertGreaterThanOrEqual(run.position.x, 1320)
+                }
+            }
+        }
+    }
+
+    // 以實體面積及外框識別四片跑面；連通 oracle 始終使用未合併的物件。
+    private func trackSlots(in map: LevelDocument) -> [EditorObject] {
+        let tracks = map.objects.filter { [.platform, .speed].contains($0.kind) }
+        let small = tracks.filter { $0.size < 30 }
+        let slots = referenceTrackComponents(small).flatMap { indices -> [EditorObject] in
+            let pieces = indices.map { small[$0] }
+            let frame = pieces.reduce(CGRect.null) { $0.union($1.bounds) }
+            let area = pieces.reduce(CGFloat.zero) { $0 + $1.bounds.width * $1.bounds.height }
+            guard pieces.count == 4, let first = pieces.first,
+                  pieces.allSatisfy({ $0.kind == first.kind && $0.size == first.size }),
+                  abs(area - frame.width * frame.height) < 0.000001,
+                  abs(frame.width - 3 * frame.height) < 0.000001 else { return pieces }
+            return [EditorObject(kind: first.kind, position: CGPoint(x: frame.midX, y: frame.midY),
+                                 size: frame.height)]
+        }
+        return tracks.filter { $0.size >= 30 } + slots
+    }
+
+    private func slotX(_ x: CGFloat, viewport: CGSize, players: Int) -> CGFloat {
+        let offset = players.isMultiple(of: 2) ? 0 :
+            (viewport.width / 2 + RunSimulation.radius + 2).truncatingRemainder(dividingBy: 120)
+        let gridX = [CGFloat(0), offset].map {
+            ((x - 60 - $0) / 120).rounded() * 120 + 60 + $0
+        }.min { abs($0 - x) < abs($1 - x) } ?? x
+        XCTAssertLessThanOrEqual(abs(gridX - x), 1.875001, "加速跑面偏離原擺放格")
+        return gridX
+    }
+
     func testBoostLengthDistribution() {
         var rng = MapRNG(state: 49)
         var counts: [Int: Int] = [:]
@@ -29,8 +184,10 @@ final class GravityRunforgeTests: XCTestCase {
         let recipe = MapRecipe(name: "連續加速", players: 4, size: .xs, difficulty: .hard)
         let rules = GameParameters(playerSpeed: 210, singleWorldSpeed: 205, multiplayerWorldSpeed: 195)
         let map = try recipe.generate(viewport: CGSize(width: 874, height: 402), parameters: rules, using: &rng)
-        let speeds = map.objects.filter { $0.kind == .speed }.sorted { $0.position.x < $1.position.x }
-        XCTAssertEqual(speeds.map { $0.position.x }, [780, 900, 1020, 1140, 1380, 1500, 1620, 1740])
+        let speeds = trackSlots(in: map).filter { $0.kind == .speed }.sorted { $0.position.x < $1.position.x }
+        let view = CGSize(width: 874, height: 402)
+        XCTAssertEqual(speeds.map { slotX($0.position.x, viewport: view, players: 4) },
+                       [780, 900, 1020, 1140, 1380, 1500, 1620, 1740])
         XCTAssertGreaterThan(Set(speeds.prefix(4).map { $0.position.y }).count, 1)
     }
 
@@ -41,12 +198,14 @@ final class GravityRunforgeTests: XCTestCase {
             var rng = MapRNG(state: 49)
             let recipe = MapRecipe(name: "模板", players: 2, size: .xs, difficulty: difficulty)
             let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
-            let tiles = map.objects.filter { $0.kind == .platform || $0.kind == .speed }
+            let tiles = trackSlots(in: map)
             let rails = outerRails(in: map)
-            let gaps = (0..<16).flatMap { column in
-                rails.indices.filter { rail in
-                    !rails[rail].contains { $0.midX == CGFloat(column * 120 + 60) }
-                }.map { (column: column, upper: $0 == 0) }
+            var gaps: [(column: Int, upper: Bool)] = []
+            for column in 0..<16 {
+                let x = CGFloat(column * 120 + 60)
+                for side in rails.indices where !rails[side].contains(where: { $0.minX < x && x < $0.maxX }) {
+                    gaps.append((column, side == 0))
+                }
             }
             XCTAssertEqual(gaps.count, expectedGaps)
             for (a, b) in zip(gaps, gaps.dropFirst()) { XCTAssertNotEqual(a.upper, b.upper) }
@@ -55,7 +214,8 @@ final class GravityRunforgeTests: XCTestCase {
             XCTAssertFalse(speeds.isEmpty)
             var run = 1
             for (a, b) in zip(speeds, speeds.dropFirst()) {
-                let distance = b.position.x - a.position.x
+                let distance = slotX(b.position.x, viewport: viewport, players: 2) -
+                    slotX(a.position.x, viewport: viewport, players: 2)
                 XCTAssertTrue(distance == 120 || distance >= 240)
                 run = distance == 120 ? run + 1 : 1
                 XCTAssertLessThanOrEqual(run, 4)
@@ -74,7 +234,10 @@ final class GravityRunforgeTests: XCTestCase {
             XCTAssertEqual(islands.count, expectedGaps)
             XCTAssertGreaterThan(Set(islands.map { $0.position.y }).count, 1)
             XCTAssertTrue(islands.allSatisfy { $0.bounds.width == 120 && $0.bounds.minX >= 637 })
-            XCTAssertTrue(islands.contains { $0.bounds.minY == 80 || viewport.height - $0.bounds.maxY == 80 })
+            let hasDeepIsland = islands.contains { tile in
+                tile.bounds.minY == 80 || viewport.height - tile.bounds.maxY == 80
+            }
+            XCTAssertTrue(hasDeepIsland)
             XCTAssertTrue(hazards.allSatisfy { $0.bounds.size == CGSize(width: 40, height: 40) })
             let columns = Dictionary(grouping: hazards, by: { $0.position.x })
             let height = difficulty == .hard ? 3 : 2
@@ -418,7 +581,7 @@ final class GravityRunforgeTests: XCTestCase {
                 let faces = rails[upper ? 0 : 1].filter { $0.maxX > x && $0.minX < pass.position.x }
                 XCTAssertGreaterThanOrEqual(try XCTUnwrap(faces.last).maxX, pass.position.x)
                 for (a, b) in zip(faces, faces.dropFirst()) {
-                    XCTAssertEqual(a.maxX, b.minX, accuracy: 0.000001, "對側外軌須全段連續")
+                    XCTAssertTrue(shortJoin(a.maxX, b.minX), "對側外軌須可全段直接通過")
                 }
             }
             func assertFlipAcross(_ span: CGRect, fromUpper upper: Bool) throws {
@@ -453,7 +616,9 @@ final class GravityRunforgeTests: XCTestCase {
                     var level = map
                     if let launch {
                         level.objects = map.objects.map { tile in
-                            tile.bounds == support ? EditorObject(kind: launch, position: tile.position) : tile
+                            guard [.platform, .speed].contains(tile.kind),
+                                  support.insetBy(dx: -0.000001, dy: -0.000001).contains(tile.bounds) else { return tile }
+                            return EditorObject(kind: launch, position: tile.position, size: tile.size)
                         }
                     }
                     var run = try start(on: support, x: x, upper: top, in: level)
@@ -487,7 +652,7 @@ final class GravityRunforgeTests: XCTestCase {
             }
 
             // 缺軌決定浮台的側別；不能以柱貼到哪一面倒推出側別。
-            let islands = tracks.compactMap { track -> (track: EditorObject, upper: Bool)? in
+            let islands = trackSlots(in: map).compactMap { track -> (track: EditorObject, upper: Bool)? in
                 let x = track.bounds.midX
                 guard track.bounds.width == 120 else { return nil }
                 let hasUpper = rail(at: x, upper: true) != nil
@@ -813,28 +978,35 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(MapRecipe.longestConnectedRun(in: four + [underside], playable: 1..<600), 5)
     }
 
+    private func shortJoin(_ a: CGFloat, _ b: CGFloat) -> Bool {
+        let gap = b - a
+        return gap >= -0.000001 && gap <= 1.875001
+    }
+
     private func outerRails(in map: LevelDocument) -> [[CGRect]] {
-        let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        let tracks = trackSlots(in: map).map(\.bounds)
         return [true, false].map { upper in
             func distance(_ rect: CGRect) -> CGFloat {
                 upper ? rect.minY : map.canvasHeight - rect.maxY
             }
             let columns = Dictionary(grouping: tracks.filter {
-                $0.width == 120 && $0.height == 40 && distance($0) >= 0 &&
+                $0.width >= 116.249999 && $0.width <= 120.000001 && distance($0) >= -0.000001 &&
                     distance($0) <= 180 && distance($0) + 20 < map.canvasHeight / 2
             }, by: \.midX)
             let runningFaces = columns.compactMapValues { column -> CGRect? in
-                let depths = column.map(distance).sorted()
-                guard var face = depths.first else { return nil }
-                for depth in depths.dropFirst() {
-                    if abs(depth - face - 40) > 0.000001 { break }
-                    face = depth
+                let sorted = column.sorted { distance($0) < distance($1) }
+                guard var face = sorted.first else { return nil }
+                for tile in sorted.dropFirst() {
+                    if abs(distance(tile) - distance(face) - face.height) > 0.000001 { break }
+                    face = tile
                 }
-                return column.first { distance($0) == face }
+                return face
             }
-            return runningFaces.keys.sorted().compactMap { x in
-                guard let leading = runningFaces[x] else { return nil }
-                if let next = runningFaces[x + 120], distance(leading) - distance(next) > 60.000001 {
+            let ordered = runningFaces.values.sorted { $0.midX < $1.midX }
+            return ordered.indices.compactMap { index in
+                let leading = ordered[index]
+                if index + 1 < ordered.count, shortJoin(leading.maxX, ordered[index + 1].minX),
+                   distance(leading) - distance(ordered[index + 1]) > 60.000001 {
                     return nil // 這是可回到外軌的浮台，非外軌階差。
                 }
                 return leading
@@ -877,7 +1049,7 @@ final class GravityRunforgeTests: XCTestCase {
         let height = map.canvasHeight
         let minimum = min(40, 30 + max(0, height - 300) / 10)
         let tolerance: CGFloat = 0.000001
-        let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        let tracks = trackSlots(in: map).map(\.bounds)
         let solids = map.objects.filter { $0.kind.isSolid }.map(\.bounds)
         var sections: [MapRecipe.Terrain: [Range<CGFloat>]] = [:]
         var deepest: CGFloat = 0, deepestRetreat: CGFloat = 0
@@ -886,7 +1058,27 @@ final class GravityRunforgeTests: XCTestCase {
         func step(_ change: CGFloat) -> Bool { abs(change) >= minimum - tolerance && abs(change) <= 60 + tolerance }
         func add(_ terrain: MapRecipe.Terrain, _ a: CGFloat, _ b: CGFloat) {
             let l = max(a, playable.lowerBound), r = min(b, playable.upperBound)
-            if l < r { sections[terrain, default: []].append(l..<r) }
+            guard l < r else { return }
+            let required: [[CGRect]]
+            switch terrain {
+            case .stairs(let upper), .channel(let upper): required = [rails[upper ? 0 : 1]]
+            case .shift, .narrowing: required = rails
+            }
+            let points = Set([l, r] + required.flatMap { rail in
+                rail.flatMap { [$0.minX, $0.maxX] }.filter { l < $0 && $0 < r }
+            }).sorted()
+            var supported: [Range<CGFloat>] = []
+            for (left, right) in zip(points, points.dropFirst()) {
+                let x = (left + right) / 2
+                guard required.allSatisfy({ $0.contains { $0.minX <= x && x <= $0.maxX } }) else { continue }
+                // 無縫接壤仍是一段；真實短縫仍保留，不能用於覆蓋率。
+                if let last = supported.last, last.upperBound == left {
+                    supported[supported.count - 1] = last.lowerBound..<right
+                } else {
+                    supported.append(left..<right)
+                }
+            }
+            sections[terrain, default: []].append(contentsOf: supported)
         }
         func open(_ x: CGFloat, _ end: CGFloat, _ top: CGFloat, _ bottom: CGFloat) -> Bool {
             guard end > x else { return false }
@@ -904,7 +1096,7 @@ final class GravityRunforgeTests: XCTestCase {
             for i in rail.indices {
                 let tile = rail[i]
                 if tile.maxX > playable.lowerBound && tile.minX < playable.upperBound {
-                    deepest = max(deepest, upper ? tile.minY : height - tile.maxY)
+                    deepest = max(deepest, (upper ? tile.maxY : height - tile.minY) - 40)
                 }
                 guard i >= 1, i + 1 < rail.count else { continue }
                 let before = rail[i - 1]
@@ -913,8 +1105,8 @@ final class GravityRunforgeTests: XCTestCase {
                 guard end + 1 < rail.count else { continue }
                 let after = rail[end + 1]
                 let first = face(tile) - face(before), second = face(after) - face(tile)
-                if close(before.maxX, tile.minX), close(rail[end].maxX, after.minX),
-                   (i == end || close(tile.maxX, rail[end].minX)),
+                if shortJoin(before.maxX, tile.minX), shortJoin(rail[end].maxX, after.minX),
+                   (i == end || shortJoin(tile.maxX, rail[end].minX)),
                    step(first), step(second), first * second > 0,
                    unobstructed(before, through: before.maxX), unobstructed(tile, through: rail[end].maxX),
                    unobstructed(after, through: after.maxX) {
@@ -922,37 +1114,39 @@ final class GravityRunforgeTests: XCTestCase {
                     if before.minX < playable.upperBound && after.maxX > playable.lowerBound {
                         if first < 0 { rising += 1 } else { falling += 1 }
                         if upper ? first < 0 : first > 0 {
-                            deepestRetreat = max(deepestRetreat, upper ? before.minY : height - before.maxY)
+                             deepestRetreat = max(deepestRetreat, (upper ? before.maxY : height - before.minY) - 40)
                         }
                     }
                 }
             }
 
             // 由內平台本身找同高延伸，再逐一查核四周的支撐與出口淨空。
-            let byX = Dictionary(grouping: tracks, by: \.midX)
             for start in rail.indices.dropFirst() {
                 let outer = rail[start], entry = rail[start - 1]
-                guard close(entry.maxX, outer.minX), close(face(entry), face(outer)) else { continue }
-                for inner in byX[outer.midX, default: []] {
+                guard shortJoin(entry.maxX, outer.minX), close(face(entry), face(outer)) else { continue }
+                for inner in tracks where abs(inner.midX - outer.midX) <= 1.875001 {
                     let opposingFace = upper ? inner.minY : inner.maxY
                     let depth = upper ? inner.minY : height - inner.maxY
                     guard depth + 20 < height / 2,
                           (upper ? opposingFace - face(outer) : face(outer) - opposingFace) >= 40 - tolerance else { continue }
                     var count = 0
                     for support in rail.dropFirst(start) {
-                        guard close(support.midX, outer.midX + CGFloat(count * 120)), close(face(support), face(outer)),
-                              byX[support.midX, default: []].contains(where: { close($0.minY, inner.minY) }) else { break }
+                        let left = inner.minX + CGFloat(count * 120)
+                        guard shortJoin(left, support.minX), shortJoin(support.maxX, left + 120),
+                              close(face(support), face(outer)),
+                              tracks.contains(where: { close($0.minX, left) && close($0.minY, inner.minY) })
+                        else { break }
                         count += 1
                     }
                     let end = start + count
-                    guard count >= 2, end < rail.count, close(rail[end].minX, outer.minX + CGFloat(count * 120)),
+                    let exit = inner.minX + CGFloat(count * 120)
+                    guard count >= 2, end < rail.count, close(rail[end].minX, exit),
                           close(face(rail[end]), face(outer)) else { continue }
-                    let exit = rail[end].minX
                     let approach = 2 * RunSimulation.radius
                     if open(outer.minX - approach, exit + approach, min(face(outer), opposingFace),
                             max(face(outer), opposingFace)),
                        rejoinsOuterRail(in: map, lip: exit, innerFace: opposingFace, exit: rail[end], upper: upper) {
-                        add(.channel(upper: upper), outer.minX, exit)
+                        add(.channel(upper: upper), inner.minX, exit)
                     }
                 }
             }
@@ -961,15 +1155,16 @@ final class GravityRunforgeTests: XCTestCase {
         for (i, pair) in zip(top, top.dropFirst()).enumerated() {
             let (a, b) = pair
             let up = b.maxY - a.maxY
-            guard close(a.maxX, b.minX), step(up) else { continue }
+            guard shortJoin(a.maxX, b.minX), step(up) else { continue }
             for (j, pair) in zip(bottom, bottom.dropFirst()).enumerated() {
                 let (c, d) = pair
                 let down = d.minY - c.minY
                 let earliest = min(b.minX, d.minX), latest = max(b.minX, d.minX)
                 let left = max(a.minX, c.minX), right = min(b.maxX, d.maxX)
                 guard earliest - left >= 2 * RunSimulation.radius, right - latest >= 2 * RunSimulation.radius,
-                      close(c.maxX, d.minX), step(down), min(c.minY, d.minY) - max(a.maxY, b.maxY) >= 40 - tolerance,
-                      open(left, earliest, a.maxY, c.minY), open(latest, right, b.maxY, d.minY) else { continue }
+                      shortJoin(c.maxX, d.minX), step(down), min(c.minY, d.minY) - max(a.maxY, b.maxY) >= 40 - tolerance,
+                      open(left, min(earliest, a.maxX, c.maxX), a.maxY, c.minY),
+                      open(latest, right, b.maxY, d.minY) else { continue }
                 if earliest < latest {
                     let ceiling = b.minX == earliest ? b.maxY : a.maxY
                     let floor = d.minX == earliest ? d.minY : c.minY
@@ -979,7 +1174,7 @@ final class GravityRunforgeTests: XCTestCase {
                 guard up > 0, down < 0, i + 2 < top.count, j + 2 < bottom.count else { continue }
                 let e = top[i + 2], f = bottom[j + 2]
                 let end = min(e.maxX, f.maxX)
-                if close(b.maxX, e.minX), close(d.maxX, f.minX), close(b.maxY, e.maxY), close(d.minY, f.minY),
+                if shortJoin(b.maxX, e.minX), shortJoin(d.maxX, f.minX), close(b.maxY, e.maxY), close(d.minY, f.minY),
                    open(right, end, b.maxY, d.minY) {
                     add(.narrowing, latest, end)
                 }
@@ -1003,6 +1198,11 @@ final class GravityRunforgeTests: XCTestCase {
 
     private func assertTerrainGeometry(in map: LevelDocument, recipe: MapRecipe, viewport: CGSize,
                                        context: String) throws {
+        let groups = referenceTrackComponents(map.objects)
+        XCTAssertEqual(TrackConnectivity.components(in: map.objects), groups, context)
+        let cap = [MapRecipe.Difficulty.easy: 6, .normal: 5, .hard: 4][recipe.difficulty]!
+        XCTAssertFalse(groups.isEmpty, context)
+        XCTAssertTrue(groups.allSatisfy { (2...cap).contains($0.count) }, context)
         let finish = try XCTUnwrap(map.objects.first { $0.kind == .finish }, context)
         XCTAssertEqual(map.objects.filter { $0.kind == .finish }.count, 1, context)
         XCTAssertTrue(finish.isFullHeightMarker, context)
@@ -1011,23 +1211,50 @@ final class GravityRunforgeTests: XCTestCase {
         let rails = outerRails(in: map)
         try assertGeneratedOuterLandings(in: map, rails: rails, viewport: viewport,
                                          playable: lower..<upper, context: context)
-        for rail in rails {
+        var crossedBreaks = 0
+        for (side, rail) in rails.enumerated() {
+            let upperSide = side == 0
+            for (a, b) in zip(rail, rail.dropFirst()) where b.minX - a.maxX > 0.000001 && shortJoin(a.maxX, b.minX) {
+                let face = upperSide ? a.maxY : a.minY
+                guard abs(face - (upperSide ? b.maxY : b.minY)) < 0.000001 else { continue }
+                let radius = RunSimulation.radius
+                let x = a.maxX - 2 * radius
+                let target = b.minX + radius
+                let start = StartConfiguration(position: CGPoint(x: x, y: face + (upperSide ? radius : -radius)),
+                                               gravity: upperSide ? -1 : 1)
+                var local = map
+                local.objects = map.objects.filter {
+                    $0.kind.isSolid && $0.bounds.maxX > x - radius && $0.bounds.minX < target + radius
+                }
+                let corridor = CGRect(x: x - radius, y: upperSide ? face : face - 2 * radius,
+                                      width: target - x + 2 * radius, height: 2 * radius)
+                guard !local.objects.contains(where: { !$0.bounds.intersection(corridor).isEmpty }) else { continue }
+                var run = try RunSimulation(level: local, isPractice: true, start: start)
+                for _ in 0..<120 where run.position.x < target {
+                    XCTAssertTrue(run.grounded && !run.isBlocked && run.status == .running, context)
+                    run.step(RunSimulation.tick)
+                }
+                XCTAssertGreaterThanOrEqual(run.position.x, target, context)
+                XCTAssertTrue(run.grounded, context)
+                crossedBreaks += 1
+            }
             let start = max(viewport.width / 2, try XCTUnwrap(rail.first).minX)
             let runway = rail.filter { $0.maxX > start && $0.minX < lower }
-            XCTAssertEqual(Set(runway.map(\.minY)).count, 1, context)
+            XCTAssertEqual(Set(runway.map { upperSide ? $0.maxY : $0.minY }).count, 1, context)
             XCTAssertLessThanOrEqual(try XCTUnwrap(runway.first).minX, start + 0.000001, context)
             XCTAssertGreaterThanOrEqual(try XCTUnwrap(runway.last).maxX, lower - 0.000001, context)
             XCTAssertTrue(zip(runway, runway.dropFirst()).allSatisfy {
-                abs($0.maxX - $1.minX) < 0.000001
+                shortJoin($0.maxX, $1.minX)
             }, context)
             let landing = rail.filter { $0.minX < finish.position.x && upper < $0.maxX }
-            XCTAssertEqual(Set(landing.map(\.minY)).count, 1, context)
+            XCTAssertEqual(Set(landing.map { upperSide ? $0.maxY : $0.minY }).count, 1, context)
             XCTAssertLessThanOrEqual(try XCTUnwrap(landing.first).minX, upper + 0.000001, context)
             XCTAssertGreaterThanOrEqual(try XCTUnwrap(landing.last).maxX, finish.position.x, context)
             XCTAssertTrue(zip(landing, landing.dropFirst()).allSatisfy {
                 abs($0.maxX - $1.minX) < 0.000001
             }, context)
         }
+        XCTAssertGreaterThan(crossedBreaks, 0, context)
         XCTAssertFalse(map.objects.contains { $0.kind == .hazard && $0.bounds.maxX > upper }, context)
         XCTAssertEqual(try map.startConfigurations(x: viewport.width / 2).count, recipe.players, context)
         guard recipe.difficulty != .easy else { return }
@@ -1042,21 +1269,21 @@ final class GravityRunforgeTests: XCTestCase {
                                                playable: Range<CGFloat>, context: String) throws {
         let height = map.canvasHeight
         let radius = RunSimulation.radius
-        let solids = map.objects.filter { $0.kind.isSolid }.map(\.bounds)
-        let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        let tracks = trackSlots(in: map).map(\.bounds)
+        let bearings = tracks + map.objects.filter { $0.kind == .hazard }.map(\.bounds)
         var landings: [MapRecipe.OuterLanding] = []
         for (side, rail) in rails.enumerated() {
             let upper = side == 0
             func depth(_ b: CGRect) -> CGFloat { upper ? b.minY : height - b.maxY }
             // 由成圖的外軌缺欄找浮台，包括用 3 塊 hazard 重鋪的支撐面。
-            for (entry, exit) in zip(rail, rail.dropFirst()) where exit.minX - entry.maxX > 0.000001 {
+            for (entry, exit) in zip(rail, rail.dropFirst()) where !shortJoin(entry.maxX, exit.minX) {
                 let left = entry.maxX, right = exit.minX
-                let rows = Dictionary(grouping: solids.filter {
+                let rows = Dictionary(grouping: bearings.filter {
                     $0.minX >= left - 0.000001 && $0.maxX <= right + 0.000001 &&
                         depth($0) - depth(exit) > 60 + 0.000001
                 }, by: depth)
                 let spans = rows.values.map { $0.reduce(CGRect.null) { $0.union($1) } }
-                    .filter { abs($0.minX - left) < 0.000001 && abs($0.maxX - right) < 0.000001 }
+                    .filter { shortJoin(left, $0.minX) && abs($0.maxX - right) < 0.000001 }
                 let span = try XCTUnwrap(spans.min(by: { depth($0) < depth($1) }), "\(context): 缺口 \(left) 浮台")
                 landings.append(MapRecipe.OuterLanding(span: span, upper: upper))
             }
@@ -1166,7 +1393,7 @@ final class GravityRunforgeTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(branch.left + 40 - startX, 5000, context)
             }
             if recipe.size == .xs || view.height < 360 {
-                let tracks = map.objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+                let tracks = trackSlots(in: map).map(\.bounds)
                 for mask in hazardComponents(map.objects.filter { $0.kind == .hazard }) {
                     let bounds = mask.reduce(CGRect.null) { $0.union($1.bounds) }
                     XCTAssertEqual(bounds.width, 120, context)
@@ -1185,7 +1412,8 @@ final class GravityRunforgeTests: XCTestCase {
                 }
                 compactProfiles[key] = profiles
             }
-            let xs = map.objects.filter { $0.kind == .speed }.map(\.position.x).sorted()
+            let xs = trackSlots(in: map).filter { $0.kind == .speed }
+                .map { slotX($0.position.x, viewport: view, players: recipe.players) }.sorted()
             XCTAssertFalse(xs.isEmpty, context)
             var run = 1
             for (a, b) in zip(xs, xs.dropFirst()) {
