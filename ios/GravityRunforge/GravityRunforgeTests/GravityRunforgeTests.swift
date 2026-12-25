@@ -98,6 +98,95 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    private func backingTile(top: CGFloat, x: CGFloat = 90) -> EditorObject {
+        EditorObject(kind: .platform, position: CGPoint(x: x, y: top + 10), size: 20)
+    }
+
+    func testTrimsCoveredUpperRunwayBacking() {
+        let recipe = MapRecipe(name: "上軌", players: 2, size: .xs, difficulty: .hard)
+        let stack = (0..<5).map { backingTile(top: CGFloat($0 * 20)) }
+        XCTAssertEqual(recipe.trimmingRunwayBacking(in: stack, eligible: [2], height: 300),
+                       [stack[0], stack[1], stack[3], stack[4]])
+    }
+
+    func testTrimsCoveredLowerRunwayBacking() {
+        let recipe = MapRecipe(name: "下軌", players: 2, size: .xs, difficulty: .hard)
+        let stack = (0..<5).map { backingTile(top: 280 - CGFloat($0 * 20)) }
+        XCTAssertEqual(recipe.trimmingRunwayBacking(in: stack, eligible: [2], height: 300),
+                       [stack[0], stack[1], stack[3], stack[4]])
+    }
+
+    func testKeepsTwoSidedFloatingPlatform() {
+        let recipe = MapRecipe(name: "浮台", players: 2, size: .xs, difficulty: .hard)
+        let platform = [backingTile(top: 140), backingTile(top: 140, x: 150), backingTile(top: 140, x: 210)]
+        XCTAssertEqual(recipe.trimmingRunwayBacking(in: platform, eligible: [0, 1, 2], height: 300), platform)
+    }
+
+    func testKeepsProtrudingSideWall() {
+        let recipe = MapRecipe(name: "側牆", players: 2, size: .xs, difficulty: .hard)
+        let wall = [backingTile(top: 0), backingTile(top: 20), backingTile(top: 40, x: 86),
+                    backingTile(top: 60), backingTile(top: 80)]
+        XCTAssertEqual(recipe.trimmingRunwayBacking(in: wall, eligible: [2], height: 300), wall)
+    }
+
+    func testKeepsBoundaryBackingWhenRemovalWouldOpenACharacterSizedPassage() {
+        let recipe = MapRecipe(name: "封邊", players: 2, size: .xs, difficulty: .hard)
+        for clearance: CGFloat in [20, 27, 28, 40] {
+            let stack = [backingTile(top: clearance - 20), backingTile(top: clearance),
+                         backingTile(top: clearance + 20)]
+            let result = recipe.trimmingRunwayBacking(in: stack, eligible: [0], height: 300)
+            XCTAssertEqual(result, clearance < 28 ? Array(stack.dropFirst()) : stack, "\(clearance)pt")
+        }
+        let stack = (0..<4).map { backingTile(top: CGFloat($0 * 20)) }
+        XCTAssertEqual(recipe.trimmingRunwayBacking(in: stack, eligible: [1], height: 300), stack,
+                       "不得拆出單塊群組")
+    }
+
+    func testOuterRailsDistinguishBackingSeamsFromPlayableOpenings() throws {
+        let height: CGFloat = 300
+        let radius = RunSimulation.radius
+        for upper in [true, false] {
+            for gap in [20, 2 * radius] {
+                let innerDepth = 20 + gap
+                let outer = backingTile(top: upper ? 0 : height - 20)
+                let inner = backingTile(top: upper ? innerDepth : height - innerDepth - 20)
+                let map = LevelDocument(name: "背板縫", objects: [outer, inner], canvasHeight: height)
+                let playable = gap == 2 * radius
+                XCTAssertEqual(outerRails(in: map)[upper ? 0 : 1], [playable ? outer.bounds : inner.bounds])
+                let seamY = upper ? 20 + radius : height - 20 - radius
+                let starts = try map.startConfigurations(x: inner.position.x)
+                XCTAssertEqual(starts.filter { $0.position.y == seamY }.count, playable ? 2 : 0)
+            }
+        }
+    }
+
+    func testGeneratedSeedsActuallyReduceBothRunwayBackfills() throws {
+        let recipe = MapRecipe(name: "起跑帶減量", players: 2, size: .xs, difficulty: .normal)
+        let view = CGSize(width: 874, height: 402)
+        let x = LevelDocument.centeredStartX(viewportWidth: view.width)
+        for seed: UInt64 in [7, 19, 49] {
+            var rng = MapRNG(state: seed)
+            let map = try recipe.generate(viewport: view, parameters: .init(), using: &rng)
+            let starts = try map.startConfigurations(x: x)
+            XCTAssertEqual(starts.count, 2)
+            XCTAssertEqual(try map.runwayStarts(viewportWidth: view.width, isCancelled: { false }), starts)
+            XCTAssertTrue(referenceTrackComponents(map.objects).allSatisfy { (2...8).contains($0.count) })
+            for start in starts {
+                let upper = start.gravity < 0
+                let face = upper ? start.position.y - RunSimulation.radius
+                    : view.height - start.position.y - RunSimulation.radius
+                let oldRows = 2 * Int((face + 0.000001) / 40)
+                let rows = Set(map.objects.filter { tile in
+                    let b = tile.bounds
+                    let depth = upper ? b.maxY : view.height - b.minY
+                    return tile.kind == .platform && b.minX < x + RunSimulation.radius &&
+                        b.maxX > x - RunSimulation.radius && depth <= face + 0.000001
+                }.map { $0.bounds.minY })
+                XCTAssertLessThan(rows.count, oldRows, "seed \(seed), \(upper ? "上軌" : "下軌")")
+            }
+        }
+    }
+
     func testPlayableShortTrackSeamsRemainTheSameRouteSurface() throws {
         for gap in [CGFloat(1.875), 2 * RunSimulation.radius] {
             let first = EditorObject(kind: .platform, position: CGPoint(x: 90, y: 250), size: 20)
@@ -1093,14 +1182,18 @@ final class GravityRunforgeTests: XCTestCase {
             }, by: \.midX)
             let runningFaces = columns.compactMapValues { column -> CGRect? in
                 let sorted = column.sorted { distance($0) < distance($1) }
-                guard var face = sorted.first else { return nil }
+                guard var surface = sorted.first else { return nil }
                 // 起跑外軌有朝邊界填實的背板；中央雙面起跑台沒有。
-                if face.minX < runwayEnd && distance(face) >= 40 { return nil }
+                if surface.minX < runwayEnd && distance(surface) >= 40 { return nil }
                 for tile in sorted.dropFirst() {
-                    if abs(distance(tile) - distance(face) - face.height) > 0.000001 { break }
-                    face = tile
+                    let gap = distance(tile) - face(surface)
+                    // 同寬背填之間放不下角色時，朝內的實體面才是跑面。
+                    let hiddenSeam = gap > 0 && gap < 2 * RunSimulation.radius &&
+                        tile.minX == surface.minX && tile.maxX == surface.maxX
+                    guard abs(gap) <= 0.000001 || hiddenSeam else { break }
+                    surface = tile
                 }
-                return face
+                return surface
             }
             let ordered = runningFaces.values.sorted { $0.midX < $1.midX }
             // 內外軌的分組縫可能錯開；即使欄中心不對齊，仍取實際擋在外側的支撐。
@@ -1637,6 +1730,9 @@ final class GravityRunforgeTests: XCTestCase {
         for (size, players, view, seed, difficulty) in [
             (MapSizeOption.xs, 1, standard, 49, MapRecipe.Difficulty.easy),
             (.xs, 3, standard, 49, .easy),
+            (.xs, 1, standard, 49, .normal),
+            (.xs, 1, standard, 49, .hard),
+            (.small, 1, low, 56, .normal),
             (.xs, 2, wide, 49, .hard),
             (.medium, 2, low, 61, .hard),
             (.extraLarge, 2, low, 61, .hard)

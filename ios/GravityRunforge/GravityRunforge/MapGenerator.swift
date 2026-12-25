@@ -216,6 +216,7 @@ struct MapRecipe: Sendable {
     private static let tileSize: CGFloat = 20
     private static let trackWidth: CGFloat = 60
     private static let edgeTolerance: CGFloat = 0.000001
+    private static let backingMargin: CGFloat = 0.01
     // 1.875 點是真實空隙；跑面高度不變，28 點寬的角色可持續貼附。
     private static let trackBreak: CGFloat = 1.875
     private static let channelClearance: CGFloat = 40
@@ -398,6 +399,35 @@ struct MapRecipe: Sendable {
         }
     }
 
+    func trimmingRunwayBacking(in objects: [EditorObject], eligible: Set<Int>, height: CGFloat) -> [EditorObject] {
+        let radius = RunSimulation.radius
+        let margin = Self.backingMargin
+        let bounds = objects.map(\.bounds)
+        var removed = Set<Int>()
+        for group in TrackConnectivity.components(in: objects) {
+            var remaining = group
+            for index in group.reversed() where eligible.contains(index) && objects[index].kind == .platform {
+                let tile = bounds[index]
+                let others = remaining.filter { $0 != index }
+                // 只用左右邊完全對齊的保留塊遮蔽，確保側牆的碰撞位置不移動。
+                let aligned = others.map { bounds[$0] }.filter { $0.minX == tile.minX && $0.maxX == tile.maxX }
+                    .sorted { $0.minY < $1.minY }
+                var covered = max(radius, tile.minY - radius)
+                let end = min(height - radius, tile.maxY + radius)
+                for neighbor in aligned {
+                    // 角色中心區間必須嚴格重疊；恰好 28 點的通道仍然可進入。
+                    guard neighbor.minY - radius + margin < covered else { break }
+                    covered = max(covered, neighbor.maxY + radius - margin)
+                }
+                guard covered > end,
+                      difficulty.acceptsTrackComponents(in: others.map { objects[$0] }) else { continue }
+                remaining = others
+                removed.insert(index)
+            }
+        }
+        return objects.indices.filter { !removed.contains($0) }.map { objects[$0] }
+    }
+
     private func groupedTracks(_ source: [EditorObject], upperIndices: Set<Int>, twoFaces: Set<Int>, outer: Range<Int>,
                                 start: CGFloat, runwayEnd: CGFloat, finishStart: CGFloat,
                                 landings: [OuterLanding], height: CGFloat,
@@ -560,7 +590,10 @@ struct MapRecipe: Sendable {
             let ordered = columns[x, default: []].sorted { depth($0) < depth($1) }
             guard var surface = ordered.first else { return nil }
             for tile in ordered.dropFirst() {
-                guard abs(depth(tile) - depth(surface) - surface.size) <= edgeTolerance else { break }
+                let gap = depth(tile) - depth(surface) - surface.size
+                // 修剪留下的窄縫無法通行；同欄仍以朝內且真正可踩的面為準。
+                guard abs(gap) <= edgeTolerance || (gap > 0 && tile.bounds.maxX == surface.bounds.maxX &&
+                    gap + 2 * backingMargin < 2 * RunSimulation.radius) else { break }
                 surface = tile
             }
             return surface
@@ -1057,6 +1090,7 @@ struct MapRecipe: Sendable {
                                         avoidCompactWalls: compact && attempt > 3,
                                         checkBudget: checkBudget)
         let firstRail = tiles.count
+        var runwayTracks: [(tiles: Range<Int>, upper: Bool)] = []
         for cell in layout.cells {
             let firstTile = tiles.count
             let column = Int(round((cell.left - (cell.upper ? shift : 0)) / 120))
@@ -1068,6 +1102,7 @@ struct MapRecipe: Sendable {
                     tile(cell.left + 60, cell.upper ? depth + 20 : height - depth - 20)
                 }
                 twoFaces.formUnion(firstTile..<tiles.count)
+                runwayTracks.append((firstTile..<tiles.count, cell.upper))
             }
             if cell.upper { upperTracks.formUnion(firstTile..<tiles.count) }
         }
@@ -1125,7 +1160,15 @@ struct MapRecipe: Sendable {
                 .reduce(CGRect.null) { $0.union($1.bounds) }
             outerLandings.append(OuterLanding(span: span, upper: landing.upper))
         }
-        tiles = grouped.tiles
+        let backing = Set(runwayTracks.flatMap { runway in
+            let first = runway.tiles.lowerBound
+            let center = tiles[first].position.y
+            return grouped.ranges[runway.tiles].flatMap { $0 }.filter { index in
+                let y = grouped.tiles[index].position.y
+                return runway.upper ? y < center : y > center
+            }
+        })
+        tiles = trimmingRunwayBacking(in: grouped.tiles, eligible: backing, height: height)
         guard difficulty.acceptsTrackComponents(in: tiles) else {
             throw LevelError.invalid("候選地圖的平台連通群組不符難度。")
         }
