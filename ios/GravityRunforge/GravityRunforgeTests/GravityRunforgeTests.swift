@@ -284,6 +284,43 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    private func interiorRows(in map: LevelDocument, groups: [[Int]], runwayEnd: CGFloat)
+        -> [(tracks: [EditorObject], stop: EditorObject?)] {
+        let solids = map.objects.filter(\.kind.isSolid)
+        let hazardsByRight = Dictionary(grouping: solids.filter { $0.kind == .hazard }, by: { $0.bounds.maxX })
+        guard let finish = map.objects.first(where: { $0.kind == .finish }) else { return [] }
+        var columns: [Int: [CGRect]] = [:]
+        for tile in solids where tile.kind != .hazard {
+            let b = tile.bounds
+            for column in Int(b.minX / 120)...Int(b.maxX / 120) {
+                columns[column, default: []].append(b)
+            }
+        }
+        return groups.compactMap { group in
+            let row = group.map { map.objects[$0] }.sorted { $0.position.x < $1.position.x }
+            guard row.count >= 2, let first = row.first, let last = row.last,
+                  first.bounds.minX >= runwayEnd, last.bounds.maxX <= finish.position.x - 120,
+                  zip(row, row.dropFirst()).allSatisfy({ a, b in
+                      a.bounds.maxX == b.bounds.minX && a.position.y == b.position.y
+                  }) else { return nil }
+            // 由實體位置判斷：整排的每一塊都在上下跑面之間，不能是外軌或雙層缺口浮台。
+            guard row.allSatisfy({ tile in
+                let b = tile.bounds
+                let neighbors = columns[Int(b.midX / 120), default: []].filter {
+                    $0.minX <= b.midX && b.midX < $0.maxX && $0 != b
+                }
+                return neighbors.contains { $0.maxY <= b.minY - 40 } &&
+                    neighbors.contains { $0.minY >= b.maxY + 40 } &&
+                    neighbors.allSatisfy { $0.maxY <= b.minY - 40 || $0.minY >= b.maxY + 40 }
+            }) else { return nil }
+            let stop = hazardsByRight[last.bounds.maxX, default: []].first {
+                $0.bounds.minX >= last.bounds.minX &&
+                    ($0.bounds.maxY == last.bounds.minY || $0.bounds.minY == last.bounds.maxY)
+            }
+            return (row, stop)
+        }
+    }
+
     private func boostSlots(in map: LevelDocument, viewport: CGSize, players: Int, context: String = "") -> [CGFloat] {
         let offset = players.isMultiple(of: 2) ? 0 :
             (viewport.width / 2 + RunSimulation.radius + 2).truncatingRemainder(dividingBy: 120)
@@ -303,7 +340,10 @@ final class GravityRunforgeTests: XCTestCase {
             return centers
         }
         var halves: [CGFloat: Set<CGFloat>] = [:]
-        for tile in map.objects where tile.kind == .speed {
+        let middle = interiorRows(in: map, groups: TrackConnectivity.components(in: map.objects),
+                                  runwayEnd: viewport.width / 2 + 200)
+        let middleIDs = Set(middle.flatMap { $0.tracks.map(\.id) })
+        for tile in map.objects where tile.kind == .speed && !middleIDs.contains(tile.id) {
             // 浮台有上下兩層；實際同欄只計一次。垂直方向辨認原格線，避免取到對側錯位格。
             let onUpper = upperFaces[tile.position.x, default: []].contains(tile.bounds)
             let onLower = lowerFaces[tile.position.x, default: []].contains(tile.bounds)
@@ -1171,8 +1211,12 @@ final class GravityRunforgeTests: XCTestCase {
                     ($0.minY == support.maxY || $0.maxY == support.minY)
             }
         }
+        let middle = interiorRows(in: map, groups: TrackConnectivity.components(in: map.objects),
+                                  runwayEnd: runwayEnd)
+        let middleIDs = Set(middle.flatMap { $0.tracks.map(\.id) })
         let tracks = map.objects.filter { track in
-            [.platform, .speed].contains(track.kind) && !islands.contains(where: { $0.contains(track.bounds) })
+            [.platform, .speed].contains(track.kind) && !middleIDs.contains(track.id) &&
+                !islands.contains(where: { $0.contains(track.bounds) })
         }.map(\.bounds)
         return [true, false].map { upper in
             func distance(_ rect: CGRect) -> CGFloat { upper ? rect.minY : map.canvasHeight - rect.maxY }
@@ -1597,6 +1641,104 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    func testGeneratedInteriorRowsVaryAndKeepPhysicsAndCheckpoints() throws {
+        let standard = CGSize(width: 874, height: 402)
+        let low = CGSize(width: 667, height: 300)
+        let tall = CGSize(width: 874, height: 520)
+        let samples: [(MapSizeOption, MapRecipe.Difficulty, CGSize, Int, UInt64)] = [
+            (.xs, .easy, standard, 2, 7), (.xs, .normal, standard, 2, 19), (.xs, .hard, low, 2, 49),
+            (.small, .easy, standard, 2, 49), (.small, .normal, standard, 3, 56),
+            (.small, .hard, standard, 4, 49), (.small, .normal, low, 1, 56),
+            (.medium, .normal, standard, 2, 64), (.medium, .easy, tall, 2, 49),
+            (.extraLarge, .hard, standard, 4, 49), (.extraLarge, .normal, tall, 2, 56)
+        ]
+        var kinds = Set<Set<EditorObjectKind>>()
+        var lengths = Set<Int>()
+        var signatures = Set<[EditorObjectKind]>()
+        var compactRows = 0, lowRows = 0, longRows = 0
+        for (size, difficulty, viewport, players, seed) in samples {
+            let context = "\(size) \(difficulty) \(viewport) \(players)人 seed=\(seed)"
+            let recipe = MapRecipe(name: "中間連續地形", players: players, size: size, difficulty: difficulty)
+            let rules = GameParameters()
+            var rng = MapRNG(state: seed)
+            let generated = try recipe.generateVerified(viewport: viewport, parameters: rules, using: &rng)
+            let map = generated.map
+            let x = LevelDocument.centeredStartX(viewportWidth: viewport.width)
+            let cap = [MapRecipe.Difficulty.easy: 10, .normal: 8, .hard: 6][difficulty]!
+            let groups = referenceTrackComponents(map.objects)
+            let rows = interiorRows(in: map, groups: groups, runwayEnd: x + 200)
+            XCTAssertTrue(groups.allSatisfy { (2...cap).contains($0.count) }, context)
+            assertNoSolidOverlap(in: map, context: context)
+            try assertTerrainGeometry(in: map, recipe: recipe, viewport: viewport, context: context)
+            let branches = boundaryChutes(in: map)
+            let branchCap = switch (size, difficulty) {
+            case (.medium, .normal): 3
+            case (.extraLarge, .hard): 8
+            case (.extraLarge, .normal): 5
+            default: 0
+            }
+            XCTAssertLessThanOrEqual(branches.count, branchCap, context)
+            XCTAssertTrue(branches.allSatisfy { $0.left + 40 - x >= 5000 }, context)
+            try assertGeneratedCheckpointReplay(in: map, entry: generated.entry, viewport: viewport,
+                                                rules: rules, context: context)
+            if !rows.isEmpty {
+                let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewport.width,
+                                                                bundledMapID: nil, parameters: rules)
+                XCTAssertEqual(report.verdict, .playable, context)
+                XCTAssertEqual(report.witnesses.count, 2, context)
+                let initial = try RunSimulation(level: map, initialViewportWidth: viewport.width, parameters: rules)
+                for witness in report.witnesses {
+                    var replay = initial.withoutCheckpointCapture()
+                    XCTAssertTrue(replay.replayToFinish(witness, isCancelled: { false }), context)
+                }
+            }
+            if size == .xs { compactRows += rows.count }
+            if viewport == low { lowRows += rows.count }
+            if size == .extraLarge { longRows += rows.count }
+            XCTAssertLessThanOrEqual(rows.count, size == .xs ? 1 : size == .extraLarge ? 5 : 3, context)
+            for (row, stop) in rows {
+                let last = try XCTUnwrap(row.last, context)
+                let material = row.map(\.kind)
+                kinds.insert(Set(material))
+                lengths.insert(row.count)
+                signatures.insert(material + (stop == nil ? [] : [.hazard]))
+                if size == .xs || viewport == low { XCTAssertLessThanOrEqual(row.count, 3, context) }
+                let radius = RunSimulation.radius
+                for gravity in [CGFloat(-1), 1] {
+                    let face = gravity > 0 ? last.bounds.minY : last.bounds.maxY
+                    let start = StartConfiguration(position: CGPoint(x: last.bounds.minX + radius + 2,
+                                                                     y: face - gravity * radius),
+                                                   gravity: gravity)
+                    var run = try RunSimulation(level: map, start: start,
+                                                initialViewportWidth: viewport.width, parameters: rules)
+                    let blockedFace = stop.map { gravity > 0 ? $0.bounds.maxY == face : $0.bounds.minY == face } ?? false
+                    for _ in 0..<240 where run.status == .running && !run.isBlocked &&
+                        run.playerBounds.minX < last.bounds.maxX {
+                        run.step(RunSimulation.tick)
+                    }
+                    if blockedFace {
+                        XCTAssertTrue(run.isBlocked && run.grounded, context)
+                        XCTAssertEqual(run.playerBounds.maxX, try XCTUnwrap(stop).bounds.minX, accuracy: 0.000001)
+                        run.flip()
+                        for _ in 0..<240 where run.status == .running && run.playerBounds.minX < last.bounds.maxX {
+                            run.step(RunSimulation.tick)
+                        }
+                    }
+                    XCTAssertEqual(run.status, .running, context)
+                    XCTAssertFalse(run.isBlocked, context)
+                    XCTAssertGreaterThanOrEqual(run.playerBounds.minX, last.bounds.maxX, context)
+                }
+            }
+        }
+        XCTAssertGreaterThan(compactRows, 0, "短圖需確實保留中間排")
+        XCTAssertGreaterThan(lowRows, 0, "矮圖需確實保留中間排")
+        XCTAssertGreaterThan(longRows, 0, "長圖存點驗證後需確實保留中間排")
+        XCTAssertEqual(kinds, [[.platform], [.speed], [.platform, .speed]])
+        XCTAssertGreaterThanOrEqual(lengths.count, 3, "\(signatures)")
+        XCTAssertTrue(signatures.contains { $0.last == .hazard && Set($0.dropLast()).count == 2 }, "\(signatures)")
+        XCTAssertTrue(signatures.contains { $0.last == .hazard && Set($0.dropLast()) == [.platform] }, "\(signatures)")
+    }
+
     func testGeneratedMapSeedSweep() {
         let viewport = CGSize(width: 874, height: 402)
         var longBoostGroups: [Int] = []
@@ -1631,9 +1773,12 @@ final class GravityRunforgeTests: XCTestCase {
             for branch in branches {
                 XCTAssertGreaterThanOrEqual(branch.left + 40 - startX, 5000, context)
             }
+            var middleStops = Set<UUID>()
             if recipe.size == .xs || view.height < 360 {
+                middleStops = Set(interiorRows(in: map, groups: TrackConnectivity.components(in: map.objects),
+                                               runwayEnd: startX + 200).compactMap { $0.stop?.id })
                 let tracks = floatingPlatforms(in: map).map(\.bounds)
-                for mask in hazardComponents(map.objects.filter { $0.kind == .hazard }) {
+                for mask in hazardComponents(map.objects.filter { $0.kind == .hazard && !middleStops.contains($0.id) }) {
                     let bounds = mask.reduce(CGRect.null) { $0.union($1.bounds) }
                     XCTAssertEqual(bounds.width, 120, context)
                     XCTAssertLessThanOrEqual(bounds.height, 120, context)
@@ -1666,7 +1811,7 @@ final class GravityRunforgeTests: XCTestCase {
                 }
             }
             if recipe.size != .xs { longBoostGroups.append(run) }
-            return map.objects.filter { $0.kind == .hazard }.count
+            return map.objects.filter { $0.kind == .hazard && !middleStops.contains($0.id) }.count
         }
         for seed in 49...68 {
             for players in 1...4 {

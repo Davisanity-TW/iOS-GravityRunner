@@ -876,9 +876,10 @@ struct MapRecipe: Sendable {
                 }
                 // 共用原時限；長圖保留較多後綴重播時間，也保留危險物提案與分批驗證的時間。
                 let reserve = max(remaining * 0.05, min(checkpointBudget, remaining * 0.4))
-                let diversified = diversifiedHazards(in: result.map, sites: result.sites,
+                let diversified = diversifiedTerrain(in: result.map, sites: result.sites,
                                                       outerLandings: result.outerLandings, runs: runs,
-                                                     viewport: viewport, deadline: deadline - reserve)
+                                                      viewport: viewport, deadline: deadline - reserve,
+                                                      using: &rng)
                 try checkBudget()
                 guard let primary = diversified.runs.first, let entry = primary.witnesses.first else {
                     throw LevelError.invalid("未能確認最終地形的單人通關路線。")
@@ -888,14 +889,25 @@ struct MapRecipe: Sendable {
                 }
                 if size == .xs {
                     // XS 無存點可提供路線提示，確保一般選圖分析也能確認兩條路線。
-                    let report = PlayabilityAnalyzer.analyzeForPlay(diversified.map, viewportWidth: viewport.width,
-                                                                     bundledMapID: nil, parameters: parameters,
-                                                                     deadline: deadline)
-                    try checkBudget()
-                    guard report.verdict == .playable, report.witnesses.count == 2 else {
-                        throw LevelError.invalid("未能由選圖分析確認兩條通關路線。")
+                    func canSelect(_ map: LevelDocument, by end: TimeInterval) -> Bool {
+                        let report = PlayabilityAnalyzer.analyzeForPlay(map, viewportWidth: viewport.width,
+                            bundledMapID: nil, parameters: parameters, deadline: end)
+                        return report.verdict == .playable && report.witnesses.count == 2
                     }
-                    return (diversified.map, entry)
+                    let hasMiddleRow = diversified.map.objects.count > result.map.objects.count
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let selectionEnd = hasMiddleRow ? now + (deadline - now) / 2 : deadline
+                    if canSelect(diversified.map, by: selectionEnd) {
+                        try checkBudget()
+                        return (diversified.map, entry)
+                    }
+                    try checkBudget()
+                    if hasMiddleRow, let baseEntry = runs.first?.witnesses.first,
+                       canSelect(result.map, by: deadline) {
+                        try checkBudget()
+                        return (result.map, baseEntry)
+                    }
+                    throw LevelError.invalid("未能由選圖分析確認兩條通關路線。")
                 }
                 guard let basePrimary = runs.first,
                       let finish = diversified.map.objects.first(where: { $0.kind == .finish }) else {
@@ -1913,12 +1925,20 @@ struct MapRecipe: Sendable {
         }
     }
 
-    private func diversifiedHazards(in base: LevelDocument, sites: [HazardSite],
+    private struct Placement {
+        let x: CGFloat
+        let added: [EditorObject]
+        let removed: [EditorObject]
+        let chute: DeadBranchAnalyzer.BoundaryChute?
+        let validate: (HazardScene) -> Bool
+    }
+
+    private func diversifiedTerrain<R: RandomNumberGenerator>(in base: LevelDocument, sites: [HazardSite],
                                     outerLandings: [OuterLanding], runs: [VerifiedRun],
-                                    viewport: CGSize, deadline: TimeInterval)
+                                    viewport: CGSize, deadline: TimeInterval, using rng: inout R)
         -> (map: LevelDocument, runs: [VerifiedRun]) {
         // XS 的 2～4 個缺口留給難度與換線；矮圖則保留依高度上限調整過的短遮罩。
-        guard size != .xs, base.canvasHeight >= 360 else { return (base, runs) }
+        let decoratesHazards = size != .xs && base.canvasHeight >= 360
         func stopped() -> Bool { Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
         var placementDeadline = ProcessInfo.processInfo.systemUptime
         func placementStopped() -> Bool { stopped() || ProcessInfo.processInfo.systemUptime >= placementDeadline }
@@ -1965,19 +1985,11 @@ struct MapRecipe: Sendable {
         }
         var map = base
         let policy = DeadBranchPolicy(size: size, difficulty: difficulty)
-        struct Placement {
-            let x: CGFloat
-            let added: [EditorObject]
-            let removed: [EditorObject]
-            let chute: DeadBranchAnalyzer.BoundaryChute?
-            let validate: (HazardScene) -> Bool
-        }
         var verified = base
         var verifiedRuns = runs
         var accepted: [Placement] = []
         var pending: [Placement] = []
-        func touchesWitness(_ tile: EditorObject) -> Bool {
-            let bounds = tile.bounds
+        func touchesWitness(_ bounds: CGRect) -> Bool {
             return (Int(floor(bounds.minX / 40))...Int(floor(bounds.maxX / 40))).contains { column in
                 occupied[column, default: []].contains { $0.intersects(bounds) }
             }
@@ -2024,7 +2036,7 @@ struct MapRecipe: Sendable {
             // 即使同樣無加速，接縫及分路判讀仍要通過正式重播。
             let changed = removed.filter { !(retiling && Self.isTrack($0)) && !matches($0, in: added) } +
                 added.filter { !retiling && !matches($0, in: removed) }
-            guard !placementStopped(), chute != nil || !changed.contains(where: touchesWitness),
+            guard !placementStopped(), chute != nil || !changed.contains(where: { touchesWitness($0.bounds) }),
                    added.allSatisfy({
                        let b = $0.bounds
                        // 只有經入口／配額驗證的遮罩能觸碰外界；其餘造型走內側的檢查。
@@ -2078,7 +2090,7 @@ struct MapRecipe: Sendable {
                Self.validatesOuterLandings(outerLandings, in: trial, stopped: stoppedBatch), affected.allSatisfy({
                 !stoppedBatch() && $0.validate(scene(in: trial, at: $0.x, stopped: stoppedBatch))
             }), preservesTerrain(trial.objects),
-               let replayed = try? verifyHazardVariant(trial, runs: runs, chutes: chutes, viewport: viewport,
+               let replayed = try? verifyTerrainVariant(trial, runs: runs, chutes: chutes, viewport: viewport,
                                                         stopped: stoppedBatch), !stoppedBatch() {
                 verified = trial
                 verifiedRuns = replayed
@@ -2100,7 +2112,7 @@ struct MapRecipe: Sendable {
             (.column, true), (.column, false)
         ]
         var used = Set<Int>()
-        for (pattern, side) in patterns {
+        for (pattern, side) in patterns where decoratesHazards {
             if pattern == .hole && policy.maximumCount == 0 { continue }
             for index in sites.indices {
                 if placementStopped() { break }
@@ -2152,7 +2164,7 @@ struct MapRecipe: Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         placementDeadline = now + (deadline - now) * 0.55
         // 每個字形至多一組；逐欄尋找，遇到既有支撐或見證時換位置，不裁切圖案。
-        var missing = Array(Self.outlines.indices)
+        var missing = decoratesHazards ? Array(Self.outlines.indices) : []
         let firstOutline = ceil((left + 80) / 120) * 120
         for x in stride(from: firstOutline, to: playable.upperBound - 200, by: 120) {
             if missing.isEmpty || placementStopped() { break }
@@ -2177,10 +2189,125 @@ struct MapRecipe: Sendable {
             }
         }
         commit(pending[...], by: deadline)
+        pending.removeAll()
+        map = verified
+
+        // 先保留原有危險物造型及 #29 支線。中間地形可獨立回退，且不使用存點的預留時間。
+        let middleStart = ProcessInfo.processInfo.systemUptime
+        let middleBudget: TimeInterval = switch size {
+        case .xs: 0.8
+        case .small, .medium: 3
+        case .large, .extraLarge: 6
+        }
+        let middleEnd = min(deadline, middleStart + middleBudget)
+        placementDeadline = middleStart + min(1.5, (middleEnd - middleStart) / 2)
+        let short = size == .xs || height < 360
+        let maximumRows: Int = switch size {
+        case .xs: 1
+        case .small: 2
+        case .medium: 3
+        case .large: 4
+        case .extraLarge: 5
+        }
+        let maximumLength = short ? 3 : min(6, difficulty.maximumTrackComponent)
+        let rowLimit = short ? min(2, maximumRows) : maximumRows
+        var byColumn: [Int: [CGRect]] = [:]
+        for object in verified.objects where object.kind.isSolid {
+            if placementStopped() { break }
+            let b = object.bounds
+            for column in Int(floor(b.minX / 120))...Int(floor(b.maxX / 120)) {
+                byColumn[column, default: []].append(b)
+            }
+        }
+        let radius = RunSimulation.radius
+        let first = Int(ceil((playable.lowerBound + 2 * radius) / Self.tileSize))
+        let verticalOffsets = short ? -5...5 : -8...8
+        // 僅供中間地形：乘法高位近似均勻映射，每次只取一次亂數，恆零來源也不會拒絕重抽。
+        // 各選項的來源數量至多差一；起跑與既有亂數邏輯維持不變。
+        func middleChoice(in range: ClosedRange<Int>, using rng: inout R) -> Int {
+            let count = UInt64(range.upperBound - range.lowerBound + 1)
+            return range.lowerBound + Int(rng.next().multipliedFullWidth(by: count).high)
+        }
+        for _ in 0..<(short ? 128 : 192) {
+            if placementStopped() || pending.count == rowLimit { break }
+            let count = middleChoice(in: 2...maximumLength, using: &rng)
+            let width = CGFloat(count) * Self.trackWidth
+            let last = Int(floor((playable.upperBound - width - 2 * radius) / Self.tileSize))
+            guard last >= first else { continue }
+            let x = CGFloat(middleChoice(in: first...last, using: &rng)) * Self.tileSize
+            guard pending.allSatisfy({ abs($0.x - (x + width / 2)) >= 540 }) else { continue }
+            let stopAbove = Bool.random(using: &rng)
+            let hasStop = Bool.random(using: &rng)
+            let stopOffset = stopAbove ? -Self.tileSize : Self.tileSize
+            let nearby = (Int(floor((x - 2 * radius) / 120))...Int(floor((x + width + 2 * radius) / 120)))
+                .flatMap { byColumn[$0, default: []] }
+            // 只針對尾擋保留額外淨空，不讓這一塊限制整排的可用高度。
+            let slots = verticalOffsets.compactMap { offset -> (span: CGRect, room: CGRect, stopRoom: CGRect)? in
+                let span = CGRect(x: x, y: height / 2 + CGFloat(offset) * 10 - Self.tileSize / 2,
+                                  width: width, height: Self.tileSize)
+                let stopBounds = CGRect(x: span.maxX - Self.tileSize, y: span.minY + stopOffset,
+                                        width: Self.tileSize, height: Self.tileSize)
+                guard !touchesWitness(span), !hasStop || !touchesWitness(stopBounds) else { return nil }
+                let room = span.insetBy(dx: -2 * radius, dy: -Self.channelClearance)
+                let stopRoom = hasStop ? stopBounds.insetBy(dx: -2 * radius, dy: -Self.channelClearance) : room
+                guard min(room.minY, stopRoom.minY) >= 0, max(room.maxY, stopRoom.maxY) <= height,
+                      !nearby.contains(where: {
+                          !$0.intersection(room).isEmpty || !$0.intersection(stopRoom).isEmpty
+                      }) else { return nil }
+                return (span, room, stopRoom)
+            }
+            guard !slots.isEmpty else { continue }
+            let (span, room, stopRoom) = slots[middleChoice(in: 0...(slots.count - 1), using: &rng)]
+            let material = middleChoice(in: 0...2, using: &rng)
+            let mixedAt = middleChoice(in: 1...(count - 1), using: &rng)
+            let speedFirst = Bool.random(using: &rng)
+            let stop = hasStop ? EditorObject(kind: .hazard,
+                position: CGPoint(x: span.maxX - Self.tileSize / 2, y: span.midY + stopOffset),
+                size: Self.tileSize) : nil
+            let row = (0..<count).map { index in
+                let fast = material == 1 || (material == 2 && (index < mixedAt) == speedFirst)
+                return EditorObject(kind: fast ? .speed : .platform,
+                    position: CGPoint(x: x + (CGFloat(index) + 0.5) * Self.trackWidth, y: span.midY), size: Self.tileSize)
+            }
+            let added = row + (stop.map { [$0] } ?? [])
+            let ids = Set(added.map(\.id))
+            _ = propose(added, at: span.midX) { scene in
+                let neighbors = scene.map.objects.filter { !ids.contains($0.id) }
+                guard !neighbors.contains(where: {
+                    !$0.bounds.intersection(room).isEmpty || !$0.bounds.intersection(stopRoom).isEmpty
+                }) else { return false }
+                // 上下兩側都須有現存跑面；短接縫可以跨過，缺欄不能拿新浮台冒充外軌。
+                for upper in [true, false] {
+                    let tracks = neighbors.filter { tile in
+                        let b = tile.bounds
+                        return Self.isTrack(tile) && (upper ? b.maxY <= room.minY : b.minY >= room.maxY)
+                    }
+                    let rail = Self.outerRail(in: tracks, height: height, upper: upper)
+                    var edge = span.minX
+                    for tile in rail where tile.bounds.maxX > edge {
+                        guard tile.bounds.minX <= edge + Self.trackBreak + Self.edgeTolerance else { break }
+                        edge = tile.bounds.maxX
+                    }
+                    guard edge >= span.maxX - Self.edgeTolerance else { return false }
+                }
+                guard stop != nil, let support = row.last else { return true }
+                // 尾擋只伸出一面。以實際材質滑到擋塊，從已卡住的狀態翻離。
+                let approachX = support.bounds.minX + radius + 2
+                return scene.rules.allSatisfy { rules in
+                    guard var run = scene.start(approachX, upper: !stopAbove, on: support, rules: rules),
+                          scene.advance(&run, until: { $0.isBlocked }),
+                          scene.attached(run, to: support.bounds, upper: !stopAbove) else { return false }
+                    run.flip()
+                    return scene.advance(&run, until: { $0.playerBounds.minX >= span.maxX }) &&
+                        !run.isBlocked && run.status == .running
+                }
+            }
+        }
+        commit(pending[...], by: middleEnd)
         return (verified, verifiedRuns)
     }
 
-    private func verifyHazardVariant(_ map: LevelDocument, runs: [VerifiedRun],
+    private func verifyTerrainVariant(_ map: LevelDocument, runs: [VerifiedRun],
                                      chutes: Set<DeadBranchAnalyzer.BoundaryChute>, viewport: CGSize,
                                      stopped: () -> Bool) throws -> [VerifiedRun]? {
         let width = viewport.width
