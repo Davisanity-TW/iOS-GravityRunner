@@ -728,22 +728,27 @@ final class GravityRunforgeTests: XCTestCase {
     func testDeadBranchPolicyUsesUniqueGeometryAndActualStartCenter() {
         typealias Chute = DeadBranchAnalyzer.BoundaryChute
         let startX = LevelDocument.centeredStartX(viewportWidth: 874)
-        let left = startX + 5000 - 40
+        XCTAssertEqual(DeadBranchPolicy.minimumDistance, 8000)
+        let left = startX + 8000 - 40
         let upper = Chute(left: left, upper: true)
         let lower = Chute(left: left, upper: false)
         for (difficulty, limits) in [(MapRecipe.Difficulty.easy, [0, 0, 0, 0, 0]),
-                                     (.normal, [0, 0, 3, 5, 5]), (.hard, [0, 0, 5, 8, 8])] {
+                                     (.normal, [0, 0, 1, 3, 3]), (.hard, [0, 1, 2, 4, 4])] {
             for (size, limit) in zip([MapSizeOption.xs, .small, .medium, .large, .extraLarge], limits) {
                 let policy = DeadBranchPolicy(size: size, difficulty: difficulty)
                 let branches = (0...limit).map { Chute(left: left + CGFloat($0 * 120), upper: true) }
                 XCTAssertEqual(policy.maximumCount, limit)
-                XCTAssertTrue(policy.permits(Set(branches.prefix(limit)), startX: startX))
+                // 配額是上限，零條至上限都允許。
+                for count in 0...limit {
+                    XCTAssertTrue(policy.permits(Set(branches.prefix(count)), startX: startX))
+                }
                 XCTAssertFalse(policy.permits(Set(branches), startX: startX))
             }
         }
-        let normal = DeadBranchPolicy(size: .medium, difficulty: .normal)
+        let normal = DeadBranchPolicy(size: .large, difficulty: .normal)
         XCTAssertEqual(Set([upper, upper, lower]).count, 2)
         XCTAssertTrue(normal.permits([upper, lower], startX: startX))
+        XCTAssertTrue(normal.permits([upper], startX: startX))
         XCTAssertFalse(normal.permits([upper], startX: startX + 0.01))
         XCTAssertTrue(normal.permits([upper], startX: startX - 0.01))
     }
@@ -1898,13 +1903,14 @@ final class GravityRunforgeTests: XCTestCase {
             try assertTerrainGeometry(in: map, recipe: recipe, viewport: viewport, context: context)
             let branches = boundaryChutes(in: map)
             let branchCap = switch (size, difficulty) {
-            case (.medium, .normal): 3
-            case (.extraLarge, .hard): 8
-            case (.extraLarge, .normal): 5
-            default: 0
+            case (.xs, _), (_, .easy), (.small, .normal): 0
+            case (.small, .hard), (.medium, .normal): 1
+            case (.medium, .hard): 2
+            case (.large, .normal), (.extraLarge, .normal): 3
+            case (.large, .hard), (.extraLarge, .hard): 4
             }
             XCTAssertLessThanOrEqual(branches.count, branchCap, context)
-            XCTAssertTrue(branches.allSatisfy { $0.left + 40 - x >= 5000 }, context)
+            XCTAssertTrue(branches.allSatisfy { $0.left + 40 - x >= 8000 }, context)
             try assertGeneratedCheckpointReplay(in: map, entry: generated.entry, viewport: viewport,
                                                 rules: rules, context: context)
             if !rows.isEmpty {
@@ -1997,7 +2003,7 @@ final class GravityRunforgeTests: XCTestCase {
             let policy = DeadBranchPolicy(size: recipe.size, difficulty: recipe.difficulty)
             XCTAssertLessThanOrEqual(branches.count, policy.maximumCount, context)
             for branch in branches {
-                XCTAssertGreaterThanOrEqual(branch.left + 40 - startX, 5000, context)
+                XCTAssertGreaterThanOrEqual(branch.left + 40 - startX, 8000, context)
             }
             var middleStops = Set<UUID>()
             if recipe.size == .xs || view.height < 360 {

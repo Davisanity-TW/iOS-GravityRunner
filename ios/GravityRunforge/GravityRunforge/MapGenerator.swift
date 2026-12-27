@@ -14,15 +14,16 @@ private extension GameParameters {
 }
 
 struct DeadBranchPolicy {
-    static let minimumDistance: CGFloat = 5000
+    static let minimumDistance: CGFloat = 8000
     let maximumCount: Int
 
     init(size: MapSizeOption, difficulty: MapRecipe.Difficulty) {
         maximumCount = switch (size, difficulty) {
-        case (.xs, _), (.small, _), (_, .easy): 0
-        case (.medium, .normal): 3
-        case (.medium, .hard), (.large, .normal), (.extraLarge, .normal): 5
-        case (.large, .hard), (.extraLarge, .hard): 8
+        case (.xs, _), (_, .easy), (.small, .normal): 0
+        case (.small, .hard), (.medium, .normal): 1
+        case (.medium, .hard): 2
+        case (.large, .normal), (.extraLarge, .normal): 3
+        case (.large, .hard), (.extraLarge, .hard): 4
         }
     }
 
@@ -1351,6 +1352,7 @@ struct MapRecipe: Sendable {
             let chutePolicy = DeadBranchPolicy(size: size, difficulty: difficulty)
             for upper in [true, false] {
                 let opposite = upper ? 1 : 0
+                // 對側跑道也供一般柱、階梯繞行。提早保留平地，必死入口另依起點距離審核。
                 let earliest = runwayEnd + CGFloat(chutePolicy.maximumCount == 0 ? 1200 : 5000)
                 var nextRoom = earliest
                 var rooms = 0
