@@ -1,3 +1,4 @@
+import SpriteKit
 import XCTest
 @testable import GravityRunforge
 
@@ -1981,6 +1982,83 @@ final class GravityRunforgeTests: XCTestCase {
             XCTAssertEqual(try map.runwayStarts(viewportWidth: viewport.width, parameters: mode, isCancelled: { false }).count, 4)
         }
         try assertTerrainGeometry(in: map, recipe: recipe, viewport: viewport, context: "XL / 普通 / 4 人 / seed 49")
+    }
+
+    @MainActor
+    func testGeneratedXLMapGameSceneEntryAndReentry() async throws {
+        continueAfterFailure = false
+        let viewport = CGSize(width: 874, height: 402)
+        let recipe = MapRecipe(name: "XL scene entry", players: 4, size: .extraLarge, difficulty: .normal)
+        var rng = MapRNG(state: 49)
+        let generated = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        try store.save([generated])
+        let map = try XCTUnwrap(store.load().first)
+        let objects = map.objects.filter { $0.kind != .spawn && !$0.isFullHeightMarker }
+        let expectedTextureCounts = [EditorObjectKind.platform, .speed, .hazard].reduce(into: [String: Int]()) {
+            $0[$1.assetName] = 1
+        }
+        XCTAssertEqual(map.dimensions.width, 46000)
+        XCTAssertGreaterThan(objects.count, 1000)
+
+        let frame = CGRect(origin: .zero, size: viewport)
+        let windowScene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: windowScene)
+        let controller = UIViewController()
+        let view = SKView(frame: frame)
+        controller.view.addSubview(view)
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        print("MAP35 map width=\(map.dimensions.width) objects=\(map.objects.count) sprites=\(objects.count)")
+        for entry in 1...3 {
+            let before = sceneEntryFootprintMiB()
+            var scene: GameScene? = GameScene(level: map)
+            weak var releasedScene = scene
+            let start = CACurrentMediaTime()
+            autoreleasepool { view.presentScene(scene) }
+            let elapsed = CACurrentMediaTime() - start
+            try await Task.sleep(for: .milliseconds(350))
+            autoreleasepool {
+                let sprites = scene?.children.compactMap { $0 as? SKSpriteNode } ?? []
+                XCTAssertEqual(sprites.count, objects.count)
+                var textureIDs: [String: Set<ObjectIdentifier>] = [:]
+                for (object, sprite) in zip(objects, sprites) {
+                    let bounds = object.bounds(inMapHeight: map.canvasHeight)
+                    XCTAssertEqual(sprite.size, bounds.size)
+                    XCTAssertEqual(sprite.position, CGPoint(x: bounds.midX, y: map.canvasHeight - bounds.midY))
+                    guard let texture = sprite.texture else {
+                        XCTFail("Missing texture for \(object.kind)")
+                        continue
+                    }
+                    textureIDs[object.kind.assetName, default: []].insert(ObjectIdentifier(texture))
+                }
+                let counts = textureIDs.mapValues(\.count)
+                print("MAP35 entry=\(entry) present_ms=\(Int(elapsed * 1000)) footprint_mib_before=\(before) "
+                    + "footprint_mib_rendered=\(sceneEntryFootprintMiB()) textures=\(counts.sorted { $0.key < $1.key })")
+                XCTAssertEqual(counts, expectedTextureCounts)
+                XCTAssertEqual(Set(textureIDs.values.flatMap { $0 }).count, expectedTextureCounts.count)
+            }
+            autoreleasepool { view.presentScene(nil) }
+            scene = nil
+            try await Task.sleep(for: .milliseconds(350))
+            print("MAP35 exit=\(entry) released=\(releasedScene == nil) footprint_mib=\(sceneEntryFootprintMiB())")
+            XCTAssertNil(releasedScene)
+        }
+    }
+
+    private func sceneEntryFootprintMiB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : .nan
     }
 
     @MainActor
@@ -4009,5 +4087,126 @@ final class MapGenerationHandoffTests: XCTestCase {
             XCTAssertFalse(handoff.owns(request))
             XCTAssertNil(handoff.resume(context: baseline, available: true, maps: latestMaps))
         }
+    }
+}
+
+import SwiftUI
+
+final class GeneratedEditorViewportTests: XCTestCase {
+    private struct SeededGenerator: RandomNumberGenerator {
+        var state: UInt64 = 49
+
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    @MainActor
+    func testGeneratedXLCanvasOpensFromSavedMap() throws {
+        let gameViewport = CGSize(width: 874, height: 402)
+        var rng = SeededGenerator()
+        let recipe = MapRecipe(name: "XL editor", players: 4, size: .extraLarge, difficulty: .normal)
+        let generated = try recipe.generateVerified(viewport: gameViewport, parameters: GameParameters(), using: &rng).map
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        _ = try MapGeneration.append(generated, to: store)
+        let service = MapGeneration(store: store)
+        let draft = MapGeneration.EditorHandoff.Context(mapID: UUID(), name: "Draft", objects: [],
+                                                        size: .small, height: gameViewport.height)
+        var opened: SavedMap?
+        XCTAssertTrue(try service.openGenerated(generated.id, context: draft, currentMapID: nil,
+                                                storageReady: true, onPreserved: { _ in }, load: { opened = $0 }))
+        let reopened = try XCTUnwrap(opened)
+        let objects = reopened.editorObjects(at: gameViewport.height)
+        XCTAssertTrue(objects == generated.objects)
+        XCTAssertEqual(reopened.dimensions.width, 46_000)
+        XCTAssertTrue(objects.contains { $0.kind.isSolid && $0.size == 20 })
+
+        let viewport = CGSize(width: 740, height: 230)
+        let zoom = viewport.height / gameViewport.height
+        func grid(scale: CGFloat, offset: CGSize) -> EditorGrid {
+            EditorGrid(objects: .constant(objects), selectedObjectID: .constant(nil),
+                       viewport: EditorViewport(size: viewport, scale: scale, offset: offset),
+                       mapSize: reopened.dimensions, startPosition: nil, startLineX: gameViewport.width / 2,
+                       selectionScale: 1, onEditStart: {})
+        }
+        func frame(scale: CGFloat, offset: CGSize) -> some View {
+            grid(scale: scale, offset: offset)
+                .frame(width: viewport.width, height: viewport.height, alignment: .topLeading).clipped()
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let firstFrameStart = CFAbsoluteTimeGetCurrent()
+        let host = UIHostingController(rootView: frame(scale: zoom, offset: .zero))
+        window.rootViewController = host
+        window.isHidden = false
+        func drawFrame() {
+            window.layoutIfNeeded()
+            UIGraphicsImageRenderer(size: host.view.bounds.size).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+        }
+        drawFrame()
+        let firstFrame = Int((CFAbsoluteTimeGetCurrent() - firstFrameStart) * 1000)
+        let sweepStart = CFAbsoluteTimeGetCurrent()
+        for step in 1...12 {
+            let scale = step.isMultiple(of: 2) ? zoom : zoom * 1.8
+            let travel = reopened.dimensions.width * scale - viewport.width
+            host.rootView = frame(scale: scale, offset: CGSize(width: -travel * CGFloat(step) / 12, height: 0))
+            drawFrame()
+        }
+        let sweep = Int((CFAbsoluteTimeGetCurrent() - sweepStart) * 1000)
+        let entry = grid(scale: zoom, offset: .zero)
+        let editorSize = UIHostingController(rootView: entry).sizeThatFits(in: viewport)
+        let gridSize = UIHostingController(rootView: MapGrid(mapSize: reopened.dimensions, startPosition: nil,
+                                                           viewport: entry.viewport)).sizeThatFits(in: viewport)
+        let visibleCount = entry.visibleHandles.count
+        print("XL editor: \(visibleCount)/\(objects.count) handles; canvas \(gridSize); first frame \(firstFrame) ms; 12 pan/zoom frames \(sweep) ms")
+        XCTAssertEqual(editorSize, viewport)
+        XCTAssertEqual(gridSize, viewport, "The editor must not lay out a full-width surface for generated XL maps")
+        XCTAssertGreaterThan(visibleCount, 0)
+        XCTAssertLessThan(visibleCount, objects.count / 5)
+        let farRight = grid(scale: zoom, offset: CGSize(width: viewport.width - reopened.dimensions.width * zoom, height: 0))
+        XCTAssertTrue(farRight.visibleHandles.contains { $0.object.kind == .finish })
+    }
+
+    @MainActor
+    func testEdgesAndFullHeightMarkersStayVisibleAndDragBindingFollowsIdentity() throws {
+        let mapSize = CGSize(width: 46_000, height: 402)
+        let view = EditorViewport(size: CGSize(width: 500, height: 130), scale: 2,
+                                  offset: CGSize(width: -91_500, height: -200))
+        let distant = EditorObject(kind: .platform, position: CGPoint(x: 100, y: 120), size: 20)
+        let leftEdge = EditorObject(kind: .platform, position: CGPoint(x: 45_745, y: 120), size: 20)
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 45_990, y: 201), spansMapHeight: true)
+        let legacy = EditorObject(kind: .checkpoint, position: marker.position)
+        let rightEdge = EditorObject(kind: .speed, position: CGPoint(x: 45_970, y: 140), size: 20)
+        var objects = [distant, leftEdge, marker, legacy, rightEdge]
+        var selection: UUID?
+        let grid = EditorGrid(objects: Binding(get: { objects }, set: { objects = $0 }),
+                              selectedObjectID: Binding(get: { selection }, set: { selection = $0 }),
+                              viewport: view, mapSize: mapSize, startPosition: nil, startLineX: nil,
+                              selectionScale: 1, onEditStart: {})
+
+        XCTAssertEqual(view.mapBounds, CGRect(x: 45_750, y: 100, width: 250, height: 65))
+        XCTAssertEqual(view.viewPoint(for: CGPoint(x: 46_000, y: 165)), CGPoint(x: 500, y: 130))
+        XCTAssertEqual(grid.visibleHandles.map(\.id), [leftEdge.id, marker.id, rightEdge.id])
+        let handle = try XCTUnwrap(grid.visibleHandles.first)
+        let drag = grid.binding(for: handle)
+        selection = leftEdge.id
+        objects.removeFirst()  // A deletion changed the captured index before the next drag update.
+        drag.wrappedValue.position = CGPoint(x: 100, y: 120)
+        XCTAssertEqual(objects.first?.id, leftEdge.id)
+        XCTAssertEqual(objects.first?.position, CGPoint(x: 100, y: 120))
+        XCTAssertEqual(objects[1], marker)
+        XCTAssertEqual(grid.visibleHandles.map(\.id), [leftEdge.id, marker.id, rightEdge.id])
+
+        selection = nil
+        XCTAssertEqual(grid.visibleHandles.map(\.id), [marker.id, rightEdge.id])
+        objects.removeFirst()
+        drag.wrappedValue.position = .zero
+        XCTAssertEqual(objects, [marker, legacy, rightEdge])
     }
 }

@@ -1046,18 +1046,14 @@ private struct EditorView: View {
                             EditorGrid(
                                 objects: $objects,
                                 selectedObjectID: $selectedObjectID,
-                                zoom: zoom * fitScale * canvasPinch,
+                                viewport: EditorViewport(size: editorViewport, scale: zoom * fitScale * canvasPinch,
+                                                         offset: offset),
                                 mapSize: mapSizeOption.canvasSize(height: mapHeight),
                                 startPosition: displayedStart,
                                 startLineX: gameViewportWidth > 0 ? LevelDocument.centeredStartX(viewportWidth: gameViewportWidth) : nil,
                                 selectionScale: pinchZoom,
                                 onEditStart: beginEdit
                             )
-                                .scaleEffect(zoom * fitScale * canvasPinch, anchor: .topLeading)
-                                .offset(
-                                    x: offset.width,
-                                    y: offset.height
-                                )
                                 .allowsHitTesting(paintKind == nil && !isEraseMode)
                                 .simultaneousGesture(
                                     MagnificationGesture()
@@ -2004,31 +2000,58 @@ private struct EditorScrollBars: View {
     }
 }
 
+struct EditorViewport {
+    let size: CGSize
+    let scale: CGFloat
+    let offset: CGSize
+
+    var mapBounds: CGRect {
+        guard scale > 0 else { return .null }
+        return CGRect(x: -offset.width / scale, y: -offset.height / scale,
+                      width: size.width / scale, height: size.height / scale)
+    }
+
+    func viewPoint(for point: CGPoint) -> CGPoint {
+        CGPoint(x: point.x * scale + offset.width, y: point.y * scale + offset.height)
+    }
+}
+
 struct MapGrid: View {
     let mapSize: CGSize
     let startPosition: CGPoint?
+    var viewport: EditorViewport? = nil
     private let cell: CGFloat = 20
+    private let axisSpacing: CGFloat = 200
 
     var body: some View {
         Canvas { context, _ in
             let rect = CGRect(origin: .zero, size: mapSize)
+            var drawBounds = rect
+            if let viewport {
+                // 畫布以視窗大小配置；多保留一格主刻度，讓跨進視窗的座標文字仍可繪製。
+                drawBounds = viewport.mapBounds.insetBy(dx: -axisSpacing, dy: -axisSpacing).intersection(rect)
+                context.translateBy(x: viewport.offset.width, y: viewport.offset.height)
+                context.scaleBy(x: viewport.scale, y: viewport.scale)
+                context.clip(to: Path(rect))
+            }
+            guard !drawBounds.isEmpty else { return }
             context.fill(Path(rect), with: .color(Color(red: 0.04, green: 0.08, blue: 0.12)))
 
             var grid = Path()
-            stride(from: CGFloat.zero, through: mapSize.width, by: cell).forEach { x in
-                grid.move(to: CGPoint(x: x, y: 0))
-                grid.addLine(to: CGPoint(x: x, y: mapSize.height))
+            coordinates(from: drawBounds.minX, through: drawBounds.maxX, by: cell).forEach { x in
+                grid.move(to: CGPoint(x: x, y: drawBounds.minY))
+                grid.addLine(to: CGPoint(x: x, y: drawBounds.maxY))
             }
-            stride(from: CGFloat.zero, through: mapSize.height, by: cell).forEach { y in
-                grid.move(to: CGPoint(x: 0, y: y))
-                grid.addLine(to: CGPoint(x: mapSize.width, y: y))
+            coordinates(from: drawBounds.minY, through: drawBounds.maxY, by: cell).forEach { y in
+                grid.move(to: CGPoint(x: drawBounds.minX, y: y))
+                grid.addLine(to: CGPoint(x: drawBounds.maxX, y: y))
             }
             context.stroke(grid, with: .color(.white.opacity(0.12)), lineWidth: 1)
 
-            for x in stride(from: CGFloat.zero, through: mapSize.width, by: 200) {
+            for x in coordinates(from: drawBounds.minX, through: drawBounds.maxX, by: axisSpacing) {
                 var axis = Path()
-                axis.move(to: CGPoint(x: x, y: 0))
-                axis.addLine(to: CGPoint(x: x, y: mapSize.height))
+                axis.move(to: CGPoint(x: x, y: drawBounds.minY))
+                axis.addLine(to: CGPoint(x: x, y: drawBounds.maxY))
                 context.stroke(axis, with: .color(.cyan.opacity(0.5)), lineWidth: 2.5)
                 context.draw(
                     Text("\(Int(x))")
@@ -2038,10 +2061,10 @@ struct MapGrid: View {
                 )
             }
 
-            for y in stride(from: CGFloat.zero, through: mapSize.height, by: 200) {
+            for y in coordinates(from: drawBounds.minY, through: drawBounds.maxY, by: axisSpacing) {
                 var axis = Path()
-                axis.move(to: CGPoint(x: 0, y: y))
-                axis.addLine(to: CGPoint(x: mapSize.width, y: y))
+                axis.move(to: CGPoint(x: drawBounds.minX, y: y))
+                axis.addLine(to: CGPoint(x: drawBounds.maxX, y: y))
                 context.stroke(axis, with: .color(.cyan.opacity(0.5)), lineWidth: 2.5)
                 context.draw(
                     Text("\(Int(y))")
@@ -2062,7 +2085,11 @@ struct MapGrid: View {
             }
 
         }
-        .frame(width: mapSize.width, height: mapSize.height)
+        .frame(width: viewport?.size.width ?? mapSize.width, height: viewport?.size.height ?? mapSize.height)
+    }
+
+    private func coordinates(from lower: CGFloat, through upper: CGFloat, by step: CGFloat) -> StrideThrough<CGFloat> {
+        stride(from: (lower / step).rounded(.down) * step, through: upper, by: step)
     }
 }
 
@@ -2086,49 +2113,86 @@ private extension EditorObject {
     }
 }
 
-private struct EditorGrid: View {
+struct EditorGrid: View {
+    struct Handle: Identifiable {
+        let index: Int
+        let object: EditorObject
+        var id: UUID { object.id }
+    }
+
     @Binding var objects: [EditorObject]
     @Binding var selectedObjectID: UUID?
-    let zoom: CGFloat
+    let viewport: EditorViewport
     let mapSize: CGSize
     let startPosition: CGPoint?
     let startLineX: CGFloat?
     let selectionScale: CGFloat
     let onEditStart: () -> Void
 
+    var visibleHandles: [Handle] {
+        let bounds = viewport.mapBounds
+        let selection = selectedObjectID
+        return objects.enumerated().compactMap { index, object in
+            // 拖曳一開始就選取物件，拖出視窗時也保留它的手勢與 @State。
+            guard object.id == selection || bounds.intersects(object.bounds(inMapHeight: mapSize.height)) else { return nil }
+            return Handle(index: index, object: object)
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .topLeading) {
-            MapGrid(mapSize: mapSize, startPosition: startPosition)
+            MapGrid(mapSize: mapSize, startPosition: startPosition, viewport: viewport)
 
-            ForEach($objects) { $object in
+            ForEach(visibleHandles) { handle in
+                let object = handle.object
                 let isSelected = selectedObjectID == object.id
                 let preview = isSelected ? object.resizedInEditor(by: selectionScale, mapSize: mapSize) : object
                 let bounds = preview.bounds(inMapHeight: mapSize.height)
+                let origin = viewport.viewPoint(for: bounds.origin)
                 EditorObjectHandle(
-                    object: $object,
-                    zoom: zoom,
+                    object: binding(for: handle),
+                    zoom: viewport.scale,
                     isSelected: isSelected,
                     displayFootprint: bounds.size,
                     mapSize: mapSize,
-                    onSelect: { selectedObjectID = object.id },
+                    onSelect: {
+                        guard liveIndex(for: handle) != nil else { return }
+                        selectedObjectID = handle.id
+                    },
                     onEditStart: onEditStart
                 )
-                .offset(x: bounds.minX, y: bounds.minY)
+                .scaleEffect(viewport.scale, anchor: .topLeading)
+                .offset(x: origin.x, y: origin.y)
                 .zIndex(object.isFullHeightMarker ? 1 : 0)
             }
             if let startLineX, (0...mapSize.width).contains(startLineX) {
-                Canvas { context, _ in
-                    var line = Path()
-                    line.move(to: CGPoint(x: startLineX, y: 0))
-                    line.addLine(to: CGPoint(x: startLineX, y: mapSize.height))
-                    context.stroke(line, with: .color(.green.opacity(0.82)), lineWidth: 1 / max(zoom, 0.01))
+                Path { line in
+                    line.move(to: viewport.viewPoint(for: CGPoint(x: startLineX, y: 0)))
+                    line.addLine(to: viewport.viewPoint(for: CGPoint(x: startLineX, y: mapSize.height)))
                 }
+                .stroke(.green.opacity(0.82), lineWidth: viewport.scale / max(viewport.scale, 0.01))
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .zIndex(2)
             }
         }
-        .frame(width: mapSize.width, height: mapSize.height, alignment: .topLeading)
+        .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+    }
+
+    func binding(for handle: Handle) -> Binding<EditorObject> {
+        Binding(
+            get: { liveIndex(for: handle).map { objects[$0] } ?? handle.object },
+            set: { value in
+                guard let index = liveIndex(for: handle) else { return }
+                objects[index] = value
+            }
+        )
+    }
+
+    private func liveIndex(for handle: Handle) -> Int? {
+        // Undo／刪除可能在下一個手勢事件前搬動索引；只允許更新原本的物件。
+        if objects.indices.contains(handle.index), objects[handle.index].id == handle.id { return handle.index }
+        return objects.firstIndex { $0.id == handle.id }
     }
 }
 

@@ -296,6 +296,9 @@ final class RunnerNode: SKNode {
 }
 
 extension SKScene {
+    // 單人與多人共用固定素材的紋理；場景仍各自管理地圖節點。
+    private static let levelGeometryTextures = connectedEditorTiles.mapValues { SKTexture(image: $0) }
+
     func addLevelGeometry(_ level: LevelDocument) {
         for object in level.objects where object.kind != .spawn {
             let bounds = object.bounds(inMapHeight: level.canvasHeight)
@@ -317,8 +320,8 @@ extension SKScene {
                 addChild(beam)
             } else {
                 let sprite: SKSpriteNode
-                if let image = connectedEditorTiles[object.kind.assetName] {
-                    sprite = SKSpriteNode(texture: SKTexture(image: image))
+                if let texture = SKScene.levelGeometryTextures[object.kind.assetName] {
+                    sprite = SKSpriteNode(texture: texture)
                 } else { sprite = SKSpriteNode(imageNamed: object.kind.assetName) }
                 sprite.size = bounds.size
                 sprite.position = center
