@@ -2,6 +2,231 @@ import SpriteKit
 import XCTest
 @testable import GravityRunforge
 
+final class DistanceSpeedTests: XCTestCase {
+    private let width: CGFloat = 400
+    private let starts = [
+        StartConfiguration(position: CGPoint(x: 200, y: 346), gravity: 1),
+        StartConfiguration(position: CGPoint(x: 200, y: 54), gravity: -1)
+    ]
+
+    private func track(columns: Int = 16, finishX: CGFloat = 1750, size: MapSizeOption = .xs,
+                       boostAtStart: Bool = false) -> LevelDocument {
+        let rails = (0..<columns).flatMap { column in
+            [20, 380].map { y in
+                let kind: EditorObjectKind = boostAtStart && column == 1 && y == 380 ? .speed : .platform
+                return EditorObject(kind: kind, position: CGPoint(x: column * 120 + 60, y: y))
+            }
+        }
+        let finish = EditorObject(kind: .finish, position: CGPoint(x: finishX, y: 200), spansMapHeight: true)
+        return LevelDocument(name: "距離加速", objects: rails + [finish], mapSize: size, canvasHeight: 400)
+    }
+
+    func testDefaultThresholdsAndIndependentBaseSpeedCaps() {
+        let rules = GameParameters()
+        let curve = rules.distanceSpeed
+        XCTAssertEqual([curve.start, curve.interval, curve.increment, curve.limit], [6000, 4000, 20, 340])
+        let beforeFirstIncrease: [CGFloat] = [0, 6000, CGFloat(10_000).nextDown]
+        for progress in beforeFirstIncrease {
+            XCTAssertEqual(curve.baseSpeed(initial: 180, at: progress), 180)
+        }
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: 10_000), 200)
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: CGFloat(14_000).nextDown), 200)
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: 14_000), 220)
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: 34_000), 320)
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: 38_000), 340)
+        XCTAssertEqual(curve.baseSpeed(initial: 185, at: 38_000), 340)
+        XCTAssertEqual(curve.baseSpeed(initial: 170, at: 38_000), 330)
+        XCTAssertEqual(curve.baseSpeed(initial: 170, at: .greatestFiniteMagnitude), 340)
+        XCTAssertEqual(curve.baseSpeed(initial: 180, at: .nan), 180)
+    }
+
+    func testLegacyV2KeepsOldValuesAndFillsMissingDistanceSettings() throws {
+        let suite = "distance-speed-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var values = ["playerSpeed": 205, "computerSpeed": 155, "singleWorldSpeed": 195,
+                      "multiplayerWorldSpeed": 180, "computerStrength": 4, "boostIncrement": 25]
+        let oldRules = GameParameters(playerSpeed: 205, computerSpeed: 155, singleWorldSpeed: 195,
+                                      multiplayerWorldSpeed: 180, computerStrength: 4, boostIncrement: 25)
+        defaults.set(try JSONSerialization.data(withJSONObject: values), forKey: GameParameters.storageKey)
+        XCTAssertEqual(GameParameters.load(from: defaults), oldRules)
+
+        values["accelerationStart"] = 8000
+        values["accelerationInterval"] = 0
+        values["accelerationIncrement"] = Int.max
+        defaults.set(try JSONSerialization.data(withJSONObject: values), forKey: GameParameters.storageKey)
+        var expected = oldRules
+        expected.accelerationStart = 8000
+        expected.accelerationInterval = GameParameters.accelerationIntervalRange.lowerBound
+        expected.accelerationIncrement = GameParameters.accelerationIncrementRange.upperBound
+        XCTAssertEqual(GameParameters.load(from: defaults), expected)
+        XCTAssertEqual(expected.distanceSpeed.baseSpeed(initial: 205, at: 8000), 205)
+        XCTAssertEqual(expected.distanceSpeed.baseSpeed(initial: 205, at: 8001), 325)
+        expected.baseSpeedLimit = 365
+        expected.save(to: defaults)
+        XCTAssertEqual(GameParameters.load(from: defaults), expected)
+        XCTAssertEqual(expected.multiplayerValidation.distanceSpeed, expected.distanceSpeed)
+    }
+
+    func testSoloAndRaceUseStartOfTickProgressForWorldHumanAndComputer() throws {
+        let map = track()
+        let rules = GameParameters(computerSpeed: 120, singleWorldSpeed: 180, multiplayerWorldSpeed: 192,
+                                   accelerationStart: 1, accelerationInterval: 2, accelerationIncrement: 120)
+        var solo = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width, parameters: rules)
+        let participants = LocalRaceParticipant.configured(from: [.human, .computer])
+        var race = try LocalRace(level: map, starts: starts, participants: participants, parameters: rules)
+        race.setViewportWidth(width)
+        race.press(player: 0)
+        race.advance(3)
+        let dt = RunSimulation.tick
+        for step in 0..<4 {
+            let accelerated = step >= 2
+            let soloBefore = solo.position.x
+            let soloProgress = solo.worldProgress
+            let raceBefore = race.players.map(\.position.x)
+            let raceProgress = race.worldProgress
+            solo.step(dt)
+            race.advance(dt)
+            let humanSpeed: CGFloat = step == 3 ? 340 : (accelerated ? 300 : 180)
+            let computerSpeed: CGFloat = step == 3 ? 340 : (accelerated ? 240 : 120)
+            let worldSpeed: CGFloat = step == 3 ? 340 : (accelerated ? 312 : 192)
+            XCTAssertEqual(solo.position.x - soloBefore, humanSpeed * dt, accuracy: 1e-8)
+            XCTAssertEqual(solo.worldProgress - soloProgress, humanSpeed * dt, accuracy: 1e-8)
+            XCTAssertEqual(race.players[0].position.x - raceBefore[0], humanSpeed * dt, accuracy: 1e-8)
+            XCTAssertEqual(race.players[1].position.x - raceBefore[1], computerSpeed * dt, accuracy: 1e-8)
+            XCTAssertEqual(race.worldProgress - raceProgress, worldSpeed * dt, accuracy: 1e-8)
+            XCTAssertEqual(race.players.map(\.worldProgress), [race.worldProgress, race.worldProgress])
+        }
+    }
+
+    func testBoostCanExceedBaseCapAndStillDecaysAndResets() throws {
+        let map = track(boostAtStart: true)
+        let rules = GameParameters(boostIncrement: 120, accelerationStart: 0, accelerationInterval: 1,
+                                   accelerationIncrement: 120)
+        var run = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width, parameters: rules)
+        var practice = try RunSimulation(level: map, isPractice: true, start: starts[0],
+                                         initialViewportWidth: width, parameters: rules)
+        XCTAssertEqual(run.speed, 300)
+        for _ in 0..<3 {
+            run.step(RunSimulation.tick)
+            practice.step(RunSimulation.tick)
+        }
+        XCTAssertEqual(run.speed, 460)
+        XCTAssertEqual(practice.speed, 300)
+        for _ in 0..<40 where run.forwardState.onSpeedSurface { run.step(RunSimulation.tick) }
+        XCTAssertFalse(run.forwardState.onSpeedSurface)
+        XCTAssertEqual(run.speed, 460)
+        run.step(RunSimulation.tick)
+        let expected = CGFloat(340 + 120 * pow(0.5, RunSimulation.tick / RunSimulation.speedHalfLife))
+        XCTAssertEqual(run.speed, expected, accuracy: 1e-8)
+        XCTAssertTrue(run.restart())
+        XCTAssertEqual(run.worldProgress, 0)
+        XCTAssertEqual(run.speed, 300)
+    }
+
+    func testCappedAndBoostedRunnerStillCollidesAcrossBucketBoundary() throws {
+        var map = track(boostAtStart: true)
+        let wallLeft: CGFloat = 191.7
+        map.objects.append(EditorObject(kind: .hazard, position: CGPoint(x: wallLeft + 10, y: 330), size: 20))
+        let start = StartConfiguration(position: CGPoint(x: 173.99, y: 346), gravity: 1)
+        let rules = GameParameters(boostIncrement: 120, accelerationStart: 0, accelerationInterval: 1,
+                                   accelerationIncrement: 120)
+        var run = try RunSimulation(level: map, start: start, initialViewportWidth: 300, parameters: rules)
+        XCTAssertEqual(run.speed, 460)
+        run.step(RunSimulation.tick)
+        XCTAssertTrue(run.isBlocked)
+        XCTAssertEqual(run.playerBounds.maxX, wallLeft, accuracy: 1e-8)
+    }
+
+    @MainActor
+    func testEveryDistanceSettingChangesMetadataCacheKey() {
+        let map = track()
+        func key(_ rules: GameParameters) -> MapMetadataCache.Key {
+            .init(id: map.id, revision: map.updatedAt, ratio: 1, bundled: false, parameters: rules)
+        }
+        let rules = GameParameters()
+        let fields: [WritableKeyPath<GameParameters, Int>] =
+            [\.accelerationStart, \.accelerationInterval, \.accelerationIncrement, \.baseSpeedLimit]
+        let variants = fields.map { field in
+            var changed = rules
+            changed[keyPath: field] += 1
+            return key(changed)
+        }
+        XCTAssertEqual(Set([key(rules)] + variants).count, 5)
+    }
+
+    func testFatalGapProofAccountsForHigherPossibleSpeed() throws {
+        var map = track()
+        map.objects.removeAll { $0.kind.isSolid && (540...780).contains($0.position.x) }
+        let normal = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width)
+        let rules = GameParameters(accelerationStart: 0, accelerationInterval: 1, accelerationIncrement: 120)
+        let accelerated = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width, parameters: rules)
+        XCTAssertEqual(PlayabilityAnalyzer.provesFatalEmptyGap(level: map, initial: normal, shouldStop: { false }), true)
+        XCTAssertEqual(PlayabilityAnalyzer.provesFatalEmptyGap(level: map, initial: accelerated, shouldStop: { false }), false)
+    }
+
+    func testGeneratorExitRequiresLongerRailAtHigherSpeed() {
+        let island = EditorObject(kind: .platform, position: CGPoint(x: 900, y: 100))
+        let exit = EditorObject(kind: .platform, position: CGPoint(x: 990, y: 20), size: 20)
+        let map = LevelDocument(name: "浮台出口", objects: [island, exit], mapSize: .xs, canvasHeight: 400)
+        let landing = MapRecipe.OuterLanding(span: island.bounds, upper: true)
+        let rules = GameParameters(accelerationStart: 0, accelerationInterval: 1, accelerationIncrement: 120)
+        XCTAssertTrue(MapRecipe.validatesOuterLandings([landing], in: map))
+        XCTAssertFalse(MapRecipe.validatesOuterLandings([landing], in: map, parameters: rules))
+    }
+
+    func testLegacyCheckpointReplaysWithNewCurveAndRespawnsAtItsTier() throws {
+        var map = track(columns: 43, finishX: 4950, size: .small)
+        let support = try XCTUnwrap(map.objects.first { $0.position == CGPoint(x: 4500, y: 380) })
+        let marker = EditorObject(kind: .checkpoint, position: CGPoint(x: 4500, y: 200), spansMapHeight: true,
+                                  respawnAnchor: CheckpointAnchor(supportID: support.id, x: 4500, gravity: 1))
+        let stale = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width)
+        var oldRunway = try XCTUnwrap(stale.checkpointRunway(for: marker, isCancelled: { false }))
+        let oldWitness = try straightWitness(&oldRunway)
+        map.objects.append(marker)
+        let terrain = map.objects.checkpointTerrainStamp(height: map.canvasHeight)
+        var proof = stale.checkpointProof(terrain: terrain, witness: oldWitness)
+        proof.context?.physicsVersion = 1
+        proof.context?.distanceSpeed = nil
+        map.objects[map.objects.count - 1].respawnAnchor?.proof = proof
+        map = try JSONDecoder().decode(LevelDocument.self, from: JSONEncoder().encode(map))
+        XCTAssertNil(map.objects.last?.respawnAnchor?.proof?.context?.distanceSpeed)
+        let legacyRun = try RunSimulation(level: map, start: starts[0], initialViewportWidth: width)
+        let legacyValidation = try XCTUnwrap(legacyRun.validateCheckpoints(isCancelled: { false }))
+
+        let rules = GameParameters(singleWorldSpeed: 180, accelerationStart: 0, accelerationInterval: 1,
+                                   accelerationIncrement: 120)
+        var entry = try RunSimulation(level: map, initialViewportWidth: width, parameters: rules)
+            .withoutCheckpointCapture()
+        let entryWitness = try straightWitness(&entry)
+        let prepared = try MapRecipe.preparingCheckpoints(in: map, viewportWidth: width, parameters: rules,
+                                                        witnesses: [entryWitness])
+        let updated = try XCTUnwrap(prepared.objects.first { $0.id == marker.id }?.respawnAnchor?.proof)
+        XCTAssertEqual(updated.context?.distanceSpeed, rules.distanceSpeed)
+        XCTAssertLessThan(updated.witness.finishTick, oldWitness.finishTick)
+
+        var run = try RunSimulation(level: prepared, start: starts[0], initialViewportWidth: width, parameters: rules)
+        run.applyCheckpointValidation(legacyValidation)
+        XCTAssertTrue(run.needsCheckpointValidation)
+        let validation = try XCTUnwrap(run.validateCheckpoints(isCancelled: { false }))
+        run.applyCheckpointValidation(validation)
+        _ = try straightWitness(&run)
+        XCTAssertTrue(run.restart())
+        XCTAssertEqual(run.position, CGPoint(x: 4500, y: 346))
+        XCTAssertEqual(run.worldProgress, 4300)
+        XCTAssertEqual(run.speed, 340)
+    }
+
+    private func straightWitness(_ run: inout RunSimulation) throws -> RunWitness {
+        for tick in 1...4000 {
+            run.step(RunSimulation.tick)
+            if run.status == .won { return RunWitness(flipTicks: [], finishTick: tick) }
+            if run.status == .dead { break }
+        }
+        throw LevelError.invalid("直線測試路徑未能抵達終點")
+    }
+}
+
 final class GravityRunforgeTests: XCTestCase {
     private struct MapRNG: RandomNumberGenerator {
         var state: UInt64
@@ -835,7 +1060,7 @@ final class GravityRunforgeTests: XCTestCase {
                         }
                     }
                     var run = try start(on: support, x: x, upper: top, in: level)
-                    if let launch, (run.speed > RunSimulation.baseSpeed) != (launch == .speed) { continue }
+                    if let launch, (run.forwardState.bonusSpeed > 0) != (launch == .speed) { continue }
                     let outside = top ? run.playerBounds.maxY < mouth : run.playerBounds.minY > mouth
                     XCTAssertTrue(outside)
                     run.flip()
@@ -843,8 +1068,8 @@ final class GravityRunforgeTests: XCTestCase {
                         $0.position.x > slot.upperBound || $0.grounded
                     }
                     guard slot.contains(run.position.x), attached(run, to: shelf, upper: !top) else { continue }
-                    if launch == .speed { XCTAssertGreaterThan(run.speed, RunSimulation.baseSpeed) }
-                    if launch == .platform { XCTAssertEqual(run.speed, RunSimulation.baseSpeed) }
+                    if launch == .speed { XCTAssertGreaterThan(run.forwardState.bonusSpeed, 0) }
+                    if launch == .platform { XCTAssertEqual(run.forwardState.bonusSpeed, 0) }
                     var wait = run
                     step(&wait) { $0.isBlocked }
                     XCTAssertTrue(wait.isBlocked && attached(wait, to: shelf, upper: !top))
@@ -951,7 +1176,7 @@ final class GravityRunforgeTests: XCTestCase {
                     step(&idle) { $0.isBlocked }
                     XCTAssertTrue(idle.isBlocked && attached(idle, to: track.bounds, upper: upper))
                     XCTAssertEqual(idle.playerBounds.maxX, bounds.minX, accuracy: 0.000001)
-                    XCTAssertEqual(approach.speed > RunSimulation.baseSpeed, track.kind == .speed)
+                    XCTAssertEqual(approach.forwardState.bonusSpeed > 0, track.kind == .speed)
                     var escape = approach
                     escape.flip()
                     step(&escape) { $0.isBlocked || exits($0, beyond: track.bounds.maxX, upper: !upper) }
@@ -1530,9 +1755,9 @@ final class GravityRunforgeTests: XCTestCase {
             // 由成圖的外軌缺欄找浮台，包括危險物遮罩重鋪的支撐面。
             for (entry, exit) in zip(rail, rail.dropFirst()) where exit.minX - entry.maxX > 1.875001 {
                 let left = entry.maxX, right = exit.minX
-                // 前軌可伸進浮台投影；從實體支撐的同高接縫辨認靠近回軌的完整浮台。
+                // 外軌分組縫會累積位移，前軌可能蓋住一整格危險物。以回軌側回推完整 120 點支撐。
                 let rows = Dictionary(grouping: bearings.filter {
-                    $0.maxX > left - 1.875001 && $0.minX < right &&
+                    $0.maxX > right - 120 - 1.875001 && $0.minX < right &&
                         depth($0) < height / 2 && depth($0) - depth(exit) > 28
                 }, by: depth)
                 let spans = rows.values.flatMap { row -> [CGRect] in
@@ -2626,12 +2851,12 @@ final class GravityRunforgeTests: XCTestCase {
         var player = try RunSimulation(level: level, raceStart: start)
         let opponent = CGRect(x: 0, y: 124, width: 160, height: 28)
         for _ in 0..<40 {
-            player.advanceRaceTick(worldProgress: 0, opponents: [opponent])
+            player.advanceRaceTick(from: 0, to: 0, opponents: [opponent])
         }
         XCTAssertTrue(player.grounded)
         XCTAssertEqual(player.playerBounds.maxY, opponent.minY, accuracy: 0.000001)
         player.flip()
-        player.advanceRaceTick(worldProgress: 0, opponents: [opponent])
+        player.advanceRaceTick(from: 0, to: 0, opponents: [opponent])
         XCTAssertLessThan(player.playerBounds.maxY, opponent.minY)
     }
 

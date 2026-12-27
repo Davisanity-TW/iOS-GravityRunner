@@ -601,14 +601,20 @@ struct PlayabilityAnalyzer {
         let height = level.dimensions.height
         let gravity = RunSimulation.gravityAcceleration
         let dt = CGFloat(RunSimulation.tick)
-        let speed = RunSimulation.maximumSpeed
         let startRight = initial.position.x + radius
         guard radius.isFinite, radius > 0, height.isFinite, height > 2 * radius,
-              gravity.isFinite, gravity > 0, dt.isFinite, dt > 0,
-              speed.isFinite, speed > 0, startRight.isFinite else { return false }
+               gravity.isFinite, gravity > 0, dt.isFinite, dt > 0,
+               startRight.isFinite else { return false }
         let airTicks = ceil(sqrt(2 * (height - 2 * radius) / gravity) / dt)
-        let safeWidth = 2 * radius + (airTicks + 3) * speed * dt
-        guard airTicks.isFinite, safeWidth.isFinite else { return false }
+        guard airTicks.isFinite else { return false }
+
+        func isFatalGap(from left: CGFloat, to right: CGFloat) -> Bool {
+            guard right > left else { return false }
+            // 未過缺口前，攝影機超過角色右緣即淘汰；用缺口末端估算途中可能達到的基速。
+            let speed = initial.maximumMovementSpeed(through: right + 2 * radius)
+            let safeWidth = 2 * radius + (airTicks + 3) * speed * dt
+            return safeWidth.isFinite && right - left > safeWidth
+        }
 
         var finishLeft: CGFloat?
         var solids = [(left: CGFloat, right: CGFloat)]()
@@ -639,13 +645,13 @@ struct PlayabilityAnalyzer {
         for solid in solids {
             if shouldStop() { return nil }
             let gapEnd = min(solid.left, finishLeft)
-            if gapEnd - right > safeWidth { return true }
+            if isFatalGap(from: right, to: gapEnd) { return true }
             if solid.left >= finishLeft { break }
             right = max(right, solid.right)
             if right >= finishLeft { break }
         }
         if shouldStop() { return nil }
-        return finishLeft - right > safeWidth
+        return isFatalGap(from: right, to: finishLeft)
     }
 }
 

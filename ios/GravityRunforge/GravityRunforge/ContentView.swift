@@ -322,6 +322,10 @@ private struct GameParametersView: View {
         case multiplayerWorld = "多人地圖基本速度"
         case strength = "電腦強度"
         case boost = "加速方塊增速"
+        case accelerationStart = "基速起算距離"
+        case accelerationInterval = "基速增加間距"
+        case accelerationIncrement = "每段基速增量"
+        case baseSpeedLimit = "基速上限"
 
         var id: Self { self }
 
@@ -333,6 +337,10 @@ private struct GameParametersView: View {
             case .multiplayerWorld: \.multiplayerWorldSpeed
             case .strength: \.computerStrength
             case .boost: \.boostIncrement
+            case .accelerationStart: \.accelerationStart
+            case .accelerationInterval: \.accelerationInterval
+            case .accelerationIncrement: \.accelerationIncrement
+            case .baseSpeedLimit: \.baseSpeedLimit
             }
         }
 
@@ -340,11 +348,21 @@ private struct GameParametersView: View {
             switch self {
             case .strength: GameParameters.strengthRange
             case .boost: GameParameters.boostRange
+            case .accelerationStart: GameParameters.accelerationStartRange
+            case .accelerationInterval: GameParameters.accelerationIntervalRange
+            case .accelerationIncrement: GameParameters.accelerationIncrementRange
+            case .baseSpeedLimit: GameParameters.baseSpeedLimitRange
             default: GameParameters.speedRange
             }
         }
 
-        var unit: String { self == .strength ? "級" : "點/秒" }
+        var unit: String {
+            switch self {
+            case .strength: "級"
+            case .accelerationStart, .accelerationInterval: "點"
+            default: "點/秒"
+            }
+        }
     }
 
     @Environment(\.dismiss) private var dismiss

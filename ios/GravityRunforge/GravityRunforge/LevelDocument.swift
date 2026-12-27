@@ -92,9 +92,10 @@ struct CheckpointProof: Codable, Equatable, Sendable {
         let playerSpeed: CGFloat
         let worldSpeed: CGFloat
         let boostIncrement: CGFloat
-        // 舊存檔缺少這兩欄，解碼為 nil，不能直接沿用其見證。
+        // 舊存檔缺少的欄位解碼為 nil，須重播見證。
         var physicsVersion: Int? = nil
         var worldFollowSpeedOffset: CGFloat? = nil
+        var distanceSpeed: GameParameters.DistanceSpeed? = nil
     }
 
     var terrain: UInt64

@@ -7,6 +7,10 @@ struct GameParameters: Codable, Hashable, Sendable {
     static let speedRange = 120...300
     static let boostRange = 0...120
     static let strengthRange = 1...5
+    static let accelerationStartRange = 0...100_000
+    static let accelerationIntervalRange = 1...100_000
+    static let accelerationIncrementRange = 0...120
+    static let baseSpeedLimitRange = 120...600
 
     var playerSpeed = 180
     var computerSpeed = 180
@@ -14,6 +18,35 @@ struct GameParameters: Codable, Hashable, Sendable {
     var multiplayerWorldSpeed = 170
     var computerStrength = 3
     var boostIncrement = 60
+    var accelerationStart = 6000
+    var accelerationInterval = 4000
+    var accelerationIncrement = 20
+    var baseSpeedLimit = 340
+
+    struct DistanceSpeed: Codable, Equatable, Sendable {
+        let start: Int
+        let interval: Int
+        let increment: Int
+        let limit: Int
+
+        func baseSpeed(initial: CGFloat, at progress: CGFloat) -> CGFloat {
+            let cap = CGFloat(limit)
+            guard progress.isFinite, progress >= CGFloat(start + interval),
+                  increment > 0, initial < cap else { return min(cap, initial) }
+            // 門檻都是整數；先取整避免略低於門檻時被浮點減法或除法進位。
+            let steps = max(0, floor((floor(progress) - CGFloat(start)) / CGFloat(interval)))
+            let gain = CGFloat(increment)
+            let stepsToCap = ceil((cap - initial) / gain)
+            return min(cap, initial + min(steps, stepsToCap) * gain)
+        }
+    }
+
+    var distanceSpeed: DistanceSpeed {
+        DistanceSpeed(start: Self.clamp(accelerationStart, to: Self.accelerationStartRange),
+                      interval: Self.clamp(accelerationInterval, to: Self.accelerationIntervalRange),
+                      increment: Self.clamp(accelerationIncrement, to: Self.accelerationIncrementRange),
+                      limit: Self.clamp(baseSpeedLimit, to: Self.baseSpeedLimitRange))
+    }
 
     static func load(from defaults: UserDefaults = .standard) -> Self {
         let currentData = defaults.data(forKey: storageKey)
@@ -29,6 +62,11 @@ struct GameParameters: Codable, Hashable, Sendable {
         value.multiplayerWorldSpeed = Self.clamp(value.multiplayerWorldSpeed, to: speedRange)
         value.computerStrength = Self.clamp(value.computerStrength, to: strengthRange)
         value.boostIncrement = Self.clamp(value.boostIncrement, to: boostRange)
+        let distanceSpeed = value.distanceSpeed
+        value.accelerationStart = distanceSpeed.start
+        value.accelerationInterval = distanceSpeed.interval
+        value.accelerationIncrement = distanceSpeed.increment
+        value.baseSpeedLimit = distanceSpeed.limit
         if currentData == nil { value.save(to: defaults) }
         return value
     }
@@ -43,6 +81,7 @@ struct GameParameters: Codable, Hashable, Sendable {
 
     static func stepped(_ value: Int, increasing: Bool, in range: ClosedRange<Int>) -> Int {
         // 強度只有五級，逐級調整。其餘參數即使已對齊，也要移到下一格。
+        let value = clamp(value, to: range)
         let step = range == strengthRange ? 1 : 5
         let target = increasing ? (value / step + 1) * step : ((value - 1) / step) * step
         return clamp(target, to: range)
@@ -54,8 +93,26 @@ struct GameParameters: Codable, Hashable, Sendable {
         return rules
     }
 
-    var computerDecisionInterval: Int { 24 - computerStrength * 4 }
-    var computerLookaheadTicks: Int { 36 + computerStrength * 32 }
+    var computerDecisionInterval: Int { 24 - Self.clamp(computerStrength, to: Self.strengthRange) * 4 }
+    var computerLookaheadTicks: Int { 36 + Self.clamp(computerStrength, to: Self.strengthRange) * 32 }
+}
+
+extension GameParameters {
+    // 保留既有欄位與 v1/v2 遷移規則，四個新欄位可各自缺省。
+    init(from decoder: Decoder) throws {
+        self.init()
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        playerSpeed = try values.decode(Int.self, forKey: .playerSpeed)
+        computerSpeed = try values.decode(Int.self, forKey: .computerSpeed)
+        singleWorldSpeed = try values.decode(Int.self, forKey: .singleWorldSpeed)
+        multiplayerWorldSpeed = try values.decode(Int.self, forKey: .multiplayerWorldSpeed)
+        computerStrength = try values.decode(Int.self, forKey: .computerStrength)
+        boostIncrement = try values.decode(Int.self, forKey: .boostIncrement)
+        accelerationStart = try values.decodeIfPresent(Int.self, forKey: .accelerationStart) ?? accelerationStart
+        accelerationInterval = try values.decodeIfPresent(Int.self, forKey: .accelerationInterval) ?? accelerationInterval
+        accelerationIncrement = try values.decodeIfPresent(Int.self, forKey: .accelerationIncrement) ?? accelerationIncrement
+        baseSpeedLimit = try values.decodeIfPresent(Int.self, forKey: .baseSpeedLimit) ?? baseSpeedLimit
+    }
 }
 
 struct RunWitness: Codable, Equatable, Sendable {
@@ -72,6 +129,7 @@ struct RunSimulation: Sendable {
     static let worldFollowSpeedOffset: CGFloat = 40
     static let rightEdgeFraction: CGFloat = 2.0 / 3.0
     static let boostIncrement = CGFloat(GameParameters().boostIncrement)
+    // 300 是舊總速上限，現用來保留原有的方塊加速空間。
     static let maximumSpeed: CGFloat = 300
     static let gravityAcceleration: CGFloat = 1000
     static let speedHalfLife: CGFloat = 0.5
@@ -85,8 +143,9 @@ struct RunSimulation: Sendable {
 
     let level: LevelDocument
     private let isPractice: Bool
-    private let movementBaseSpeed: CGFloat
-    private let minimumWorldSpeed: CGFloat
+    private let distanceSpeed: GameParameters.DistanceSpeed
+    private let initialMovementSpeed: CGFloat
+    private let initialWorldSpeed: CGFloat
     private let boostPerContact: CGFloat
     private struct Solid: Sendable {
         let bounds: CGRect
@@ -146,10 +205,29 @@ struct RunSimulation: Sendable {
                      isBlocked: isBlocked, onSpeedSurface: onSpeedSurface)
     }
 
-    var speed: CGFloat { movementBaseSpeed + bonusSpeed }
-    var minimumProgressSpeed: CGFloat { isPractice ? movementBaseSpeed : minimumWorldSpeed }
-    var isAtRightEdge: Bool {
-        !isBlocked && position.x + Self.radius >= visibleLeft + viewportWidth * Self.rightEdgeFraction - 0.001
+    private func movementBaseSpeed(at progress: CGFloat) -> CGFloat {
+        isPractice ? initialMovementSpeed : distanceSpeed.baseSpeed(initial: initialMovementSpeed, at: progress)
+    }
+
+    private func minimumWorldSpeed(at progress: CGFloat) -> CGFloat {
+        distanceSpeed.baseSpeed(initial: initialWorldSpeed, at: progress)
+    }
+
+    var speed: CGFloat { movementBaseSpeed(at: worldProgress) + bonusSpeed }
+    var minimumMovementSpeed: CGFloat { movementBaseSpeed(at: 0) }
+    var minimumProgressSpeed: CGFloat { isPractice ? minimumMovementSpeed : minimumWorldSpeed(at: 0) }
+    private var boostCapacity: CGFloat { Self.boostCapacity(initial: initialMovementSpeed) }
+
+    static func boostCapacity(initial: CGFloat) -> CGFloat { maximumSpeed - initial }
+
+    func maximumMovementSpeed(through progress: CGFloat) -> CGFloat {
+        movementBaseSpeed(at: progress) + boostCapacity
+    }
+
+    var isAtRightEdge: Bool { isAtRightEdge(at: worldProgress) }
+
+    func isAtRightEdge(at progress: CGFloat) -> Bool {
+        !isBlocked && position.x + Self.radius >= progress + viewportWidth * Self.rightEdgeFraction - 0.001
     }
 
     static func worldScrollSpeed(fastestPlayerSpeed: CGFloat, rightEdgeReached: Bool,
@@ -159,13 +237,14 @@ struct RunSimulation: Sendable {
 
     var effectiveWorldSpeed: CGFloat {
         isPractice ? 0 : Self.worldScrollSpeed(fastestPlayerSpeed: speed, rightEdgeReached: isAtRightEdge,
-                                                  minimumSpeed: minimumWorldSpeed)
+                                              minimumSpeed: minimumWorldSpeed(at: worldProgress))
     }
 
-    func travelSpeed(over dt: CGFloat) -> CGFloat {
-        guard !onSpeedSurface else { return speed }
+    func travelSpeed(over dt: CGFloat, at progress: CGFloat) -> CGFloat {
+        let base = movementBaseSpeed(at: progress)
+        guard !onSpeedSurface else { return base + bonusSpeed }
         let rate = log(2) / Self.speedHalfLife
-        return movementBaseSpeed + bonusSpeed * -expm1(-rate * dt) / (rate * dt)
+        return base + bonusSpeed * -expm1(-rate * dt) / (rate * dt)
     }
     var cameraCenterX: CGFloat {
         // 不在關卡右緣停住攝影機，避免末段被卡的玩家永遠不會離開畫面。
@@ -181,10 +260,16 @@ struct RunSimulation: Sendable {
         let start = try raceStart ?? singleStart ?? level.validatedStartConfiguration(x: startX, isCancelled: isCancelled)
         self.level = level
         self.isPractice = isPractice
-        movementBaseSpeed = CGFloat(isComputer ? parameters.computerSpeed : parameters.playerSpeed)
-        minimumWorldSpeed = CGFloat(parameters.singleWorldSpeed)
-        boostPerContact = CGFloat(parameters.boostIncrement)
-        solidBuckets = try Self.indexSolids(level, isCancelled: isCancelled)
+        let curve = parameters.distanceSpeed
+        let movement = CGFloat(GameParameters.clamp(isComputer ? parameters.computerSpeed : parameters.playerSpeed,
+                                                    to: GameParameters.speedRange))
+        distanceSpeed = curve
+        initialMovementSpeed = movement
+        initialWorldSpeed = CGFloat(GameParameters.clamp(parameters.singleWorldSpeed, to: GameParameters.speedRange))
+        boostPerContact = CGFloat(GameParameters.clamp(parameters.boostIncrement, to: GameParameters.boostRange))
+        let fastestBase = isPractice ? movement : curve.baseSpeed(initial: movement, at: level.dimensions.width)
+        let maximumTravelSpeed = fastestBase + Self.boostCapacity(initial: movement)
+        solidBuckets = try Self.indexSolids(level, maximumTravelSpeed: maximumTravelSpeed, isCancelled: isCancelled)
         let activeMarkers = level.objects.filter { raceStart == nil ? $0.kind.isMarker : $0.kind == .finish }
         markers = activeMarkers
         checkpointTerrain = !isPractice && activeMarkers.contains { $0.respawnAnchor?.proof != nil }
@@ -225,11 +310,12 @@ struct RunSimulation: Sendable {
         }
     }
 
-    private static func indexSolids(_ level: LevelDocument, isCancelled: () -> Bool) throws -> [[Solid]] {
+    private static func indexSolids(_ level: LevelDocument, maximumTravelSpeed: CGFloat,
+                                    isCancelled: () -> Bool) throws -> [[Solid]] {
         let mapWidth = level.dimensions.width
         var buckets = Array(repeating: [Solid](), count: Int(mapWidth / solidBucketWidth) + 1)
         // 依步首左緣查表，包含整個角色寬度、一步最大位移及邊界誤差。
-        let reach = radius * 2 + maximumSpeed * tick + 1
+        let reach = radius * 2 + maximumTravelSpeed * tick + 1
         for object in level.objects where object.kind.isSolid {
             if isCancelled() { throw CancellationError() }
             let bounds = object.bounds
@@ -344,6 +430,7 @@ struct RunSimulation: Sendable {
     private mutating func reset(to respawn: RespawnState) {
         finishFraction = nil
         position = respawn.position
+        // 回到重生點的地圖進度，下一步依該處重算基速，不沿用死亡前段位。
         hasAdvanced = false
         setViewportWidth(viewportWidth)
         gravity = respawn.gravity
@@ -367,12 +454,12 @@ struct RunSimulation: Sendable {
     }
 
     // 修改會影響存點重播的物理時，須遞增此版本。
-    private static let checkpointPhysicsVersion = 1
+    private static let checkpointPhysicsVersion = 2
 
     private var checkpointContext: CheckpointProof.Context {
-        .init(viewportWidth: viewportWidth, playerSpeed: movementBaseSpeed, worldSpeed: minimumWorldSpeed,
+        .init(viewportWidth: viewportWidth, playerSpeed: initialMovementSpeed, worldSpeed: initialWorldSpeed,
               boostIncrement: boostPerContact, physicsVersion: Self.checkpointPhysicsVersion,
-              worldFollowSpeedOffset: Self.worldFollowSpeedOffset)
+              worldFollowSpeedOffset: Self.worldFollowSpeedOffset, distanceSpeed: distanceSpeed)
     }
 
     func checkpointProof(terrain: UInt64, witness: RunWitness) -> CheckpointProof {
@@ -503,7 +590,7 @@ struct RunSimulation: Sendable {
     private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false,
                                              rankBonus: CGFloat = 0) {
         if (supported || touchedDuringStep) && !onSpeedSurface {
-            bonusSpeed = min(Self.maximumSpeed - movementBaseSpeed, bonusSpeed + boostPerContact + rankBonus)
+            bonusSpeed = min(boostCapacity, bonusSpeed + boostPerContact + rankBonus)
         }
         onSpeedSurface = supported
     }
@@ -534,10 +621,11 @@ struct RunSimulation: Sendable {
         ))
     }
 
-    mutating func advanceRaceTick(worldProgress: CGFloat, opponents: [CGRect], rankBonus: CGFloat = 0) {
+    mutating func advanceRaceTick(from startProgress: CGFloat, to endProgress: CGFloat,
+                                  opponents: [CGRect], rankBonus: CGFloat = 0) {
         guard status == .running else { return }
-        self.worldProgress = worldProgress
-        advance(CGFloat(Self.tick), opponents: opponents, rankBonus: rankBonus)
+        worldProgress = endProgress
+        advance(CGFloat(Self.tick), from: startProgress, opponents: opponents, rankBonus: rankBonus)
     }
 
     private func supportRightEdge(from old: CGRect, distance: CGFloat, solids: [Solid],
@@ -551,10 +639,12 @@ struct RunSimulation: Sendable {
             .map(\.maxX).max() ?? edge
     }
 
-    private mutating func advance(_ dt: CGFloat, opponents: [CGRect]? = nil, rankBonus: CGFloat = 0) {
+    private mutating func advance(_ dt: CGFloat, from startProgress: CGFloat? = nil,
+                                  opponents: [CGRect]? = nil, rankBonus: CGFloat = 0) {
         hasAdvanced = true
         let old = playerBounds
-        let stepSpeed = travelSpeed(over: dt)
+        let progress = startProgress ?? worldProgress
+        let stepSpeed = travelSpeed(over: dt, at: progress)
         let desiredDistance = stepSpeed * dt
         if !onSpeedSurface { bonusSpeed *= exp(-log(2) / Self.speedHalfLife * dt) }
         // 世界與玩家共用同一步的平均速度，避免貼住右界時因衰減而抖動。
@@ -564,8 +654,8 @@ struct RunSimulation: Sendable {
         } else {
             if opponents == nil {
                 worldProgress += Self.worldScrollSpeed(fastestPlayerSpeed: stepSpeed,
-                                                       rightEdgeReached: isAtRightEdge,
-                                                       minimumSpeed: minimumWorldSpeed) * dt
+                                                        rightEdgeReached: isAtRightEdge(at: progress),
+                                                        minimumSpeed: minimumWorldSpeed(at: progress)) * dt
             }
             let rightLimit = visibleLeft + viewportWidth * Self.rightEdgeFraction - Self.radius
             distance = min(desiredDistance, max(0, rightLimit - position.x))
