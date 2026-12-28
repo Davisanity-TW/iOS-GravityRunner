@@ -169,16 +169,29 @@ import CoreGraphics
 
         let capacityDirectory = dir.appendingPathComponent("capacity")
         let capacityStore = LocalMapStore(directory: capacityDirectory, defaults: defaults)
-        let maps = (0...10).map { index in
+        require(LocalMapStore.maxMapCount == 20, "本機容量必須為真實 20 張")
+        let maps = (0...20).map { index in
             LevelDocument(name: "地圖 \(index + 1)", objects: map.objects, mapSize: map.mapSize,
                           canvasHeight: map.canvasHeight, updatedAt: Date(timeIntervalSince1970: Double(index)))
         }
-        let fullLibrary = Array(maps.prefix(10))
+        // 模擬舊版十張存檔；擴容與重開不得改動既有資料。
+        let legacyLibrary = Array(maps.prefix(10))
+        try capacityStore.save(legacyLibrary)
+        let legacyData = try Data(contentsOf: capacityDirectory.appendingPathComponent("maps.json"))
+        let legacyReloaded = try LocalMapStore(directory: capacityDirectory, defaults: defaults).load()
+        require(legacyReloaded.count == 10 &&
+                Set(legacyReloaded.map(\.id)) == Set(legacyLibrary.map(\.id)), "保留舊十張地圖")
+        let fullLibrary = Array(maps.prefix(20))
         try capacityStore.save(fullLibrary)
         let primaryFile = capacityDirectory.appendingPathComponent("maps.json")
         let fullData = try Data(contentsOf: primaryFile)
-        rejects("第 11 張不得覆寫地圖庫") { try capacityStore.save(maps) }
+        require(try capacityStore.load().count == 20, "實際成功保存二十張")
+        require(try Data(contentsOf: capacityDirectory.appendingPathComponent("maps.backup-1.json")) == legacyData,
+                "擴容保留舊十張原始備份")
+        rejects("第 21 張不得覆寫地圖庫") { try capacityStore.save(maps) }
         require(try Data(contentsOf: primaryFile) == fullData, "超過上限時必須保留原存檔")
+        require(try Data(contentsOf: capacityDirectory.appendingPathComponent("maps.backup-1.json")) == legacyData,
+                "拒絕第二十一張不得輪替備份")
 
         var editedLibrary = fullLibrary
         editedLibrary[0].name = "更新後的地圖"
@@ -186,7 +199,8 @@ import CoreGraphics
         editedLibrary[0].updatedAt = Date(timeIntervalSince1970: 100)
         try capacityStore.save(editedLibrary)
         let reopenedLibrary = try LocalMapStore(directory: capacityDirectory, defaults: defaults).load()
-        require(Set(reopenedLibrary.map(\.id)) == Set(editedLibrary.map(\.id)), "更新既有地圖不可影響其餘九張")
+        require(reopenedLibrary.count == 20 &&
+                Set(reopenedLibrary.map(\.id)) == Set(editedLibrary.map(\.id)), "更新既有地圖不可影響其餘十九張")
         require(reopenedLibrary[0].name == editedLibrary[0].name &&
                 reopenedLibrary[0].updatedAt == editedLibrary[0].updatedAt &&
                 reopenedLibrary[0].objects == editedLibrary[0].objects, "重開後復原名稱、更新時間及實際編輯內容")

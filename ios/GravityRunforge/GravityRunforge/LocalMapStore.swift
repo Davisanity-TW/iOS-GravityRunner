@@ -3,7 +3,7 @@ import CoreFoundation
 
 final class LocalMapStore {
     private(set) var recoveryNotice: String?
-    static let maxMapCount = 10
+    static let maxMapCount = 20
     static let shared = LocalMapStore()
     private let directory: URL
     private let defaults: UserDefaults

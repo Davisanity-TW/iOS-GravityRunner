@@ -1349,7 +1349,7 @@ private struct EditorView: View {
             Button("儲存", action: saveNewMap)
             Button("取消", role: .cancel) { }
         } message: {
-            Text("最多可在本機保存 10 張地圖")
+            Text("最多可在本機保存 \(LocalMapStore.maxMapCount) 張地圖")
         }
         .alert("地圖數量已達上限", isPresented: $showLimitAlert) {
             Button("知道了", role: .cancel) { }
@@ -1849,7 +1849,7 @@ private struct MapLibraryView: View {
                     }
                 }
             }
-            .navigationTitle("我的地圖 (\(maps.count)/10)")
+            .navigationTitle("我的地圖 (\(maps.count)/\(LocalMapStore.maxMapCount))")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("新增", systemImage: "plus") {

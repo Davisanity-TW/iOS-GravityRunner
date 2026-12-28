@@ -2189,6 +2189,7 @@ final class GravityRunforgeTests: XCTestCase {
 
     @MainActor
     func testGenerationRechecksStorageLimitAndKeepsEdits() throws {
+        XCTAssertEqual(LocalMapStore.maxMapCount, 20)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = LocalMapStore(directory: directory)
@@ -2199,6 +2200,57 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(saved.count, LocalMapStore.maxMapCount)
         XCTAssertThrowsError(try MapGeneration.append(makeLevel(), to: store))
         XCTAssertEqual(Set(try store.load().map(\.id)), Set(maps.map(\.id) + [added.id]))
+    }
+
+    func testTwentyMapCapacityPreservesLegacyRejectsTwentyFirstAndReopensEdits() throws {
+        XCTAssertEqual(LocalMapStore.maxMapCount, 20)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "map-capacity-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let key = "gravity-runforge.saved-maps.v1"
+        let maps = (0..<21).map { _ in makeLevel() }
+        let legacyData = try JSONEncoder().encode(Array(maps.prefix(10)))
+        defaults.set(legacyData, forKey: key)
+        let store = LocalMapStore(directory: directory, defaults: defaults)
+        let migrated = try store.load()
+        XCTAssertEqual(migrated.count, 10)
+        XCTAssertEqual(Set(migrated.map(\.id)), Set(maps.prefix(10).map(\.id)))
+        XCTAssertEqual(defaults.data(forKey: key), legacyData)
+        let primary = directory.appendingPathComponent("maps.json")
+        let migratedData = try Data(contentsOf: primary)
+        let reopenedLegacy = try LocalMapStore(directory: directory, defaults: defaults).load()
+        XCTAssertEqual(reopenedLegacy.count, 10)
+        XCTAssertEqual(try Data(contentsOf: primary), migratedData)
+
+        var fullLibrary = Array(maps.prefix(20))
+        try store.save(fullLibrary)
+        XCTAssertEqual(try store.load().count, 20)
+        let files = ["maps.json", "maps.backup-1.json"]
+        let before = try files.map { try Data(contentsOf: directory.appendingPathComponent($0)) }
+        XCTAssertThrowsError(try store.save(maps))
+        XCTAssertEqual(try files.map { try Data(contentsOf: directory.appendingPathComponent($0)) }, before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("maps.backup-2.json").path))
+        XCTAssertEqual(Set(try store.load().map(\.id)), Set(fullLibrary.map(\.id)))
+
+        fullLibrary[0].name = "滿額仍可更新"
+        fullLibrary[0].objects[0].position.x += 40
+        fullLibrary[0].updatedAt = Date(timeIntervalSince1970: 100)
+        try store.save(fullLibrary)
+        let reopened = try LocalMapStore(directory: directory, defaults: defaults).load()
+        XCTAssertEqual(reopened.count, 20)
+        XCTAssertEqual(Set(reopened.map(\.id)), Set(fullLibrary.map(\.id)))
+        // 比對每張內容，確保未編輯的十九張也原樣保留。
+        for expected in fullLibrary {
+            let actual = try XCTUnwrap(reopened.first { $0.id == expected.id })
+            XCTAssertEqual(actual.name, expected.name)
+            XCTAssertEqual(actual.objects, expected.objects)
+            XCTAssertEqual(actual.updatedAt, expected.updatedAt)
+        }
+        XCTAssertEqual(defaults.data(forKey: key), legacyData)
     }
 
     func testLongGeneratedMapSeed49NormalFourPlayers() throws {
