@@ -248,7 +248,7 @@ final class GravityRunforgeTests: XCTestCase {
                     let b = objects[index].bounds
                     let dx = max(a.minX, b.minX) - min(a.maxX, b.maxX)
                     let dy = max(a.minY, b.minY) - min(a.maxY, b.maxY)
-                    guard max(dx, dy) <= 0.000001 else { return false }
+                    guard max(dx, dy) <= 0.000001, min(dx, dy) < -0.000001 else { return false }
                     queue.append(index)
                     return true
                 }
@@ -259,15 +259,18 @@ final class GravityRunforgeTests: XCTestCase {
         return components.sorted { $0[0] < $1[0] }
     }
 
-    func testClosedTrackComponentsAcrossMaterialsAndCorners() {
+    func testTrackComponentsJoinEdgesAcrossMaterialsButExcludeCorners() {
         let a = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 20))
         let b = EditorObject(kind: .speed, position: CGPoint(x: 180, y: 60))
         let c = EditorObject(kind: .platform, position: CGPoint(x: 180, y: 100))
         let d = EditorObject(kind: .speed, position: CGPoint(x: 300, y: 140))
         let hazard = EditorObject(kind: .hazard, position: CGPoint(x: 380, y: 140))
         let isolated = EditorObject(kind: .platform, position: CGPoint(x: 460, y: 140))
+        let edge = EditorObject(kind: .speed, position: CGPoint(x: 180, y: 59))
+        XCTAssertEqual(TrackConnectivity.components(in: [a, edge]), [[0, 1]])
+        XCTAssertEqual(TrackConnectivity.components(in: [c, d]), [[0], [1]])
         let objects = [a, b, c, d, hazard, isolated]
-        XCTAssertEqual(referenceTrackComponents(objects), [[0, 1, 2, 3], [5]])
+        XCTAssertEqual(referenceTrackComponents(objects), [[0], [1, 2], [3], [5]])
         XCTAssertEqual(TrackConnectivity.components(in: objects), referenceTrackComponents(objects))
         for (difficulty, maximum) in [(MapRecipe.Difficulty.easy, 10), (.normal, 8), (.hard, 6)] {
             XCTAssertFalse(difficulty.acceptsTrackComponents(in: objects))

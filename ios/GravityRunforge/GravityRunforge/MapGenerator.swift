@@ -191,8 +191,13 @@ enum TrackConnectivity {
         for index in bounds.indices.sorted(by: { bounds[$0].minX < bounds[$1].minX }) {
             let b = bounds[index]
             active.removeAll { bounds[$0].maxX < b.minX - tolerance }
-            for other in active where bounds[other].minY <= b.maxY + tolerance &&
-                b.minY <= bounds[other].maxY + tolerance {
+            for other in active {
+                let previous = bounds[other]
+                let overlapX = min(previous.maxX, b.maxX) - max(previous.minX, b.minX)
+                let overlapY = min(previous.maxY, b.maxY) - max(previous.minY, b.minY)
+                // 平台與加速塊需共享一段邊；兩軸都只碰到端點時不連通。
+                guard min(overlapX, overlapY) >= -tolerance,
+                      max(overlapX, overlapY) > tolerance else { continue }
                 let a = root(other), c = root(index)
                 parents[c] = a
             }
