@@ -1895,6 +1895,9 @@ final class GravityRunforgeTests: XCTestCase {
             let generated = try recipe.generateVerified(viewport: viewport, parameters: rules, using: &rng)
             let map = generated.map
             let x = LevelDocument.centeredStartX(viewportWidth: viewport.width)
+            let lowTolerance = LowToleranceScan(map: map, startX: x, parameters: rules).sections
+            XCTAssertTrue(LowTolerancePolicy(size: size, difficulty: difficulty).permits(lowTolerance, startX: x),
+                          "\(context): 成圖的低容錯落點 \(lowTolerance) 超出距離或配額")
             let cap = [MapRecipe.Difficulty.easy: 10, .normal: 8, .hard: 6][difficulty]!
             let groups = referenceTrackComponents(map.objects)
             let rows = interiorRows(in: map, groups: groups, runwayEnd: x + 200)
@@ -1971,6 +1974,230 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertTrue(signatures.contains { $0.last == .hazard && Set($0.dropLast()) == [.platform] }, "\(signatures)")
     }
 
+    func testLowToleranceShortLandingNeedsConnectedClearRunwayOnEitherSide() throws {
+        let height: CGFloat = 400
+        func track(_ left: CGFloat, _ top: CGFloat, kind: EditorObjectKind = .platform) -> EditorObject {
+            EditorObject(kind: kind, position: CGPoint(x: left + 30, y: top + 10), size: 20)
+        }
+        let step = [track(4260, 80), track(4320, 40), track(4380, 40, kind: .speed)]
+        func pit(at x: CGFloat) -> EditorObject {
+            EditorObject(kind: .hazard, position: CGPoint(x: x + 10, y: 90), size: 20)
+        }
+        for mirrored in [false, true] {
+            func map(_ tiles: [EditorObject]) -> LevelDocument {
+                LevelDocument(name: "短退階", objects: tiles.map {
+                    var tile = $0
+                    if mirrored { tile.position.y = height - tile.position.y }
+                    return tile
+                }, mapSize: .small, canvasHeight: height)
+            }
+            func sections(_ tiles: [EditorObject]) -> [Range<CGFloat>] {
+                LowToleranceScan(map: map(tiles), startX: 0).sections
+            }
+            let gravity: CGFloat = mirrored ? 1 : -1
+            let start = StartConfiguration(position: CGPoint(x: 4290, y: mirrored ? height - 114 : 114),
+                                           gravity: gravity)
+            var rules = GameParameters()
+            rules.playerSpeed = 300
+            var run = try RunSimulation(level: map(step), isPractice: true, start: start, parameters: rules)
+            let landedY = mirrored ? height - 74 : 74
+            for _ in 0..<120 where !(run.grounded && abs(run.position.y - landedY) < 0.000001) {
+                run.step(RunSimulation.tick)
+            }
+            XCTAssertEqual(run.status, .running)
+            XCTAssertTrue(run.grounded)
+            XCTAssertEqual(run.position.y, landedY, accuracy: 0.000001)
+            XCTAssertLessThan(4440 - run.position.x, 60, "確實落地，但剩餘跑面不足一格")
+            XCTAssertEqual(sections(step + [pit(at: 4440)]).first?.lowerBound, 4320)
+            XCTAssertEqual(sections(step), [4320..<4440], "落地後沒有一格淨長，末端沒有坑牆也須計數")
+            XCTAssertTrue(sections([track(4260, 366), track(4320, 326)]).isEmpty,
+                          "退階入口貼近邊界，角色無法站上去")
+            // 角色直徑 28，通道 32 仍能貼面穿過，27 則會被危險物堵住。
+            let extended = step + [track(4441.875, 40, kind: .speed)]
+            for (gap, passable) in [(CGFloat(32), true), (27, false)] {
+                var wall = pit(at: 4440)
+                wall.position.y = 70 + gap
+                let tiles = extended + [wall]
+                XCTAssertEqual(sections(tiles).isEmpty, passable)
+                let entry = StartConfiguration(position: CGPoint(x: 4410, y: landedY), gravity: gravity)
+                var passage = try RunSimulation(level: map(tiles), isPractice: true, start: entry, parameters: rules)
+                for _ in 0..<60 where passage.status == .running && !passage.isBlocked && passage.position.x < 4470 {
+                    passage.step(RunSimulation.tick)
+                }
+                XCTAssertEqual(passage.position.x >= 4470, passable)
+            }
+            XCTAssertTrue(sections(extended + [pit(at: 4502)]).isEmpty)
+            XCTAssertEqual(sections(step + [track(4442, 40, kind: .speed)]), [4320..<4440])
+        }
+    }
+
+    func testLowToleranceCountsLandingReachableOnlyAtLowerSpeed() throws {
+        let height: CGFloat = 540
+        for upper in [true, false] {
+            func tile(_ kind: EditorObjectKind, x: CGFloat, y: CGFloat) -> EditorObject {
+                EditorObject(kind: kind, position: CGPoint(x: x, y: upper ? y : height - y))
+            }
+            let lip = tile(.platform, x: 4260, y: 220)
+            let shelf = tile(.platform, x: 4380, y: 20)
+            let map = LevelDocument(name: "多速度退階", objects: [lip, shelf], mapSize: .small, canvasHeight: height)
+            let start = StartConfiguration(position: CGPoint(x: 4260, y: upper ? 254 : height - 254),
+                                           gravity: upper ? -1 : 1)
+            for speed in [120, 300] {
+                var run = try RunSimulation(level: map, isPractice: true, start: start,
+                                            parameters: .init(playerSpeed: speed))
+                var landing: CGFloat?
+                for _ in 0..<220 where run.status == .running && landing == nil {
+                    run.step(RunSimulation.tick)
+                    if run.grounded, abs(run.position.y - (upper ? 54 : height - 54)) < 0.000001 {
+                        landing = run.position.x
+                    }
+                }
+                XCTAssertEqual(landing != nil, speed == 120)
+                if let landing { XCTAssertLessThan(4440 - landing, 60) }
+            }
+            let rules = GameParameters(playerSpeed: 120)
+            XCTAssertEqual(LowToleranceScan(map: map, startX: 0, parameters: rules).sections, [4320..<4440])
+            var extended = map
+            extended.objects.append(tile(.speed, x: 4500, y: 20))
+            XCTAssertTrue(LowToleranceScan(map: extended, startX: 0, parameters: rules).sections.isEmpty)
+        }
+    }
+
+    func testLowToleranceSimultaneousMirroredLandingsCountSeparatelyAndUpdateConsistently() throws {
+        let height: CGFloat = 400
+        let upper = [(CGFloat(4290), CGFloat(90)), (4350, 50), (4410, 50)].map { x, y in
+            EditorObject(kind: .platform, position: CGPoint(x: x, y: y), size: 20)
+        }
+        let lower = upper.map {
+            var tile = $0
+            tile.id = UUID()
+            tile.position.y = height - tile.position.y
+            return tile
+        }
+        var map = LevelDocument(name: "上下同 x 短退階", objects: upper + lower,
+                                mapSize: .small, canvasHeight: height)
+        var rules = GameParameters()
+        rules.playerSpeed = 300
+        for mirrored in [false, true] {
+            let start = StartConfiguration(position: CGPoint(x: 4290, y: mirrored ? height - 114 : 114),
+                                           gravity: mirrored ? 1 : -1)
+            var run = try RunSimulation(level: map, isPractice: true, start: start, parameters: rules)
+            let landedY: CGFloat = mirrored ? height - 74 : 74
+            for _ in 0..<120 where !(run.grounded && abs(run.position.y - landedY) < 0.000001) {
+                run.step(RunSimulation.tick)
+            }
+            XCTAssertEqual(run.status, .running)
+            XCTAssertTrue(run.grounded)
+            XCTAssertEqual(run.position.y, landedY, accuracy: 0.000001)
+            XCTAssertLessThan(4440 - run.position.x, 60)
+        }
+        var scan = LowToleranceScan(map: map, startX: 0)
+        let landing: Range<CGFloat> = 4320..<4440
+        XCTAssertEqual(scan.sections, [landing, landing], "上下實際落點各計一次，同段兩瓦片不重複計")
+        let extensions = [CGFloat(50), 350].map {
+            EditorObject(kind: .speed, position: CGPoint(x: 4471.875, y: $0), size: 20)
+        }
+        for extensionTile in extensions {
+            map.objects.append(extensionTile)
+            scan.update(adding: [extensionTile])
+            XCTAssertEqual(scan.sections.count, extensionTile.id == extensions[0].id ? 1 : 0)
+            XCTAssertEqual(scan.sections, LowToleranceScan(map: map, startX: 0).sections)
+        }
+        for extensionTile in extensions.reversed() {
+            map.objects.removeAll { $0.id == extensionTile.id }
+            scan.update(adding: [], removing: [extensionTile])
+            XCTAssertEqual(scan.sections.count, extensionTile.id == extensions[1].id ? 1 : 2)
+            XCTAssertEqual(scan.sections, LowToleranceScan(map: map, startX: 0).sections)
+        }
+        XCTAssertEqual(scan.sections, [landing, landing])
+    }
+
+    func testLowToleranceLShapeClosesOnlyOneOfTheLivePassages() {
+        let height: CGFloat = 400
+        let roof = EditorObject(kind: .platform, position: CGPoint(x: 4380, y: 20))
+        let floor = EditorObject(kind: .speed, position: CGPoint(x: 4380, y: 120))
+        let stem = EditorObject(kind: .hazard, position: CGPoint(x: 4380, y: 50), size: 20)
+        let foot = EditorObject(kind: .hazard, position: CGPoint(x: 4380, y: 70), size: 20)
+        let toe = EditorObject(kind: .hazard, position: CGPoint(x: 4400, y: 70), size: 20)
+        for mirrored in [false, true] {
+            func mirror(_ object: EditorObject) -> EditorObject {
+                var copy = object
+                if mirrored { copy.position.y = height - copy.position.y }
+                return copy
+            }
+            let map = LevelDocument(name: "L 形通道", objects: [roof, floor, stem, foot, toe].map(mirror),
+                                    mapSize: .small, canvasHeight: height)
+            var scan = LowToleranceScan(map: map, startX: 0)
+            XCTAssertEqual(scan.sections, [4370..<4410])
+            scan.update(adding: [], removing: [foot, toe].map(mirror))
+            XCTAssertTrue(scan.sections.isEmpty)
+            scan.update(adding: [foot, toe].map(mirror))
+            XCTAssertEqual(scan.sections, LowToleranceScan(map: map, startX: 0).sections)
+            let outside = [roof, floor, stem, foot, toe].map {
+                var shifted = $0
+                shifted.position.y += 60
+                return mirror(shifted)
+            }
+            var bypass = map
+            bypass.objects = outside
+            XCTAssertTrue(LowToleranceScan(map: bypass, startX: 0).sections.isEmpty,
+                          "外側上下都還有活路")
+        }
+    }
+
+    func testLowToleranceDoubleLayerUsesLatestReachableFlipContact() {
+        let height: CGFloat = 400
+        let lip = EditorObject(kind: .platform, position: CGPoint(x: 4320, y: 100), size: 40)
+        let launch = EditorObject(kind: .platform, position: CGPoint(x: 4280, y: 300), size: 40)
+        let target = [4350.0, 4410.0, 4471.875].map { x in
+            EditorObject(kind: x == 4471.875 ? .speed : .platform, position: CGPoint(x: x, y: 50), size: 20)
+        }
+        for mirrored in [false, true] {
+            func sections(_ tiles: [EditorObject]) -> [Range<CGFloat>] {
+                let map = LevelDocument(name: "雙層翻轉", objects: tiles.map {
+                    var tile = $0
+                    if mirrored { tile.position.y = height - tile.position.y }
+                    return tile
+                }, mapSize: .small, canvasHeight: height)
+                return LowToleranceScan(map: map, startX: 0).sections
+            }
+            XCTAssertEqual(sections([lip, launch] + Array(target.prefix(2))), [4320..<4440])
+            XCTAssertTrue(sections([lip, launch] + target).isEmpty)
+            XCTAssertTrue(sections([target[0]]).isEmpty, "沒有可起跳表面，不能當作低容錯的活路")
+            XCTAssertEqual(sections([launch, target[1]]), [4380..<4440])
+        }
+    }
+
+    func testLowToleranceDoesNotCountBoundaryDeathChute() {
+        let left: CGFloat = 4320
+        let height: CGFloat = 400
+        let bypass = EditorObject(kind: .platform, position: CGPoint(x: left + 60, y: height - 20))
+        let walls = [left + 20, left + 100].map {
+            EditorObject(kind: .hazard, position: CGPoint(x: $0, y: 20))
+        }
+        let map = LevelDocument(name: "必死孔", objects: walls + [bypass], mapSize: .small, canvasHeight: height)
+        XCTAssertTrue(DeadBranchAnalyzer.BoundaryChute(left: left, upper: true).matches(in: map))
+        XCTAssertTrue(LowToleranceScan(map: map, startX: 0).sections.isEmpty)
+    }
+
+    func testLowToleranceDistanceAndAllSizeQuotas() {
+        let start: CGFloat = 437
+        let table = [[0, 0, 0, 0, 0], [0, 1, 2, 4, 4], [0, 2, 4, 6, 6]]
+        for (difficulty, expected) in zip(MapRecipe.Difficulty.allCases, table) {
+            for (size, count) in zip(MapSizeOption.allCases, expected) {
+                let policy = LowTolerancePolicy(size: size, difficulty: difficulty)
+                XCTAssertEqual(policy.maximumCount, count)
+                XCTAssertFalse(policy.permits([(start + 7999)..<(start + 8060)], startX: start))
+                let sections = (0...count).map { index -> Range<CGFloat> in
+                    let left = start + 8000 + CGFloat(index * 120)
+                    return left..<(left + 60)
+                }
+                XCTAssertTrue(policy.permits(Array(sections.prefix(count)), startX: start))
+                XCTAssertFalse(policy.permits(sections, startX: start))
+            }
+        }
+    }
+
     func testGeneratedMapSeedSweep() {
         let viewport = CGSize(width: 874, height: 402)
         var longBoostGroups: [Int] = []
@@ -2000,6 +2227,9 @@ final class GravityRunforgeTests: XCTestCase {
             try assertTerrainGeometry(in: map, recipe: recipe, viewport: view, context: context)
             let branches = boundaryChutes(in: map)
             let startX = LevelDocument.centeredStartX(viewportWidth: view.width)
+            let lowTolerance = LowTolerancePolicy(size: recipe.size, difficulty: recipe.difficulty)
+            let sections = LowToleranceScan(map: map, startX: startX, parameters: rules).sections
+            XCTAssertTrue(lowTolerance.permits(sections, startX: startX), "\(context)：低容錯區 \(sections)")
             let policy = DeadBranchPolicy(size: recipe.size, difficulty: recipe.difficulty)
             XCTAssertLessThanOrEqual(branches.count, policy.maximumCount, context)
             for branch in branches {
@@ -2119,6 +2349,10 @@ final class GravityRunforgeTests: XCTestCase {
             var rng = MapRNG(state: UInt64(seed))
             do {
                 let generated = try recipe.generateVerified(viewport: view, parameters: .init(), using: &rng)
+                let start = LevelDocument.centeredStartX(viewportWidth: view.width)
+                let lowTolerance = LowToleranceScan(map: generated.map, startX: start).sections
+                XCTAssertTrue(LowTolerancePolicy(size: size, difficulty: difficulty).permits(lowTolerance, startX: start),
+                              "\(context): 起跑退階或浮台落點 \(lowTolerance) 超出距離或配額")
                 assertNoSolidOverlap(in: generated.map, context: context)
                 try assertTerrainGeometry(in: generated.map, recipe: recipe, viewport: view, context: context)
                 if view == wide {
