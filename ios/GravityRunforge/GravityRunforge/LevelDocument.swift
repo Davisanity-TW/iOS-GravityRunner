@@ -107,6 +107,10 @@ struct CheckpointProof: Codable, Equatable, Sendable {
 }
 
 struct EditorObject: Identifiable, Codable, Equatable {
+    enum SpawnFace: String, Codable {
+        case top, bottom
+    }
+
     var id = UUID()
     let kind: EditorObjectKind
     var position: CGPoint
@@ -115,6 +119,22 @@ struct EditorObject: Identifiable, Codable, Equatable {
     var spansMapHeight: Bool? = nil
     // 舊存檔及手動 checkpoint 沒有錨點，照原方式記錄觸發當下的狀態。
     var respawnAnchor: CheckpointAnchor? = nil
+    // 只限制生成起跑外軌的出生面；nil 仍可從兩面出生，不影響碰撞。
+    struct RunwayAnchor: Codable, Equatable {
+        let face: SpawnFace
+        let center: CGPoint
+    }
+    var runwayAnchor: RunwayAnchor? = nil
+    var spawnFace: SpawnFace? {
+        get {
+            // 拖曳時以原始格位判斷，微調仍保留方向，完全移出後可當雙面平台。
+            guard let anchor = runwayAnchor,
+                  abs(position.x - anchor.center.x) < footprint.width,
+                  abs(position.y - anchor.center.y) < footprint.height else { return nil }
+            return anchor.face
+        }
+        set { runwayAnchor = newValue.map { RunwayAnchor(face: $0, center: position) } }
+    }
 
     var isFullHeightMarker: Bool { kind.isMarker && spansMapHeight == true }
 
@@ -172,6 +192,12 @@ extension Array where Element == EditorObject {
             // Keep floor/ceiling objects attached while preserving relative vertical placement.
             let fraction = (object.position.y - oldInset) / Swift.max(oldHeight - original.size, 1)
             object.position.y = inset + Swift.min(Swift.max(fraction, 0), 1) * (newHeight - object.size)
+            // 錨點與方塊等距平移，保留玩家微調的實際距離，避免換螢幕後新增起跑面。
+            if let anchor = original.runwayAnchor {
+                let shift = object.position.y - original.position.y
+                let center = CGPoint(x: anchor.center.x, y: anchor.center.y + shift)
+                object.runwayAnchor = EditorObject.RunwayAnchor(face: anchor.face, center: center)
+            }
             return object
         }
         let anchored = indices.filter { self[$0].respawnAnchor?.proof != nil }
@@ -389,14 +415,16 @@ extension LevelDocument {
         let clearanceTolerance: CGFloat = 0.000001
         let left = x - radius
         let right = x + radius
-        var supports = [CGRect]()
+        var topFaces = Set<CGFloat>()
+        var bottomFaces = Set<CGFloat>()
         var blockers = [CGRect]()
         for object in objects {
             if isCancelled() { throw CancellationError() }
             guard object.kind != .spawn && !object.isFullHeightMarker else { continue }
             let bounds = object.bounds
             if object.kind.isSolid, RunSimulation.overlapsSupport(from: left, to: right, bounds: bounds) {
-                supports.append(bounds)
+                if object.spawnFace != .bottom { topFaces.insert(bounds.minY) }
+                if object.spawnFace != .top { bottomFaces.insert(bounds.maxY) }
             }
             // 排除接觸邊線；水平與垂直都必須有實際重疊。
             if bounds.maxY - bounds.minY > clearanceTolerance &&
@@ -412,7 +440,7 @@ extension LevelDocument {
         }
         var starts: [StartConfiguration] = []
         for gravity: CGFloat in [1, -1] {
-            let faces = try Set(supports.map { gravity > 0 ? $0.minY : $0.maxY }).sorted {
+            let faces = try (gravity > 0 ? topFaces : bottomFaces).sorted {
                 if isCancelled() { throw CancellationError() }
                 return $0 < $1
             }
