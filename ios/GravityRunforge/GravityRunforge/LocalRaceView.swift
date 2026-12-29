@@ -469,6 +469,7 @@ private final class LocalRaceScene: SKScene {
     private var race: LocalRace
     var readyPlayers: Set<Int> { race.ready }
     private let followCamera = SKCameraNode()
+    private let backdropLayer: RunBackdropLayer
     private let runners: [RunnerNode]
     private var animationPhases: [TimeInterval]
     private var lastUpdate: TimeInterval?
@@ -478,6 +479,7 @@ private final class LocalRaceScene: SKScene {
         self.initialRace = race
         self.makeRace = makeRace
         self.race = race
+        backdropLayer = RunBackdropLayer(choice: race.level.backdrop)
         runners = race.players.map { _ in RunnerNode() }
         animationPhases = Array(repeating: 0, count: race.players.count)
         super.init(size: CGSize(width: 850, height: race.level.canvasHeight))
@@ -491,6 +493,7 @@ private final class LocalRaceScene: SKScene {
         guard followCamera.parent == nil else { return }
         addChild(followCamera)
         camera = followCamera
+        followCamera.addChild(backdropLayer)
         addLevelGeometry(race.level)
         for index in runners.indices {
             let runner = runners[index]
@@ -572,6 +575,7 @@ private final class LocalRaceScene: SKScene {
 
     private func render() {
         followCamera.position = CGPoint(x: race.worldProgress + size.width / 2, y: size.height / 2)
+        backdropLayer.update(viewport: size, progress: race.worldProgress)
         for index in runners.indices {
             let player = race.players[index]
             runners[index].isHidden = player.status == .dead

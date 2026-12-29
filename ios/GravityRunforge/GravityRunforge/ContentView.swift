@@ -852,6 +852,7 @@ private struct EditorView: View {
     @State private var unnamedMapID = UUID()
     @State private var lastSavedObjects: [EditorObject] = []
     @State private var lastSavedMapSize: MapSizeOption = .small
+    @State private var lastSavedBackdrop: RunBackdrop = .random
     @State private var mapName = "未命名地圖"
     @State private var selectedObjectID: UUID?
     @State private var paintKind: EditorObjectKind?
@@ -866,6 +867,7 @@ private struct EditorView: View {
     @State private var zoom: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var mapSizeOption: MapSizeOption = .small
+    @State private var backdrop: RunBackdrop = .random
     @GestureState private var pinchZoom: CGFloat = 1
     private let scrollBarThickness: CGFloat = 28
     private let scrollBarGap: CGFloat = 6
@@ -956,7 +958,7 @@ private struct EditorView: View {
                             .disabled(analysisTask != nil)
                             .accessibilityLabel(analysisTask == nil ? "檢查可玩性" : "正在分析地圖")
                             Button {
-                                let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+                                let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
                                 do {
                                     if !map.hasGeneratedCheckpoints {
                                         try map.validateForPlay(startX: LevelDocument.centeredStartX(viewportWidth: gameViewportWidth))
@@ -988,6 +990,17 @@ private struct EditorView: View {
                                 }
                             } label: {
                                 EditorToolbarLabel("長度 \(mapSizeOption.rawValue)", icon: "rectangle.resize")
+                            }
+                            Menu {
+                                ForEach(RunBackdrop.allCases, id: \.self) { option in
+                                    Button {
+                                        backdrop = option
+                                    } label: {
+                                        Label(option.title, systemImage: backdrop == option ? "checkmark" : "")
+                                    }
+                                }
+                            } label: {
+                                EditorToolbarLabel("背景 \(backdrop.title)", icon: "photo")
                             }
                             Button(action: requestMapReset) {
                                 EditorToolbarLabel("重設", icon: "arrow.counterclockwise")
@@ -1452,7 +1465,7 @@ private struct EditorView: View {
         displayedStart = nil
         playerCapacity = nil
         verifiedPlayerCapacity = nil
-        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
         let parameters = GameParameters.load()
         let width = gameViewportWidth
         guard width > 0 else { return }
@@ -1473,7 +1486,7 @@ private struct EditorView: View {
     }
 
     private func analyzeMap(viewportWidth: CGFloat) {
-        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let map = SavedMap(name: mapName, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
         let parameters = GameParameters.load()
         // 與正式試玩共用物理；搜尋放背景，編輯中變更的結果不套回草稿。
         let task = Task.detached(priority: .userInitiated) { () -> (PlayabilityAnalyzer.Report, Int?, String?) in
@@ -1550,20 +1563,21 @@ private struct EditorView: View {
         maps[index].objects = objects
         maps[index].mapSize = mapSizeOption
         maps[index].canvasHeight = mapHeight
+        maps[index].backdrop = backdrop
         maps[index].updatedAt = Date()
         if persist(maps) { recordSavedContents() }
     }
 
     private func autoSaveIfNeeded() {
         guard storageReady, mapHeight >= 80,
-              objects != lastSavedObjects || mapSizeOption != lastSavedMapSize else { return }
+              objects != lastSavedObjects || mapSizeOption != lastSavedMapSize || backdrop != lastSavedBackdrop else { return }
         if let currentMapID {
             guard let index = savedMaps.firstIndex(where: { $0.id == currentMapID }) else { return }
             saveCurrentMap(at: index)
         } else {
             // 草稿獨立於地圖清單保存，手動儲存時仍可自行命名。
             let draft = SavedMap(id: unnamedMapID, name: mapName, objects: objects,
-                                 mapSize: mapSizeOption, canvasHeight: mapHeight)
+                                 mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
             do {
                 try LocalMapStore.shared.saveDraft(draft)
                 recordSavedContents()
@@ -1574,12 +1588,13 @@ private struct EditorView: View {
     private func recordSavedContents() {
         lastSavedObjects = objects
         lastSavedMapSize = mapSizeOption
+        lastSavedBackdrop = backdrop
     }
 
     private func saveNewMap() {
         let name = draftMapName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, savedMaps.count < LocalMapStore.maxMapCount else { return }
-        let map = SavedMap(id: unnamedMapID, name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight)
+        let map = SavedMap(id: unnamedMapID, name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
         guard persist(savedMaps + [map]) else { return }
         currentMapID = map.id
         mapName = map.name
@@ -1606,6 +1621,7 @@ private struct EditorView: View {
         if restoringDraft { unnamedMapID = map.id }
         mapName = map.name
         mapSizeOption = map.mapSize
+        backdrop = map.backdrop
         generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
@@ -1630,6 +1646,7 @@ private struct EditorView: View {
         unnamedMapID = UUID()
         mapName = "未命名地圖"
         mapSizeOption = .small
+        backdrop = .random
         generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
@@ -1657,7 +1674,7 @@ private struct EditorView: View {
 
     private var generationContext: MapGeneration.EditorHandoff.Context {
         .init(mapID: currentMapID ?? unnamedMapID, name: mapName, objects: objects,
-              size: mapSizeOption, height: mapHeight)
+              size: mapSizeOption, height: mapHeight, backdrop: backdrop)
     }
 
     private func startGeneration(_ recipe: MapRecipe) -> Bool {
@@ -1698,7 +1715,7 @@ private struct EditorView: View {
             do {
                 try LocalMapStore.shared.saveDraft(
                     SavedMap(id: unnamedMapID, name: name, objects: objects,
-                             mapSize: mapSizeOption, canvasHeight: mapHeight))
+                             mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop))
                 mapName = name
                 recordSavedContents()
             } catch { editorError = error.localizedDescription }

@@ -228,6 +228,60 @@ final class DistanceSpeedTests: XCTestCase {
 }
 
 final class GravityRunforgeTests: XCTestCase {
+    func testRunBackdropPersistsPerMapAndDefaultsForOlderMaps() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let maps = RunBackdrop.allCases.map { choice in
+            LevelDocument(name: choice.title, objects: [], canvasHeight: 402, backdrop: choice)
+        }
+        try store.save(maps)
+        XCTAssertEqual(try store.load().map(\.backdrop), RunBackdrop.allCases)
+        for map in maps {
+            try store.saveDraft(map)
+            XCTAssertEqual(try store.loadDraft()?.backdrop, map.backdrop)
+            let selected = map.backdrop.resolved()
+            XCTAssertNotEqual(selected, .random)
+            if map.backdrop != .random { XCTAssertEqual(selected, map.backdrop) }
+        }
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(maps[1])) as? [String: Any])
+        json.removeValue(forKey: "backdrop")
+        let legacy = try JSONDecoder().decode(LevelDocument.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(legacy.backdrop, .random)
+        XCTAssertEqual(legacy.id, maps[1].id)
+    }
+
+    @MainActor
+    func testRunBackdropCoversViewportDuringScrollAndRestart() throws {
+        for choice in RunBackdrop.allCases {
+            XCTAssertNotNil(UIImage(named: choice.assetName))
+            let layer = RunBackdropLayer(choice: choice)
+            let original = layer.tiles.map(ObjectIdentifier.init)
+            XCTAssertEqual(original.count, 2)
+            for viewport in [CGSize(width: 874, height: 402), CGSize(width: 1200, height: 300)] {
+                var initialX: CGFloat?
+                for progress: CGFloat in [0, 100, 4500, 46000, 0] {
+                    layer.update(viewport: viewport, progress: progress)
+                    XCTAssertEqual(layer.tiles.map(ObjectIdentifier.init), original)
+                    let frames = layer.tiles.map(\.frame).sorted { $0.minX < $1.minX }
+                    XCTAssertLessThanOrEqual(frames[0].minX, -viewport.width / 2 + 0.01)
+                    XCTAssertGreaterThanOrEqual(frames[1].maxX, viewport.width / 2 - 0.01)
+                    XCTAssertGreaterThanOrEqual(frames[0].maxX + 0.01, frames[1].minX)
+                    for tile in layer.tiles {
+                        XCTAssertGreaterThanOrEqual(tile.frame.height, viewport.height - 0.01)
+                        XCTAssertLessThan(1 - tile.colorBlendFactor, 0.60)
+                        XCTAssertNotNil(tile.texture)
+                    }
+                    if let initialX {
+                        if progress == 100 { XCTAssertEqual(frames[0].minX, initialX - 22, accuracy: 0.01) }
+                        if progress == 0 { XCTAssertEqual(frames[0].minX, initialX, accuracy: 0.01) }
+                    } else { initialX = frames[0].minX }
+                }
+            }
+        }
+    }
+
+
     private struct MapRNG: RandomNumberGenerator {
         var state: UInt64
 

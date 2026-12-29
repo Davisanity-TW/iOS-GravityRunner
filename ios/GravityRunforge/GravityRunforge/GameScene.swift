@@ -71,6 +71,7 @@ final class GameScene: SKScene {
     private var runnerPalette = RunnerPalette.blue
     private var runningFrames: [SKTexture] { RunnerArt.runningFrames }
     private let followCamera = SKCameraNode()
+    private var backdropLayer: RunBackdropLayer?
     private let message = SKLabelNode(fontNamed: "Menlo-Bold")
     private var lastUpdate: TimeInterval?
     private var runningFramePhase: TimeInterval = 0
@@ -98,6 +99,7 @@ final class GameScene: SKScene {
         do {
             let document = try level ?? LevelDocument.sampleLevel()
             self.document = document
+            backdropLayer = RunBackdropLayer(choice: document.backdrop)
             size.height = document.canvasHeight
         } catch { message.text = error.localizedDescription }
     }
@@ -116,6 +118,7 @@ final class GameScene: SKScene {
         guard followCamera.parent == nil else { return }
         addChild(followCamera)
         camera = followCamera
+        if let backdropLayer { followCamera.addChild(backdropLayer) }
         message.fontSize = 17
         message.fontColor = .white
         message.zPosition = 20
@@ -246,6 +249,7 @@ final class GameScene: SKScene {
         followCamera.position = CGPoint(
             x: run.cameraCenterX,
             y: run.level.canvasHeight / 2)
+        backdropLayer?.update(viewport: size, progress: followCamera.position.x - size.width / 2)
         if waitingForCheckpointRestart {
             message.text = "確認生成檢查點…"
             return
@@ -259,6 +263,58 @@ final class GameScene: SKScene {
 
 }
 
+@MainActor
+final class RunBackdropLayer: SKNode {
+    internal let tiles: [SKSpriteNode]
+    private let aspectRatio: CGFloat
+    private let overlap: CGFloat = 1
+    private var lastViewport: CGSize = .zero
+    private var tileStride: CGFloat = 0
+
+    init(choice: RunBackdrop) {
+        let texture = SKTexture(imageNamed: choice.resolved().assetName)
+        let textureSize = texture.size()
+        aspectRatio = max(1, textureSize.width) / max(1, textureSize.height)
+        tiles = [SKSpriteNode(texture: texture), SKSpriteNode(texture: texture)]
+        super.init()
+        zPosition = -100
+        tiles[1].xScale = -1
+        for tile in tiles {
+            tile.color = .black
+            tile.colorBlendFactor = 0.5
+            addChild(tile)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(viewport: CGSize, progress: CGFloat) {
+        guard viewport.width.isFinite, viewport.height.isFinite, progress.isFinite,
+              viewport.width > 0, viewport.height > 0 else { return }
+        if viewport != lastViewport {
+            lastViewport = viewport
+            tileStride = max(viewport.width, viewport.height * aspectRatio)
+            let tileWidth = tileStride + overlap
+            let tileSize = CGSize(width: tileWidth, height: tileWidth / aspectRatio)
+            for tile in tiles { tile.size = tileSize }
+        }
+
+        // 正反兩張合為一個週期；取餘數也能處理倒退與跨越多個週期。
+        let period = 2 * tileStride
+        let remainder = (progress * 0.22).truncatingRemainder(dividingBy: period)
+        let phase = remainder < 0 ? remainder + period : remainder
+        let leftIndex = phase < tileStride ? 0 : 1
+        let offset = phase - CGFloat(leftIndex) * tileStride
+        let left = tiles[leftIndex]
+        let right = tiles[1 - leftIndex]
+        left.position.x = (tileStride + overlap - viewport.width) / 2 - offset
+        right.position.x = left.position.x + tileStride
+
+        // 右圖覆蓋左圖重疊的邊緣，換圖時可見的接縫不會跳動。
+        left.zPosition = -1
+        right.zPosition = 0
+    }
+}
 
 @MainActor
 final class RunnerNode: SKNode {

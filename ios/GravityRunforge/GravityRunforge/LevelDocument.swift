@@ -196,6 +196,31 @@ extension Array where Element == EditorObject {
 
 }
 
+enum RunBackdrop: String, Codable, CaseIterable {
+    case random, city, orbit, desert
+
+    var title: String {
+        switch self {
+        case .random: "隨機"
+        case .city: "霓光城"
+        case .orbit: "星環港"
+        case .desert: "赤沙遺跡"
+        }
+    }
+
+    func resolved() -> Self {
+        self == .random ? [Self.city, .orbit, .desert].randomElement() ?? .city : self
+    }
+
+    var assetName: String {
+        switch self {
+        case .city, .random: "RunCity"
+        case .orbit: "RunOrbit"
+        case .desert: "RunDesert"
+        }
+    }
+}
+
 struct LevelDocument: Identifiable, Codable {
     var formatVersion = 1
     let id: UUID
@@ -203,18 +228,20 @@ struct LevelDocument: Identifiable, Codable {
     var objects: [EditorObject]
     var mapSize: MapSizeOption
     var canvasHeight: CGFloat
+    var backdrop: RunBackdrop
     var updatedAt: Date
 
-    init(id: UUID = UUID(), name: String, objects: [EditorObject], mapSize: MapSizeOption = .small, canvasHeight: CGFloat, updatedAt: Date = Date()) {
+    init(id: UUID = UUID(), name: String, objects: [EditorObject], mapSize: MapSizeOption = .small, canvasHeight: CGFloat, backdrop: RunBackdrop = .random, updatedAt: Date = Date()) {
         self.id = id
         self.name = name
         self.objects = objects
         self.mapSize = mapSize
         self.canvasHeight = canvasHeight
+        self.backdrop = backdrop
         self.updatedAt = updatedAt
     }
 
-    private enum CodingKeys: String, CodingKey { case formatVersion, id, name, objects, mapSize, canvasHeight, updatedAt }
+    private enum CodingKeys: String, CodingKey { case formatVersion, id, name, objects, mapSize, canvasHeight, backdrop, updatedAt }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -226,6 +253,9 @@ struct LevelDocument: Identifiable, Codable {
         mapSize = try container.decodeIfPresent(MapSizeOption.self, forKey: .mapSize) ?? .small
         // Maps saved before adaptive sizing used a fixed 650-point height.
         canvasHeight = try container.decodeIfPresent(CGFloat.self, forKey: .canvasHeight) ?? 650
+        // 舊地圖及未知的新版主題均可沿用隨機背景。
+        let choice = try container.decodeIfPresent(String.self, forKey: .backdrop)
+        backdrop = choice.flatMap(RunBackdrop.init(rawValue:)) ?? .random
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 }

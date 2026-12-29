@@ -3882,6 +3882,18 @@ final class MapGeneration: ObservableObject {
             let objects: [EditorObject]
             let size: MapSizeOption
             let height: CGFloat
+            let backdrop: RunBackdrop
+
+            // 舊呼叫未指定背景時，維持隨機背景。
+            init(mapID: UUID, name: String, objects: [EditorObject], size: MapSizeOption,
+                 height: CGFloat, backdrop: RunBackdrop = .random) {
+                self.mapID = mapID
+                self.name = name
+                self.objects = objects
+                self.size = size
+                self.height = height
+                self.backdrop = backdrop
+            }
         }
 
         private(set) var sessionID = UUID()
@@ -3991,7 +4003,7 @@ final class MapGeneration: ObservableObject {
         }
         try store.preserveForGeneration(
             SavedMap(id: context.mapID, name: context.name, objects: context.objects,
-                     mapSize: context.size, canvasHeight: context.height),
+                     mapSize: context.size, canvasHeight: context.height, backdrop: context.backdrop),
              currentMapID: currentMapID)
         return try store.load()
     }
