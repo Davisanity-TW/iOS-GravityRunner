@@ -182,6 +182,13 @@ struct RunSimulation: Sendable {
     private var capturedCheckpoints = [UUID: CGFloat]()
     private var pendingCheckpoints = [UUID: CGFloat]()
     private var visited = Set<UUID>()
+    // 計數跨越同一畫面的多個物理步，只有實際顯示的場景播放差異。
+    struct SoundEvents: Sendable {
+        var boosts = 0
+        var gates = 0
+        var finishes = 0
+    }
+    private(set) var soundEvents = SoundEvents()
     private var onSpeedSurface = false
     private var bonusSpeed: CGFloat = 0
     private var accumulatedTime: TimeInterval = 0
@@ -590,6 +597,7 @@ struct RunSimulation: Sendable {
     private mutating func updateSpeedSupport(_ supported: Bool, touchedDuringStep: Bool = false,
                                              rankBonus: CGFloat = 0) {
         if (supported || touchedDuringStep) && !onSpeedSurface {
+            soundEvents.boosts += 1
             bonusSpeed = min(boostCapacity, bonusSpeed + boostPerContact + rankBonus)
         }
         onSpeedSurface = supported
@@ -799,6 +807,12 @@ struct RunSimulation: Sendable {
             status = .dead; return
         }
         let contacts = markers.filter { $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds) }
+        // 各自比對進入前的碰撞框，連續穿過相鄰存點也能分別觸發。
+        for gate in contacts where gate.kind == .checkpoint {
+            if !gate.bounds(inMapHeight: level.canvasHeight).intersects(old) {
+                soundEvents.gates += 1
+            }
+        }
         for object in contacts where !isPractice && object.kind == .checkpoint && !visited.contains(object.id) {
             if object.respawnAnchor != nil {
                 if let checkpointValidation {
@@ -820,6 +834,7 @@ struct RunSimulation: Sendable {
         }
         let finishContacts = contacts.filter { $0.kind == .finish }
         if !finishContacts.isEmpty {
+            soundEvents.finishes += 1
             status = .won
             if opponents != nil {
                 finishFraction = finishContacts.map {

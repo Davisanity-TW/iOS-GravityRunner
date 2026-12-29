@@ -232,7 +232,11 @@ final class GameScene: SKScene {
         if let lastUpdate {
             guard time >= lastUpdate else { return }
             let elapsed = min(time - lastUpdate, 0.1)
+            let previous = run?.soundEvents
             run?.step(elapsed)
+            if let previous, let run {
+                GameAudio.shared.playChanges(from: previous, to: run.soundEvents)
+            }
             if let run, run.status == .running, run.grounded || run.isBlocked {
                 // 側撞時位置會停住，跑步影格仍依時間推進。
                 let framesPerSecond = Double(run.speed) / 15

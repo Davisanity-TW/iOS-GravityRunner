@@ -67,6 +67,7 @@ struct ContentView: View {
 
 private struct StartScreenView: View {
     @ObservedObject private var generation = MapGeneration.shared
+    @ObservedObject private var audio = GameAudio.shared
     @State private var atHome = false
 
     var body: some View {
@@ -159,6 +160,27 @@ private struct StartScreenView: View {
             }
         }
         .ignoresSafeArea()
+        // 控制鈕放在滿版背景之外，保留系統安全區且不覆蓋中央選單。
+        .overlay(alignment: .topTrailing) {
+            Button {
+                audio.toggleMute()
+            } label: {
+                Image(systemName: audio.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.cyan)
+                    .frame(width: 44, height: 44)
+                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(.cyan.opacity(0.8), lineWidth: 1)
+                    }
+            }
+            .buttonStyle(PressFeedbackStyle(showGlow: false))
+            .accessibilityLabel(audio.isMuted ? "取消靜音" : "全部靜音")
+            .accessibilityValue(audio.isMuted ? "已靜音" : "聲音開啟")
+            .accessibilityIdentifier("main-audio-mute")
+            .padding(12)
+        }
     }
 
 }
@@ -570,6 +592,7 @@ struct RunPauseButton: View {
 
 struct RunPauseOverlay: View {
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var audio = GameAudio.shared
     @Binding var mode: RunPauseMode
     var restartCheckpoint: (() -> Void)? = nil
     var checkpointTitle = "從檢查點開始"
@@ -616,6 +639,19 @@ struct RunPauseOverlay: View {
     }
 
     private var menu: some View {
+        // 小螢幕及放大文字時可捲動，不改變暫停／倒數狀態。
+        ViewThatFits(in: .vertical) {
+            menuPanel
+            ScrollView {
+                menuPanel
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxWidth: 238)
+        }
+        .padding(12)
+    }
+
+    private var menuPanel: some View {
         VStack(spacing: 8) {
             if mode == .restartOptions, let restartCheckpoint {
                 button(checkpointTitle) { restart(restartCheckpoint) }
@@ -628,10 +664,17 @@ struct RunPauseOverlay: View {
                     else { restart(restartFromStart) }
                 }
                 button("返回主畫面", action: returnHome)
+                Toggle("音樂", isOn: $audio.musicEnabled)
+                    .accessibilityIdentifier("pause-music-toggle")
+                Toggle("音效", isOn: $audio.effectsEnabled)
+                    .accessibilityIdentifier("pause-effects-toggle")
             }
         }
+        .font(.system(.body, design: .monospaced).bold())
+        .foregroundStyle(.white)
+        .tint(.cyan)
         .padding(14)
-        .frame(width: 238)
+        .frame(maxWidth: 238)
         .background(.black, in: RoundedRectangle(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.cyan, lineWidth: 1) }
         .compositingGroup()
@@ -780,9 +823,11 @@ struct GameView: View {
             GeometryReader { proxy in
                 SpriteView(scene: scene)
                     .onAppear {
+                        GameAudio.shared.select(.solo)
                         scene.setRunnerPalette(palette)
                         scene.resizeViewport(proxy.size)
                     }
+                    .onDisappear { GameAudio.shared.select(.menu) }
                     .onChange(of: proxy.size) { _, size in scene.resizeViewport(size) }
                     .background(.black)
                     .accessibilityLabel("遊戲畫面")

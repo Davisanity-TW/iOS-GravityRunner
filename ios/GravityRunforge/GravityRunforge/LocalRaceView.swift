@@ -236,6 +236,7 @@ struct LocalRaceView: View {
         .toolbar(.hidden, for: .navigationBar)
         .defersSystemGestures(on: phase == .running ? .bottom : [])
         .onAppear {
+            GameAudio.shared.select(.race)
             // State 持有場景；View 初始化及 body 重繪都不抽選。
             if scene == nil {
                 scene = makeScene()
@@ -249,6 +250,7 @@ struct LocalRaceView: View {
         }
         .onChange(of: simulationActive) { _, active in scene?.setActive(active) }
         .onDisappear {
+            GameAudio.shared.select(.menu)
             scene?.onChange = nil
             scene?.setActive(false)
         }
@@ -558,13 +560,23 @@ private final class LocalRaceScene: SKScene {
         render()
     }
 
+    // 同一幀多人同時踩到方塊或抵達終點，合併成一次音效。
+    private var raceSounds: RunSimulation.SoundEvents {
+        race.players.reduce(into: RunSimulation.SoundEvents()) { result, player in
+            result.boosts += player.soundEvents.boosts
+            result.finishes += player.soundEvents.finishes
+        }
+    }
+
     private func advance(to time: TimeInterval) {
         defer { lastUpdate = time }
         guard let lastUpdate else { return }
         let elapsed = time - lastUpdate
         let wasRunning = race.phase == .running
+        let previous = raceSounds
         race.advance(elapsed)
         guard wasRunning else { return }
+        GameAudio.shared.playChanges(from: previous, to: raceSounds)
         for index in runners.indices {
             let player = race.players[index]
             guard player.status == .running, player.grounded || player.isBlocked else { continue }

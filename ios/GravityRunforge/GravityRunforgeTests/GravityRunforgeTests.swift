@@ -1,3 +1,4 @@
+import AVFoundation
 import SpriteKit
 import XCTest
 @testable import GravityRunforge
@@ -3300,6 +3301,58 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertTrue(race.players.allSatisfy { $0.status == .dead })
     }
 
+    @MainActor
+    func testAudioAssetsDecodeAndSettingsPersistIndependently() throws {
+        for name in ["AudioMenu", "AudioRace", "AudioSolo", "AudioGate", "AudioFinish", "AudioBoost"] {
+            let asset = try XCTUnwrap(NSDataAsset(name: name), name)
+            let player = try AVAudioPlayer(data: asset.data)
+            XCTAssertGreaterThan(player.duration, 0.1, name)
+        }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let audio = GameAudio(defaults: defaults)
+        audio.toggleMute()
+        XCTAssertTrue(audio.isMuted)
+        audio.toggleMute()
+        XCTAssertTrue(audio.musicEnabled && audio.effectsEnabled)
+        audio.effectsEnabled = false
+        let restored = GameAudio(defaults: defaults)
+        XCTAssertTrue(restored.musicEnabled)
+        XCTAssertFalse(restored.effectsEnabled)
+        restored.toggleMute()
+        let reopened = GameAudio(defaults: defaults)
+        XCTAssertTrue(reopened.isMuted)
+        reopened.toggleMute()
+        XCTAssertTrue(reopened.musicEnabled)
+        XCTAssertFalse(reopened.effectsEnabled)
+        reopened.musicEnabled = false
+        reopened.effectsEnabled = true
+        reopened.toggleMute()
+        reopened.toggleMute()
+        XCTAssertFalse(reopened.musicEnabled)
+        XCTAssertTrue(reopened.effectsEnabled)
+        reopened.effectsEnabled = false
+        reopened.toggleMute()
+        XCTAssertTrue(reopened.musicEnabled)
+        XCTAssertFalse(reopened.effectsEnabled)
+    }
+
+    func testSoundEventsOncePerCrossing() throws {
+        let gate = EditorObject(kind: .checkpoint, position: CGPoint(x: 160, y: 120),
+                                size: 32, spansMapHeight: true)
+        let adjacent = EditorObject(kind: .checkpoint, position: CGPoint(x: 192, y: 120),
+                                    size: 32, spansMapHeight: true)
+        let level = makeLevel(extra: [gate, adjacent])
+        let start = try XCTUnwrap(drawStarts(in: level, count: 2).first)
+        for practice in [false, true] {
+            var run = try RunSimulation(level: level, isPractice: practice, start: start)
+            for _ in 0..<500 { run.step(RunSimulation.tick) }
+            XCTAssertEqual(run.soundEvents.gates, 2)
+            XCTAssertEqual(run.soundEvents.finishes, 1)
+        }
+    }
+
     func testFinishEndsRaceAndCheckpointsAreIgnored() throws {
         let checkpoint = EditorObject(kind: .checkpoint, position: CGPoint(x: 160, y: 120),
                                       size: 32, spansMapHeight: true)
@@ -3308,6 +3361,7 @@ final class GravityRunforgeTests: XCTestCase {
         for _ in 0..<500 where race.phase == .running { race.advance(RunSimulation.tick) }
         XCTAssertEqual(race.phase, .finished(winners: [0, 1]))
         XCTAssertTrue(race.players.allSatisfy { $0.status == .won })
+        XCTAssertTrue(race.players.allSatisfy { $0.soundEvents.finishes == 1 && $0.soundEvents.gates == 0 })
         let finishPositions = race.players.map(\.position)
         race.advance(30)
         XCTAssertEqual(race.players.map(\.position), finishPositions)
@@ -3434,6 +3488,15 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(race.players[1].speed, 300)
         race.advance(RunSimulation.tick)
         XCTAssertEqual(race.players[1].speed, 300)
+    }
+
+    func testSoundEventsOnContinuousBoost() throws {
+        let course = speedCourse([speedRunway], startXs: [105])
+        for practice in [false, true] {
+            var run = try RunSimulation(level: course.level, isPractice: practice, start: course.starts[0])
+            for _ in 0..<12 { run.step(RunSimulation.tick) }
+            XCTAssertEqual(run.soundEvents.boosts, 1)
+        }
     }
 
     func testSoloAndPracticeSpeedContactUseOnlyConfiguredBoost() throws {
