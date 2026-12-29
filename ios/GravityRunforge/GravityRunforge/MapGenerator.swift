@@ -242,6 +242,7 @@ struct LowToleranceScan {
 
     private let height: CGFloat
     private let playable: Range<CGFloat>
+    private let mapSize: MapSizeOption
     private let parameters: GameParameters
     private let reach: Int
     private var buckets: [Int: [EditorObject]] = [:]
@@ -259,6 +260,7 @@ struct LowToleranceScan {
 
     init(map: LevelDocument, startX: CGFloat, parameters: GameParameters = .init()) {
         height = map.canvasHeight
+        mapSize = map.mapSize
         let finish = map.objects.first { $0.kind == .finish }?.position.x ?? map.dimensions.width
         playable = startX..<max(startX, finish)
         self.parameters = parameters
@@ -275,6 +277,7 @@ struct LowToleranceScan {
     }
 
     mutating func update(adding added: [EditorObject], removing removed: [EditorObject] = []) {
+        let initializing = buckets.isEmpty
         var changed = Set<Int>()
         for tile in removed where tile.kind.isSolid {
             for column in Self.columns(tile.bounds) {
@@ -286,6 +289,25 @@ struct LowToleranceScan {
             for column in Self.columns(tile.bounds) {
                 buckets[column, default: []].append(tile)
                 changed.insert(column)
+            }
+        }
+        // 改掉加速塊或中間支撐時，餘速會影響同跑面末端，即使它已超出局部飛行視窗。
+        if !initializing {
+            var pending = (added + removed).filter { $0.kind.isSolid && $0.kind != .hazard }
+            var visited = Set<UUID>()
+            while let tile = pending.popLast() {
+                guard visited.insert(tile.id).inserted else { continue }
+                let b = tile.bounds
+                let end = b.maxX + Self.seam + Self.epsilon
+                for column in Self.column(b.maxX)...Self.column(end) {
+                    for next in buckets[column, default: []] where next.kind != .hazard {
+                        let c = next.bounds
+                        guard c.minX <= end, c.maxX > b.maxX,
+                              abs(c.minY - b.minY) < Self.epsilon || abs(c.maxY - b.maxY) < Self.epsilon else { continue }
+                        changed.formUnion(Self.columns(c))
+                        pending.append(next)
+                    }
+                }
             }
         }
         var affected = Set<Int>()
@@ -356,7 +378,7 @@ struct LowToleranceScan {
                             floor: upper ? passage.upperBound : height - passage.lowerBound)
                         result.append(Finding(surface: surface, span: b.minX..<min(playable.upperBound, b.maxX)))
                     }
-                } else if let end = tightLandingEnd(b, among: solids) {
+                } else if let end = tightLandingEnd(b, upper: upper, among: solids) {
                     let surface = RunSurface.landing(upper: upper, face: upper ? b.maxY : height - b.maxY)
                     result.append(Finding(surface: surface, span: b.minX..<min(playable.upperBound, end)))
                 }
@@ -404,7 +426,73 @@ struct LowToleranceScan {
         }
     }
 
-    private func tightLandingEnd(_ shelf: CGRect, among solids: [Solid]) -> CGFloat? {
+    // 上下跑道已鏡射成同一方向。局部重播沿用遊戲的接縫、加速衰減和碰撞順序。
+    private func lastFlipLanding(from source: CGRect, onto shelf: Range<CGFloat>, face: CGFloat,
+                                 upper: Bool, among solids: [Solid]) -> CGFloat? {
+        // 同高連續跑面若剛離開加速塊，從加速塊開始跑，讓遊戲自行處理離塊衰減。
+        var launchX = source.midX
+        var edge = source.minX
+        var approach: [Solid] = []
+        let localEdge = solids.first?.bounds.minX ?? edge
+        while edge > 0 {
+            let x = edge - Self.seam - Self.epsilon
+            guard let previous = buckets[Self.column(x)]?.first(where: { tile in
+                let b = tile.bounds
+                let face = upper ? b.minY : height - b.maxY
+                return tile.kind != .hazard && abs(face - source.minY) < Self.epsilon &&
+                    b.minX < edge && b.maxX >= x
+            }) else { break }
+            let b = previous.bounds
+            edge = b.minX
+            if previous.kind == .speed { launchX = b.midX }
+            if edge < localEdge {
+                let rect = CGRect(x: edge, y: source.minY, width: b.width, height: b.height)
+                approach.append(Solid(bounds: rect, hazard: false, boost: previous.kind == .speed))
+            }
+        }
+        let nearby = (approach.reversed() + solids).filter {
+            $0.bounds.maxX > launchX - Self.width && $0.bounds.minX < shelf.upperBound + Self.diameter
+        }
+        let tiles = nearby.map { obstacle in
+            let b = obstacle.bounds
+            return EditorObject(kind: obstacle.hazard ? .hazard : (obstacle.boost ? .speed : .platform),
+                                position: CGPoint(x: b.midX, y: b.midY), size: b.height)
+        }
+        let level = LevelDocument(name: "末幀翻轉", objects: tiles, mapSize: mapSize, canvasHeight: height)
+        let start = StartConfiguration(position: CGPoint(x: launchX, y: source.minY - Self.radius),
+                                       gravity: 1)
+        var latest: CGFloat?
+        for setting in Set([parameters.playerSpeed, parameters.computerSpeed]) {
+            var rules = parameters
+            rules.playerSpeed = setting
+            // 沿用正式模式的距離曲線，含起跳或飛行途中跨過的加速門檻。
+            guard var run = try? RunSimulation(level: level, start: start,
+                                              initialViewportWidth: max(2 * playable.lowerBound, Self.width),
+                                              parameters: rules)
+            else { continue }
+            while run.position.x - Self.radius < source.maxX {
+                var next = run
+                next.step(RunSimulation.tick)
+                if !next.grounded || next.status != .running || next.isBlocked { break }
+                run = next
+            }
+            // 邊緣前已撞牆或落到別處，不能把這一塊的幾何尾端當成起跳點。
+            guard run.grounded, abs(run.position.y - start.position.y) < Self.epsilon,
+                  run.position.x >= source.maxX + Self.radius - run.speed * RunSimulation.tick - Self.epsilon
+            else { continue }
+            run.flip()
+            while run.status == .running && !run.grounded && !run.isBlocked && run.position.x < shelf.upperBound {
+                run.step(RunSimulation.tick)
+            }
+            let contact = run.position.x
+            guard run.status == .running, run.grounded, !run.isBlocked, contact + Self.radius > shelf.lowerBound,
+                  abs(run.position.y - Self.radius - face) < Self.epsilon else { continue }
+            latest = max(latest ?? contact, contact)
+        }
+        return latest
+    }
+
+    private func tightLandingEnd(_ shelf: CGRect, upper: Bool, among solids: [Solid]) -> CGFloat? {
         let face = shelf.maxY
         let left = shelf.minX
         let radius = Self.radius
@@ -468,6 +556,27 @@ struct LowToleranceScan {
                                   among: solids) else { continue }
                 let tickEnd = launch + ceil(time / RunSimulation.tick) * speed * RunSimulation.tick
                 flipContact = max(flipContact ?? tickEnd, tickEnd)
+            }
+        }
+        // 從前一段支撐的最後一幀翻轉，不能用提早起跳的結果代替。
+        let openShelf = headroom(face, from: left - radius, to: end, among: solids)
+        for solid in solids where !solid.hazard && solid.bounds.minY > face + Self.diameter {
+            let b = solid.bounds
+            // 即使以速度上界飛行也有完整淨空時，省略重播。
+            let flight = Self.flightTime(distance: b.minY - face - Self.diameter, impulse: 180)
+            let farthest = b.maxX + radius + bound * (flight + RunSimulation.tick)
+            if openShelf && farthest + Self.buffer + radius <= end { continue }
+            guard b.maxX <= left + Self.seam + Self.epsilon,
+                  farthest > left - radius,
+                  !solids.contains(where: {
+                      let next = $0.bounds
+                      return !$0.hazard && abs(next.minY - b.minY) <= Self.epsilon &&
+                          next.maxX > b.maxX && next.minX < b.maxX + Self.diameter
+                  }),
+                  headroom(b.minY - Self.diameter, from: b.maxX - radius, to: b.maxX + Self.diameter, among: solids)
+            else { continue }
+            if let contact = lastFlipLanding(from: b, onto: left..<end, face: face, upper: upper, among: solids) {
+                flipContact = max(flipContact ?? contact, contact)
             }
         }
         // 背填與邊界夾出的窄縫站不進去，即使從邊緣往右看似可落地，也不是退階入口。
@@ -1208,7 +1317,7 @@ struct MapRecipe: Sendable {
     var difficulty = Difficulty.normal
 
     private func requiresDeepStair(height: CGFloat) -> Bool {
-        size == .medium && difficulty == .hard && height >= 400
+        size == .medium && difficulty != .easy && height >= 400
     }
 
     func generate(viewport: CGSize, parameters: GameParameters) throws -> LevelDocument {
@@ -1367,7 +1476,10 @@ struct MapRecipe: Sendable {
 
         // 起跑緩衝後交替挖空上下跑道，至少各一處。奇數人將上跑道向右移出起跑碰撞盒。
         let entry = start + RunSimulation.radius + 2
-        let ceilingStart = players.isMultiple(of: 2) ? 0 : entry
+        // 奇數人短圖的上軌仍需避開起跑碰撞盒；把邊緣對到下軌網格，保留末幀換線的餘裕。
+        let alignOpening = (size == .xs && difficulty == .hard) ||
+            (size != .xs && height < 360 && attempt.isMultiple(of: 2))
+        let ceilingStart = players.isMultiple(of: 2) ? 0 : (alignOpening ? ceil(entry / 120) * 120 : entry)
         let shift = ceilingStart.truncatingRemainder(dividingBy: 120)
         let ceilingEnd = ceilingStart + floor((length - ceilingStart) / 120) * 120
         let finishX = min(CGFloat(columns * 120), ceilingEnd) - 30
@@ -1381,7 +1493,7 @@ struct MapRecipe: Sendable {
         // 矮三人圖的錯位格需要保留完整的第一段地形，重試時改提早上軌缺口。
         let tightLaunch = lowCompact && players == 3
         let varyGaps = compact && difficulty == .hard && !tightLaunch
-        let stagger: CGFloat = varyGaps && attempt > 5 ? 120 : 0
+        let stagger: CGFloat = varyGaps && (players == 4 || (players == 2 && lowCompact)) && attempt >= 4 ? 120 : 0
         let gapLead = compact
             ? 120 + max(0, -upperOffset) + stagger
             : 240 + CGFloat(((attempt - 1) / 4) % 3) * 120
@@ -1430,22 +1542,28 @@ struct MapRecipe: Sendable {
 
         // 同組沿同一 X 網格，缺口由同欄浮台承接；尾端放不下整組就停止。
         var boosts: [Int: Bool] = [:]
-        var onTop = Bool.random(using: &rng)
-        var availableX = runwayEnd
-        while availableX < finishX {
-            let gridShift = onTop ? shift : 0
-            let index = Int(ceil((availableX - gridShift) / 120))
-            let count = Self.boostLength(using: &rng)
-            let end = CGFloat((index + count) * 120) + gridShift
-            guard end <= finishX else { break }
-            for column in index..<(index + count) { boosts[column] = onTop }
-            availableX = end + CGFloat((spacing - 2) * 120)
-            onTop.toggle()
-        }
+        // 同一組的長度與間距沿用；重試時上下互換，避開末幀翻轉後太短的跑面。
+        let reuseBoosts = varyGaps && shift == 0 && attempt <= 8
+        if reuseBoosts && !compactBoosts.isEmpty {
+            boosts = attempt.isMultiple(of: 2) ? compactBoosts.mapValues { !$0 } : compactBoosts
+        } else {
+            var onTop = Bool.random(using: &rng)
+            var availableX = runwayEnd
+            while availableX < finishX {
+                let gridShift = onTop ? shift : 0
+                let index = Int(ceil((availableX - gridShift) / 120))
+                let count = Self.boostLength(using: &rng)
+                let end = CGFloat((index + count) * 120) + gridShift
+                guard end <= finishX else { break }
+                for column in index..<(index + count) { boosts[column] = onTop }
+                availableX = end + CGFloat((spacing - 2) * 120)
+                onTop.toggle()
+            }
 
-        if compact && (shift == 0 || compactCount == 2) && attempt <= 8 {
-            if compactBoosts.isEmpty { compactBoosts = boosts }
-            boosts = compactBoosts
+            if compact && (shift == 0 || compactCount == 2) && attempt <= 8 {
+                if compactBoosts.isEmpty { compactBoosts = boosts }
+                boosts = compactBoosts
+            }
         }
 
         // 浮台外側也能落腳。為其同側回軌留出整個角色寬度及翻轉餘裕。
@@ -1462,10 +1580,10 @@ struct MapRecipe: Sendable {
             if island.isMultiple(of: 2) { shallowFirst = Bool.random(using: &rng) }
             if let upperGap = gaps[column] {
                 let center = CGFloat(column * 120 + 60) + (upperGap ? shift : 0)
-                let shallow = compact ? island == (attempt > 3 && varyGaps ? 1 : gapColumns.count - 1) :
+                let shallow = compact ? island == (varyGaps && shift == 0 ? (attempt - 1) % gapColumns.count : gapColumns.count - 1) :
                     island > 0 && island.isMultiple(of: 2) == shallowFirst
                 let wideShoulder = Bool.random(using: &rng)
-                let depth: CGFloat = switch (size, difficulty) {
+                let desiredDepth: CGFloat = switch (size, difficulty) {
                 case (.xs, _):
                     height >= 360 ? (shallow ? 100 : 140) : min(shallow ? 100 : 140, height - (shallow ? 202 : 192))
                 case (_, .hard) where height < 360:
@@ -1473,6 +1591,11 @@ struct MapRecipe: Sendable {
                 case (_, .easy): min(height / 2, 156)
                 default: min(shallow ? 124 : 140, height - 172)
                 }
+                // XL 允許邊界孔時，先留一段可放入雙側入口的深浮台，再壓低高速段的飛行距離。
+                let chuteRoom = size == .extraLarge && difficulty != .easy && height >= 360
+                    && center < 2 * LowTolerancePolicy.minimumDistance
+                let depth = compact || center < LowTolerancePolicy.minimumDistance || chuteRoom
+                    ? desiredDepth : min(desiredDepth, 104)
                 func y(_ distance: CGFloat) -> CGFloat { upperGap ? distance : height - distance }
                 let firstTile = tiles.count
                 if upperGap { upperTracks.insert(firstTile) }
@@ -1750,8 +1873,9 @@ struct MapRecipe: Sendable {
                 let shelf = map.objects[rail[offset]]
                 let lip = map.objects[rail[offset - 1]].bounds
                 let upper = shelf.position.y < map.canvasHeight / 2
-                guard Self.adjacent(lip.maxX, x),
-                      abs(lip.midY - shelf.position.y) > Self.edgeTolerance else {
+                // 缺口後的首階也可能接到末幀翻轉。只跳過已屬於同一跑面的接縫。
+                guard !Self.adjacent(lip.maxX, x) ||
+                        abs(lip.midY - shelf.position.y) > Self.edgeTolerance else {
                     continue
                 }
                 var tail = offset
@@ -2190,6 +2314,15 @@ struct MapRecipe: Sendable {
                   }) else { return false }
             return true
         }
+        func cutsExitShort(_ level: Int, _ previous: Int, _ side: Int, _ column: Int) -> Bool {
+            guard level != previous, previous >= 0,
+                  let landing = exitShelves[side][column] else { return false }
+            let face = side == 0 ? landing.span.minY : height - landing.span.maxY
+            let distance = landing.exitClearance(outerFace: face, railFace: CGFloat(previous) * step + 40,
+                                                   parameters: parameters)
+                - RunSimulation.radius + LowToleranceScan.buffer
+            return left(column, upper: side == 0) < landing.span.maxX + distance
+        }
         func stair(_ a: Int, _ b: Int, _ c: Int) -> Bool {
             a >= 0 && b >= 0 && c >= 0 && (b - a) * (c - b) > 0
         }
@@ -2222,6 +2355,20 @@ struct MapRecipe: Sendable {
                         if channelStarts[column - 1] != nil || channelStarts[column - 2] != nil { covered |= 1 }
                         let gained = covered & ~before
                         var score = plan.score
+                        // 換線有一段飛行時間，優先讓對側台尾及浮台出口後的落點多續平一欄。
+                        if size != .xs {
+                            if cutsExitShort(t, b.top, 0, column) || cutsExitShort(d, b.bottom, 1, column) {
+                                score -= 4
+                            }
+                            let lowerEdge = b.bottom != a.bottom || earlier.bottom != a.bottom
+                            let upperEdge = b.top != a.top || earlier.top != a.top
+                            if b.top >= 0 && b.top != t && a.top != b.top && (a.top < 0 || lowerEdge) {
+                                score -= 3
+                            }
+                            if b.bottom >= 0 && b.bottom != d && a.bottom != b.bottom && (a.bottom < 0 || upperEdge) {
+                                score -= 3
+                            }
+                        }
                         // 優先讓兩面的退階落點續平，再依成圖幾何和實際重播驗證。
                         if shortDrop(from: a.top, onto: b.top, followedBy: t, speed: landingSpeeds[0][column]) {
                             score -= shortDropCost

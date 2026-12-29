@@ -982,6 +982,8 @@ final class GravityRunforgeTests: XCTestCase {
         var hasPurePlatform = false
         let samples: [(MapSizeOption, MapRecipe.Difficulty, UInt64)] = [
             (.small, .easy, 49), (.small, .normal, 49), (.small, .hard, 49), (.small, .easy, 56),
+            // 補上雙側單柱的實體場景，末幀翻轉檢查會改變原有種子的候選順序。
+            (.large, .hard, 51),
             (.extraLarge, .normal, 49), (.extraLarge, .hard, 49), (.extraLarge, .easy, 49)
         ]
         for (size, difficulty, seed) in samples {
@@ -2169,6 +2171,87 @@ final class GravityRunforgeTests: XCTestCase {
             XCTAssertTrue(sections([target[0]]).isEmpty, "沒有可起跳表面，不能當作低容錯的活路")
             XCTAssertEqual(sections([launch, target[1]]), [4380..<4440])
         }
+    }
+
+    func testLastSupportedFlipChecksRemainingRunwayAfterLanding() throws {
+        let height: CGFloat = 400
+        for mirrored in [false, true] {
+            func tile(_ x: CGFloat, _ y: CGFloat, _ kind: EditorObjectKind) -> EditorObject {
+                EditorObject(kind: kind, position: CGPoint(x: x, y: mirrored ? height - y : y), size: 20)
+            }
+            for (kind, speed, short) in [(EditorObjectKind.platform, 210, false), (.platform, 260, true), (.speed, 210, true)] {
+                let runway = [tile(4350, 50, .platform), tile(4410, 50, .platform), tile(4471.875, 50, .speed)]
+                let source = tile(4290, 290, kind)
+                let level = LevelDocument(name: "末幀翻轉", objects: [source] + runway, mapSize: .small, canvasHeight: height)
+                let rules = GameParameters(playerSpeed: speed, computerSpeed: speed)
+                let start = StartConfiguration(position: CGPoint(x: 4290, y: mirrored ? height - 266 : 266),
+                                               gravity: mirrored ? -1 : 1)
+                var run = try RunSimulation(level: level, isPractice: true, start: start, parameters: rules)
+                for _ in 0..<60 {
+                    var next = run
+                    next.step(RunSimulation.tick)
+                    if !next.grounded { break }
+                    run = next
+                }
+                XCTAssertTrue(run.grounded)
+                XCTAssertLessThan(run.position.x - RunSimulation.radius, source.bounds.maxX)
+                var later = run
+                later.step(RunSimulation.tick)
+                XCTAssertFalse(later.grounded)
+                run.flip()
+                for _ in 0..<120 where !run.grounded { run.step(RunSimulation.tick) }
+                XCTAssertTrue(run.grounded)
+                XCTAssertEqual(run.position.y, mirrored ? height - 74 : 74, accuracy: 0.000001)
+                XCTAssertEqual(runway.last!.bounds.maxX - run.position.x < 60, short)
+                var scan = LowToleranceScan(map: level, startX: 0, parameters: rules)
+                XCTAssertEqual(scan.sections, short ? [4320..<4501.875] : [])
+                let extra = tile(4531.875, 50, .platform)
+                scan.update(adding: [extra])
+                XCTAssertTrue(scan.sections.isEmpty)
+                scan.update(adding: [], removing: [extra])
+                XCTAssertEqual(scan.sections.isEmpty, !short)
+                if !short {
+                    let boost = tile(4230, 290, .speed)
+                    scan.update(adding: [boost])
+                    XCTAssertEqual(scan.sections, [4320..<4501.875], "前一格加速離開後仍有餘速")
+                    scan.update(adding: [], removing: [boost])
+                    XCTAssertTrue(scan.sections.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testLastFlipCarriesBoostAcrossScanColumns() {
+        func tile(_ x: CGFloat, _ y: CGFloat, _ kind: EditorObjectKind = .platform) -> EditorObject {
+            EditorObject(kind: kind, position: CGPoint(x: x, y: y), size: 20)
+        }
+        let approach = (0..<12).map { tile(4290 - CGFloat($0 * 60), 290) }
+        let shelf = [tile(4355, 50), tile(4415, 50), tile(4475, 50, .speed)]
+        let level = LevelDocument(name: "長加速引道", objects: approach + shelf, mapSize: .small, canvasHeight: 400)
+        let rules = GameParameters(playerSpeed: 240, computerSpeed: 240)
+        var scan = LowToleranceScan(map: level, startX: 0, parameters: rules)
+        XCTAssertTrue(scan.sections.isEmpty)
+        let boost = tile(3570, 290, .speed)
+        scan.update(adding: [boost])
+        XCTAssertEqual(scan.sections, [4325..<4505])
+        scan.update(adding: [], removing: [boost])
+        XCTAssertTrue(scan.sections.isEmpty)
+    }
+
+    func testLastFlipKeepsDistanceSpeedAboveInitialLimit() {
+        let source = EditorObject(kind: .platform, position: CGPoint(x: 4290, y: 290), size: 20)
+        let runway = [4350.0, 4410, 4471.875, 4531.875].map {
+            EditorObject(kind: .platform, position: CGPoint(x: $0, y: 50), size: 20)
+        }
+        let level = LevelDocument(name: "飛行跨過加速門檻", objects: [source] + runway, mapSize: .small, canvasHeight: 400)
+        var rules = GameParameters(playerSpeed: 300, computerSpeed: 300)
+        rules.accelerationStart = 0
+        rules.accelerationIncrement = 120
+        rules.baseSpeedLimit = 600
+        rules.accelerationInterval = 5000
+        XCTAssertTrue(LowToleranceScan(map: level, startX: 400, parameters: rules).sections.isEmpty)
+        rules.accelerationInterval = 3940
+        XCTAssertEqual(LowToleranceScan(map: level, startX: 400, parameters: rules).sections, [4320..<4561.875])
     }
 
     func testLowToleranceDoesNotCountBoundaryDeathChute() {
