@@ -1892,6 +1892,7 @@ final class GravityRunforgeTests: XCTestCase {
         var lengths = Set<Int>()
         var signatures = Set<[EditorObjectKind]>()
         var compactRows = 0, lowRows = 0, longRows = 0
+        var switchedRows = false
         for (size, difficulty, viewport, players, seed) in samples {
             let context = "\(size) \(difficulty) \(viewport) \(players)人 seed=\(seed)"
             let recipe = MapRecipe(name: "中間連續地形", players: players, size: size, difficulty: difficulty)
@@ -1935,7 +1936,49 @@ final class GravityRunforgeTests: XCTestCase {
             if size == .xs { compactRows += rows.count }
             if viewport == low { lowRows += rows.count }
             if size == .extraLarge { longRows += rows.count }
-            XCTAssertLessThanOrEqual(rows.count, size == .xs ? 1 : size == .extraLarge ? 5 : 3, context)
+            let baseLimit = size == .xs ? 1 : size == .extraLarge ? 5 : size == .medium ? 3 : 2
+            let extra = size == .xs || viewport == low ? 0 : 2
+            XCTAssertLessThanOrEqual(rows.count, baseLimit + extra, context)
+            // 從成圖辨識上下外軌間的兩排，在重疊區實際翻轉並落到另一排。
+            let spans = rows.map { row in
+                row.tracks.reduce(CGRect.null) { $0.union($1.bounds) }
+            }
+            for top in spans {
+                let partners = spans.filter { other in
+                    other != top && min(top.maxX, other.maxX) > max(top.minX, other.minX)
+                }
+                XCTAssertLessThanOrEqual(partners.count, 1, context)
+                guard let bottom = partners.first, bottom.midY >= top.midY else { continue }
+                let left = max(top.minX, bottom.minX)
+                let right = min(top.maxX, bottom.maxX)
+                XCTAssertGreaterThanOrEqual(bottom.minY - top.maxY, 40, context)
+                XCTAssertGreaterThanOrEqual(right - left, 120, context)
+                XCTAssertNotEqual(top.minX, bottom.minX, context)
+                for fromTop in [true, false] {
+                    let y = fromTop ? top.maxY + RunSimulation.radius : bottom.minY - RunSimulation.radius
+                    let point = CGPoint(x: left + RunSimulation.radius + 2, y: y)
+                    let start = StartConfiguration(position: point, gravity: fromTop ? -1 : 1)
+                    var run = try RunSimulation(level: map, start: start, initialViewportWidth: viewport.width,
+                                                parameters: rules)
+                    let source = fromTop ? top : bottom
+                    XCTAssertTrue(run.grounded && !run.isBlocked && run.status == .running, context)
+                    XCTAssertEqual(run.gravity, fromTop ? -1 : 1, context)
+                    XCTAssertEqual(fromTop ? run.playerBounds.minY : run.playerBounds.maxY,
+                                   fromTop ? source.maxY : source.minY, accuracy: 0.000001, context)
+                    XCTAssertTrue(source.minX < run.position.x && run.position.x < source.maxX, context)
+                    run.flip()
+                    XCTAssertEqual(run.gravity, fromTop ? 1 : -1, context)
+                    for _ in 0..<240 {
+                        run.step(RunSimulation.tick)
+                        if run.grounded || run.isBlocked || run.status != .running || run.position.x >= right { break }
+                    }
+                    XCTAssertTrue(run.grounded && !run.isBlocked && run.status == .running, context)
+                    XCTAssertLessThan(run.position.x, right, context)
+                    XCTAssertEqual(fromTop ? run.playerBounds.maxY : run.playerBounds.minY,
+                                   fromTop ? bottom.minY : top.maxY, accuracy: 0.000001, context)
+                }
+                switchedRows = true
+            }
             for (row, stop) in rows {
                 let last = try XCTUnwrap(row.last, context)
                 let material = row.map(\.kind)
@@ -1970,6 +2013,7 @@ final class GravityRunforgeTests: XCTestCase {
                 }
             }
         }
+        XCTAssertTrue(switchedRows, "生成圖須能在兩條中排之間翻轉落地")
         XCTAssertGreaterThan(compactRows, 0, "短圖需確實保留中間排")
         XCTAssertGreaterThan(lowRows, 0, "矮圖需確實保留中間排")
         XCTAssertGreaterThan(longRows, 0, "長圖存點驗證後需確實保留中間排")

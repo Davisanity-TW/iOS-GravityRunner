@@ -2544,6 +2544,28 @@ struct MapRecipe: Sendable {
             return continuousRail(from: entry, through: run.position.x, upper: upper) != nil
         }
 
+        // 兩排的相向跑面都要能在重疊區翻轉落地，不能只靠外軌繞過。
+        func canSwitchRows(_ first: CGRect, _ second: CGRect) -> Bool {
+            let top = first.minY < second.minY ? first : second
+            let bottom = first.minY < second.minY ? second : first
+            let left = max(top.minX, bottom.minX)
+            let right = min(top.maxX, bottom.maxX)
+            let x = left + RunSimulation.radius + 2
+            return rules.allSatisfy { parameters in
+                [true, false].allSatisfy { fromTop in
+                    let source = fromTop ? top : bottom
+                    let target = fromTop ? bottom : top
+                    let y = fromTop ? source.maxY + RunSimulation.radius : source.minY - RunSimulation.radius
+                    guard var run = start(CGPoint(x: x, y: y), upper: fromTop, rules: parameters),
+                          attached(run, to: source, upper: fromTop) else { return false }
+                    run.flip()
+                    return advance(&run) {
+                        $0.isBlocked || $0.position.x >= right || attached($0, to: target, upper: !fromTop)
+                    } && !run.isBlocked && run.position.x < right
+                }
+            }
+        }
+
         func flipAcross(_ span: CGRect, fromUpper upper: Bool, rules: GameParameters) -> Bool {
             // 從缺口前仍可附著的外軌翻轉，不能靠撞到新圖案後再脫困。
             return stride(from: CGFloat(50), through: 210, by: 10).contains { lead in
@@ -3138,21 +3160,42 @@ struct MapRecipe: Sendable {
             let count = UInt64(range.upperBound - range.lowerBound + 1)
             return range.lowerBound + Int(rng.next().multipliedFullWidth(by: count).high)
         }
-        for _ in 0..<(short ? 128 : 192) {
-            if placementStopped() || pending.count == rowLimit { break }
-            let count = middleChoice(in: 2...maximumLength, using: &rng)
+        // 先鋪分散的中排，再利用同區另一側的空間。每個區域至多補一排。
+        var bases: [CGRect] = []
+        let attempts = short ? 128 : 192
+        var extraRows = 0
+        for attempt in 0..<(attempts + (short ? 0 : rowLimit)) {
+            if placementStopped() || extraRows == 2 { break }
+            let partner = attempt >= attempts
+            let x: CGFloat
+            let count: Int
+            if partner {
+                let index = attempt - attempts
+                guard index < bases.count else { break }
+                let base = bases[index]
+                count = base.width >= 3 * Self.trackWidth ? 2 : 3
+                // 保留至少兩格重疊，並錯開端點讓角色能從一側進入。
+                x = base.minX + (count == 2 ? Self.trackWidth : -Self.trackWidth)
+                guard x >= playable.lowerBound + 2 * radius,
+                      x + CGFloat(count) * Self.trackWidth <= playable.upperBound - 2 * radius else { continue }
+            } else {
+                if bases.count == rowLimit { continue }
+                count = middleChoice(in: 2...maximumLength, using: &rng)
+                let last = Int(floor((playable.upperBound - CGFloat(count) * Self.trackWidth - 2 * radius) / Self.tileSize))
+                guard last >= first else { continue }
+                x = CGFloat(middleChoice(in: first...last, using: &rng)) * Self.tileSize
+                let center = x + CGFloat(count) * Self.trackWidth / 2
+                guard bases.allSatisfy({ abs($0.midX - center) >= 540 }) else { continue }
+            }
             let width = CGFloat(count) * Self.trackWidth
-            let last = Int(floor((playable.upperBound - width - 2 * radius) / Self.tileSize))
-            guard last >= first else { continue }
-            let x = CGFloat(middleChoice(in: first...last, using: &rng)) * Self.tileSize
-            guard pending.allSatisfy({ abs($0.x - (x + width / 2)) >= 540 }) else { continue }
             let stopAbove = Bool.random(using: &rng)
-            // 低視窗的中排若加尾擋，可能只剩一個孤立的短柱，改保留兩面都能通行的平排。
-            // 矮圖只保留上下都能通行的中排，避免短尾擋變成孤立的危險物。
-            let hasStop = Bool.random(using: &rng) && height >= 360
+            let hasStop = !partner && Bool.random(using: &rng) && height >= 360
             let stopOffset = stopAbove ? -Self.tileSize : Self.tileSize
-            let nearby = (Int(floor((x - 2 * radius) / 120))...Int(floor((x + width + 2 * radius) / 120)))
+            var nearby = (Int(floor((x - 2 * radius) / 120))...Int(floor((x + width + 2 * radius) / 120)))
                 .flatMap { byColumn[$0, default: []] }
+            if partner {
+                nearby += pending.flatMap { $0.added.map(\.bounds) }
+            }
             // 只針對尾擋保留額外淨空，不讓這一塊限制整排的可用高度。
             let slots = verticalOffsets.compactMap { offset -> (span: CGRect, room: CGRect, stopRoom: CGRect)? in
                 let span = CGRect(x: x, y: height / 2 + CGFloat(offset) * 10 - Self.tileSize / 2,
@@ -3183,7 +3226,8 @@ struct MapRecipe: Sendable {
             }
             let added = row + (stop.map { [$0] } ?? [])
             let ids = Set(added.map(\.id))
-            _ = propose(added, at: span.midX) { scene in
+            let pairedSpan = partner ? bases[attempt - attempts] : nil
+            let placed = propose(added, at: span.midX) { scene in
                 let neighbors = scene.map.objects.filter { !ids.contains($0.id) }
                 guard !neighbors.contains(where: {
                     !$0.bounds.intersection(room).isEmpty || !$0.bounds.intersection(stopRoom).isEmpty
@@ -3202,6 +3246,10 @@ struct MapRecipe: Sendable {
                     }
                     guard edge >= span.maxX - Self.edgeTolerance else { return false }
                 }
+                if let pairedSpan {
+                    guard neighbors.contains(where: { Self.isTrack($0) && pairedSpan.contains($0.bounds) }),
+                          scene.canSwitchRows(pairedSpan, span) else { return false }
+                }
                 guard stop != nil, let support = row.last else { return true }
                 // 尾擋只伸出一面。以實際材質滑到擋塊，從已卡住的狀態翻離。
                 let approachX = support.bounds.minX + radius + 2
@@ -3213,6 +3261,9 @@ struct MapRecipe: Sendable {
                     return scene.advance(&run, until: { $0.playerBounds.minX >= span.maxX }) &&
                         !run.isBlocked && run.status == .running
                 }
+            }
+            if placed {
+                if partner { extraRows += 1 } else { bases.append(span) }
             }
         }
         commit(pending[...], by: middleEnd)
