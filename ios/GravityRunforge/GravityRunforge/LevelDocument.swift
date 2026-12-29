@@ -197,7 +197,7 @@ extension Array where Element == EditorObject {
 }
 
 enum RunBackdrop: String, Codable, CaseIterable {
-    case random, city, orbit, desert
+    case random, city, orbit, desert, aurora, abyss
 
     var title: String {
         switch self {
@@ -205,11 +205,13 @@ enum RunBackdrop: String, Codable, CaseIterable {
         case .city: "霓光城"
         case .orbit: "星環港"
         case .desert: "赤沙遺跡"
+        case .aurora: "極光哨站"
+        case .abyss: "緋紅深海"
         }
     }
 
     func resolved() -> Self {
-        self == .random ? [Self.city, .orbit, .desert].randomElement() ?? .city : self
+        self == .random ? Self.allCases.filter { $0 != .random }.randomElement() ?? .city : self
     }
 
     var assetName: String {
@@ -217,6 +219,8 @@ enum RunBackdrop: String, Codable, CaseIterable {
         case .city, .random: "RunCity"
         case .orbit: "RunOrbit"
         case .desert: "RunDesert"
+        case .aurora: "RunAurora"
+        case .abyss: "RunAbyss"
         }
     }
 }

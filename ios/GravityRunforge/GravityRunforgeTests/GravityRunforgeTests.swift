@@ -236,8 +236,10 @@ final class GravityRunforgeTests: XCTestCase {
             LevelDocument(name: choice.title, objects: [], canvasHeight: 402, backdrop: choice)
         }
         try store.save(maps)
-        XCTAssertEqual(try store.load().map(\.backdrop), RunBackdrop.allCases)
+        let restored = try store.load()
+        XCTAssertEqual(restored.count, maps.count)
         for map in maps {
+            XCTAssertEqual(restored.first { $0.id == map.id }?.backdrop, map.backdrop)
             try store.saveDraft(map)
             XCTAssertEqual(try store.loadDraft()?.backdrop, map.backdrop)
             let selected = map.backdrop.resolved()
