@@ -75,6 +75,7 @@ final class GameScene: SKScene {
     private let message = SKLabelNode(fontNamed: "Menlo-Bold")
     private var lastUpdate: TimeInterval?
     private var runningFramePhase: TimeInterval = 0
+    private(set) var exitAnimation: RunnerExitAnimation?
     private var active = false
     private var checkpointValidationTask: Task<Void, Never>?
     private var waitingForCheckpointRestart = false
@@ -182,22 +183,26 @@ final class GameScene: SKScene {
         lastUpdate = nil
     }
 
-    func activate() {
+    func activate() { activate(at: CACurrentMediaTime()) }
+
+    func activate(at time: TimeInterval) {
         guard active, !waitingForCheckpointRestart else { return }
         let wasRunning = run?.status == .running
+        let wasExiting = exitAnimation?.isComplete == false
         // 輸入與畫面共用單調時鐘，先補跑到點擊時刻再判斷能否翻轉。
-        advance(to: CACurrentMediaTime())
-        guard let run else { return }
+        advance(to: time)
+        defer { render() }
+        guard let run, !wasExiting else { return }
         if wasRunning {
             // 補跑時若剛好結束，保留終局畫面，下一次點擊才重試。
             if run.status == .running { self.run?.flip() }
         } else if run.status == .won { restartFromBeginning() }
         else { restartFromCheckpoint() }
-        render()
     }
 
     func restartFromCheckpoint() {
         waitingForCheckpointRestart = run?.restart() == false
+        if !waitingForCheckpointRestart { exitAnimation = nil }
         lastUpdate = nil
         runningFramePhase = 0
         render()
@@ -210,6 +215,7 @@ final class GameScene: SKScene {
         run = try? RunSimulation(level: level, isPractice: isPractice, section: section, start: start,
                                  initialViewportWidth: size.width, parameters: parameters)
         waitingForCheckpointRestart = false
+        exitAnimation = nil
         prepareCheckpoints()
         lastUpdate = nil
         runningFramePhase = 0
@@ -227,29 +233,35 @@ final class GameScene: SKScene {
         render()
     }
 
-    private func advance(to time: TimeInterval) {
-        guard time.isFinite, !waitingForCheckpointRestart else { return }
-        if let lastUpdate {
-            guard time >= lastUpdate else { return }
-            let elapsed = min(time - lastUpdate, 0.1)
-            let previous = run?.soundEvents
-            run?.step(elapsed)
-            if let previous, let run {
-                GameAudio.shared.playChanges(from: previous, to: run.soundEvents)
-            }
-            if let run, run.status == .running, run.grounded || run.isBlocked {
-                // 側撞時位置會停住，跑步影格仍依時間推進。
-                let framesPerSecond = Double(run.speed) / 15
-                runningFramePhase = (runningFramePhase + elapsed * framesPerSecond)
-                    .truncatingRemainder(dividingBy: Double(runningFrames.count))
-            }
+    func advance(to time: TimeInterval) {
+        guard active, time.isFinite, !waitingForCheckpointRestart else { return }
+        guard let lastUpdate else {
+            self.lastUpdate = time
+            return
         }
-        lastUpdate = time
+        guard time >= lastUpdate else { return }
+        self.lastUpdate = time
+        let elapsed = min(time - lastUpdate, 0.1)
+        if exitAnimation != nil {
+            exitAnimation?.advance(elapsed, viewportHeight: size.height)
+            return
+        }
+        let previous = run?.soundEvents
+        run?.step(elapsed)
+        guard let previous, let run else { return }
+        GameAudio.shared.playChanges(from: previous, to: run.soundEvents)
+        exitAnimation = RunnerExitAnimation(run)
+        if run.status == .running, run.grounded || run.isBlocked {
+            // 側撞時位置會停住，跑步影格仍依時間推進。
+            let framesPerSecond = Double(run.speed) / 15
+            runningFramePhase = (runningFramePhase + elapsed * framesPerSecond)
+                .truncatingRemainder(dividingBy: Double(runningFrames.count))
+        }
     }
 
     private func render() {
         guard let run else { return }
-        player.render(run, animationPhase: runningFramePhase)
+        player.render(run, animationPhase: runningFramePhase, exitAnimation: exitAnimation)
         followCamera.position = CGPoint(
             x: run.cameraCenterX,
             y: run.level.canvasHeight / 2)
@@ -260,7 +272,7 @@ final class GameScene: SKScene {
         }
         switch run.status {
         case .running: message.text = run.isBlocked ? "被擋住了 · 翻轉脫困" : "點擊翻轉重力"
-        case .dead: message.text = "失敗了 · 點擊從檢查點重試"
+        case .dead: message.text = exitAnimation?.isComplete == false ? nil : "失敗了 · 點擊從檢查點重試"
         case .won: message.text = "通關！· 點擊再玩一次"
         }
     }
@@ -320,6 +332,35 @@ final class RunBackdropLayer: SKNode {
     }
 }
 
+private let runnerSpriteHeight: CGFloat = 34
+
+struct RunnerExitAnimation {
+    private(set) var position: CGPoint
+    private(set) var velocity: CGVector
+    private(set) var isComplete = false
+    private let gravity: CGFloat
+
+    init?(_ run: RunSimulation) {
+        guard let velocity = run.verticalExitVelocity else { return nil }
+        position = run.position
+        self.velocity = velocity
+        gravity = run.gravity
+    }
+
+    mutating func advance(_ elapsed: TimeInterval, viewportHeight: CGFloat) {
+        guard !isComplete, elapsed.isFinite, elapsed > 0 else { return }
+        let dt = CGFloat(elapsed)
+        let acceleration = gravity * RunSimulation.gravityAcceleration
+        position.x += velocity.dx * dt
+        position.y += (velocity.dy + acceleration * dt / 2) * dt
+        velocity.dy += acceleration * dt
+
+        // 貼圖從靴底往反重力方向伸出，最後離場的是頭頂的邊。
+        let trailingY = position.y - gravity * (runnerSpriteHeight - RunSimulation.radius)
+        isComplete = gravity > 0 ? trailingY >= viewportHeight : trailingY <= 0
+    }
+}
+
 @MainActor
 final class RunnerNode: SKNode {
     private let runnerSprite = SKSpriteNode()
@@ -338,20 +379,22 @@ final class RunnerNode: SKNode {
         runnerSprite.shader = palette.makeShader()
     }
 
-    func render(_ run: RunSimulation, animationPhase: TimeInterval) {
-        position = CGPoint(x: run.position.x, y: run.level.canvasHeight - run.position.y)
+    func render(_ run: RunSimulation, animationPhase: TimeInterval,
+                exitAnimation: RunnerExitAnimation? = nil, hidesOtherDeaths: Bool = false) {
+        let mapPosition = exitAnimation?.position ?? run.position
+        position = CGPoint(x: mapPosition.x, y: run.level.canvasHeight - mapPosition.y)
         yScale = run.gravity > 0 ? 1 : -1
-        let texture = run.grounded || (run.status == .running && run.isBlocked)
-            ? RunnerArt.runningFrames[Int(animationPhase)]
-            : RunnerArt.fallingFrame
+        isHidden = exitAnimation?.isComplete ?? (hidesOtherDeaths && run.status == .dead)
+        let usesRunningFrame = exitAnimation == nil && (run.grounded || (run.status == .running && run.isBlocked))
+        let texture = usesRunningFrame ? RunnerArt.runningFrames[Int(animationPhase)] : RunnerArt.fallingFrame
         if runnerSprite.texture !== texture {
             runnerSprite.texture = texture
             let size = texture.size()
-            let height: CGFloat = 34
+            let height = runnerSpriteHeight
             runnerSprite.size = CGSize(width: height * size.width / max(1, size.height), height: height)
         }
         runnerSprite.color = .systemRed
-        runnerSprite.colorBlendFactor = run.status == .dead ? 0.55 : 0
+        runnerSprite.colorBlendFactor = run.status == .dead && exitAnimation == nil ? 0.55 : 0
     }
 }
 

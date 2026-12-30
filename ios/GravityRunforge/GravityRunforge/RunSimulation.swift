@@ -159,6 +159,7 @@ struct RunSimulation: Sendable {
     private(set) var position: CGPoint
     private(set) var worldProgress: CGFloat
     private(set) var status: Status = .running
+    private(set) var verticalExitVelocity: CGVector?
     private(set) var finishFraction: CGFloat?
     private(set) var gravity: CGFloat
     private(set) var grounded = true
@@ -417,6 +418,7 @@ struct RunSimulation: Sendable {
             bonusSpeed = practiceStart.bonusSpeed
             onSpeedSurface = practiceStart.onSpeedSurface
             status = .running
+            verticalExitVelocity = nil
             isBlocked = false
             accumulatedTime = 0
             followPracticePlayer()
@@ -444,6 +446,7 @@ struct RunSimulation: Sendable {
         verticalSpeed = respawn.verticalSpeed
         grounded = respawn.grounded
         status = .running
+        verticalExitVelocity = nil
         isBlocked = false
         bonusSpeed = 0
         onSpeedSurface = false
@@ -802,8 +805,12 @@ struct RunSimulation: Sendable {
         updateSpeedSupport(speedSupport, touchedDuringStep: touchedSpeed, rankBonus: rankBonus)
         if isPractice { followPracticePlayer() }
         guard isPractice || playerBounds.maxX > visibleLeft,
-              playerBounds.minX >= 0, playerBounds.maxX <= level.dimensions.width,
-              playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
+              playerBounds.minX >= 0, playerBounds.maxX <= level.dimensions.width else {
+            status = .dead; return
+        }
+        guard playerBounds.minY >= 0, playerBounds.maxY <= level.dimensions.height else {
+            // 只把死亡步的速度交給畫面；物理與標記判定仍在原本的邊界停止。
+            verticalExitVelocity = CGVector(dx: (position.x - old.midX) / dt, dy: verticalSpeed)
             status = .dead; return
         }
         let contacts = markers.filter { $0.bounds(inMapHeight: level.canvasHeight).intersects(playerBounds) }

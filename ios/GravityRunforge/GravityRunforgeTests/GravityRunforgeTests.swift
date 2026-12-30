@@ -229,6 +229,47 @@ final class DistanceSpeedTests: XCTestCase {
 }
 
 final class GravityRunforgeTests: XCTestCase {
+    @MainActor
+    func testFallExitKeepsSpriteVisibleUntilLastEdgeClearsBothBorders() throws {
+        let level = LevelDocument(name: "Exit", objects: [], canvasHeight: 320)
+        for gravity in [CGFloat(1), -1] {
+            for practice in [false, true] {
+                let start = StartConfiguration(position: CGPoint(x: 200, y: 160), gravity: gravity)
+                var run = try RunSimulation(level: level, isPractice: practice, start: start)
+                for _ in 0..<180 where run.status == .running { run.step(RunSimulation.tick) }
+                XCTAssertEqual(run.status, .dead)
+                let impact = run.position
+                var exit = try XCTUnwrap(RunnerExitAnimation(run))
+                exit.advance(0, viewportHeight: level.canvasHeight)
+                XCTAssertEqual(exit.position, impact)
+                let runner = RunnerNode()
+                var visibleFrames = 0
+                for _ in 0..<120 {
+                    runner.render(run, animationPhase: 0, exitAnimation: exit, hidesOtherDeaths: true)
+                    let bounds = runner.calculateAccumulatedFrame()
+                    let outside = gravity > 0 ? bounds.maxY <= 0 : bounds.minY >= level.canvasHeight
+                    XCTAssertEqual(runner.isHidden, outside)
+                    if exit.isComplete { break }
+                    visibleFrames += 1
+                    let previous = exit.position
+                    exit.advance(1.0 / 120, viewportHeight: level.canvasHeight)
+                    XCTAssertGreaterThan((exit.position.y - previous.y) * gravity, 0)
+                }
+                XCTAssertGreaterThan(visibleFrames, 1)
+                XCTAssertTrue(exit.isComplete)
+                run.flip()
+                run.step(RunSimulation.tick)
+                XCTAssertEqual(run.position, impact)
+                XCTAssertEqual(run.gravity, gravity)
+                _ = run.restart()
+                XCTAssertEqual(run.status, .running)
+                XCTAssertNil(RunnerExitAnimation(run))
+                runner.render(run, animationPhase: 0)
+                XCTAssertFalse(runner.isHidden)
+            }
+        }
+    }
+
     func testMapDifficultySurvivesDraftAndNamedSaveAndDefaultsForLegacyMaps() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3377,6 +3418,65 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(race.players[lower].status, .running)
         for _ in 0..<600 where race.phase == .running { race.advance(RunSimulation.tick) }
         XCTAssertEqual(race.phase, .finished(winners: [lower]))
+    }
+
+    @MainActor
+    func testFallExitSceneIgnoresEarlyRetryThenRestarts() throws {
+        let level = LevelDocument(name: "Exit", objects: [], canvasHeight: 320)
+        let start = StartConfiguration(position: CGPoint(x: 425, y: 160), gravity: 1)
+        let scene = GameScene(level: level, start: start)
+        scene.resizeViewport(CGSize(width: 850, height: 320))
+        scene.setActive(true)
+        var time = 0.0
+        for _ in 0..<180 where scene.exitAnimation == nil {
+            time += 1.0 / 120
+            scene.advance(to: time)
+        }
+        XCTAssertFalse(try XCTUnwrap(scene.exitAnimation).isComplete)
+        scene.activate(at: time + 0.001)
+        XCTAssertNotNil(scene.exitAnimation)
+        for index in 1...10 { scene.advance(to: time + Double(index) / 20) }
+        XCTAssertTrue(try XCTUnwrap(scene.exitAnimation).isComplete)
+        scene.activate(at: time + 0.6)
+        XCTAssertNil(scene.exitAnimation)
+    }
+
+    @MainActor
+    func testFallExitRaceWaitsForLastSpriteAndFreezesOnPause() throws {
+        // 同一排平台的兩面對稱起跑，確保兩人都從缺口出界，不會撞到另一排。
+        var level = makeLevel()
+        level.objects.removeAll { $0.kind == .finish || $0.position.y > 160 }
+        for i in level.objects.indices { level.objects[i].position.y = 160 }
+        level.objects.append(EditorObject(kind: .finish, position: CGPoint(x: 1600, y: 120),
+                                          spansMapHeight: true))
+        let starts = try level.startConfigurations(x: 300)
+        XCTAssertEqual(starts.count, 2)
+        var race = try LocalRace(level: level, starts: starts)
+        race.press(player: 0)
+        race.press(player: 1)
+        race.advance(3)
+        // 兩人朝外翻轉，避免離開平台後相互支撐。
+        race.press(player: 0)
+        race.press(player: 1)
+        let scene = LocalRaceScene(race: race)
+        var time = 0.0
+        for _ in 0..<900 {
+            time += 1.0 / 60
+            scene.advance(to: time)
+            if scene.exitAnimations.allSatisfy({ $0 != nil }) { break }
+        }
+        let last = try XCTUnwrap(scene.exitAnimations.compactMap { $0 }.first { !$0.isComplete })
+        XCTAssertEqual(scene.presentedPhase, .running)
+        scene.setActive(false)
+        scene.advance(to: time + 2)
+        scene.setActive(true)
+        scene.advance(to: time + 3)
+        XCTAssertTrue(scene.exitAnimations.contains { $0?.position == last.position })
+        for index in 1...60 { scene.advance(to: time + 3 + Double(index) / 60) }
+        XCTAssertTrue(scene.exitAnimations.allSatisfy { $0?.isComplete == true })
+        guard case .finished = scene.presentedPhase else { return XCTFail("未結算") }
+        scene.restart()
+        XCTAssertTrue(scene.exitAnimations.allSatisfy { $0 == nil })
     }
 
     func testPlayersEliminatedOnSameTickTieWhenNoOneFinishes() throws {

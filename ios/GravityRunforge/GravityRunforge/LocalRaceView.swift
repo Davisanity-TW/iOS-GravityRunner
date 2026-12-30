@@ -464,16 +464,24 @@ private struct LocalRaceTouchView: UIViewRepresentable {
     }
 }
 
-private final class LocalRaceScene: SKScene {
+final class LocalRaceScene: SKScene {
     var onChange: ((LocalRace.Phase, Set<Int>) -> Void)?
     private let initialRace: LocalRace
     private let makeRace: (() -> LocalRace?)?
     private var race: LocalRace
     var readyPlayers: Set<Int> { race.ready }
+    var presentedPhase: LocalRace.Phase {
+        // 名次由物理當下決定，等仍在畫面上的離場動畫播完才公布。
+        if case .finished = race.phase, exitAnimations.contains(where: { $0?.isComplete == false }) {
+            return .running
+        }
+        return race.phase
+    }
     private let followCamera = SKCameraNode()
     private let backdropLayer: RunBackdropLayer
     private let runners: [RunnerNode]
     private var animationPhases: [TimeInterval]
+    private(set) var exitAnimations: [RunnerExitAnimation?]
     private var lastUpdate: TimeInterval?
     private var active = true
 
@@ -484,6 +492,7 @@ private final class LocalRaceScene: SKScene {
         backdropLayer = RunBackdropLayer(choice: race.level.backdrop)
         runners = race.players.map { _ in RunnerNode() }
         animationPhases = Array(repeating: 0, count: race.players.count)
+        exitAnimations = Array(repeating: nil, count: race.players.count)
         super.init(size: CGSize(width: 850, height: race.level.canvasHeight))
         scaleMode = .aspectFit
         backgroundColor = SKColor(red: 0.02, green: 0.05, blue: 0.09, alpha: 1)
@@ -517,15 +526,16 @@ private final class LocalRaceScene: SKScene {
         lastUpdate = nil
     }
 
-    func press(_ players: [Int]) {
+    func press(_ players: [Int]) { press(players, at: CACurrentMediaTime()) }
+
+    func press(_ players: [Int], at time: TimeInterval) {
         guard active else { return }
-        let phase = race.phase
+        let phase = presentedPhase
         let ready = race.ready
-        let time = CACurrentMediaTime()
         advance(to: time)
         for player in players { race.press(player: player) }
-        if phase != race.phase || ready != race.ready { onChange?(race.phase, race.ready) }
         render()
+        if phase != presentedPhase || ready != race.ready { onChange?(presentedPhase, race.ready) }
     }
 
     func restart(readyToStart: Bool = false) {
@@ -540,9 +550,10 @@ private final class LocalRaceScene: SKScene {
         }
         race.setViewportWidth(size.width)
         animationPhases = Array(repeating: 0, count: runners.count)
+        exitAnimations = Array(repeating: nil, count: runners.count)
         lastUpdate = nil
-        onChange?(race.phase, race.ready)
         render()
+        onChange?(presentedPhase, race.ready)
     }
 
     func completeStartCountdown() {
@@ -554,10 +565,10 @@ private final class LocalRaceScene: SKScene {
 
     override func update(_ currentTime: TimeInterval) {
         guard active else { return }
-        let phase = race.phase
+        let phase = presentedPhase
         advance(to: CACurrentMediaTime())
-        if phase != race.phase { onChange?(race.phase, race.ready) }
         render()
+        if phase != presentedPhase { onChange?(presentedPhase, race.ready) }
     }
 
     // 同一幀多人同時踩到方塊或抵達終點，合併成一次音效。
@@ -568,19 +579,25 @@ private final class LocalRaceScene: SKScene {
         }
     }
 
-    private func advance(to time: TimeInterval) {
+    func advance(to time: TimeInterval) {
+        guard active, time.isFinite, time >= (lastUpdate ?? time) else { return }
         defer { lastUpdate = time }
         guard let lastUpdate else { return }
         let elapsed = time - lastUpdate
         let wasRunning = race.phase == .running
         let previous = raceSounds
         race.advance(elapsed)
-        guard wasRunning else { return }
-        GameAudio.shared.playChanges(from: previous, to: raceSounds)
+        if wasRunning { GameAudio.shared.playChanges(from: previous, to: raceSounds) }
+        let animationElapsed = min(elapsed, 0.1)
         for index in runners.indices {
             let player = race.players[index]
-            guard player.status == .running, player.grounded || player.isBlocked else { continue }
-            animationPhases[index] = (animationPhases[index] + min(elapsed, 0.1) * Double(player.speed) / 15)
+            if exitAnimations[index] != nil {
+                exitAnimations[index]?.advance(animationElapsed, viewportHeight: size.height)
+            } else if wasRunning {
+                exitAnimations[index] = RunnerExitAnimation(player)
+            }
+            guard wasRunning, player.status == .running, player.grounded || player.isBlocked else { continue }
+            animationPhases[index] = (animationPhases[index] + animationElapsed * Double(player.speed) / 15)
                 .truncatingRemainder(dividingBy: Double(RunnerArt.runningFrames.count))
         }
     }
@@ -589,9 +606,8 @@ private final class LocalRaceScene: SKScene {
         followCamera.position = CGPoint(x: race.worldProgress + size.width / 2, y: size.height / 2)
         backdropLayer.update(viewport: size, progress: race.worldProgress)
         for index in runners.indices {
-            let player = race.players[index]
-            runners[index].isHidden = player.status == .dead
-            runners[index].render(player, animationPhase: animationPhases[index])
+            runners[index].render(race.players[index], animationPhase: animationPhases[index],
+                                  exitAnimation: exitAnimations[index], hidesOtherDeaths: true)
         }
     }
 }
