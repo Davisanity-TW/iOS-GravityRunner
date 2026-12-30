@@ -473,6 +473,41 @@ final class GravityRunforgeTests: XCTestCase {
         XCTAssertEqual(reopened.objects.last?.bounds, CGRect(x: 680, y: 382, width: 60, height: 20))
     }
 
+    func testGeneratedTrackGapsCannotBeRunAcross() throws {
+        let viewport = CGSize(width: 874, height: 402)
+        for difficulty in [MapDifficulty.easy, .normal, .hard] {
+            var rng = MapRNG(state: 49)
+            let recipe = MapRecipe(name: "缺口", players: 2, size: .xs, difficulty: difficulty)
+            let map = try recipe.generate(viewport: viewport, parameters: .init(), using: &rng)
+            let solids = map.objects.filter(\.kind.isSolid)
+            var gaps = [CGFloat]()
+            for row in Dictionary(grouping: solids, by: { $0.position.y }).values {
+                let tiles = row.sorted { $0.position.x < $1.position.x }
+                for (a, b) in zip(tiles, tiles.dropFirst()) where a.kind != .hazard && b.kind != .hazard {
+                    let gap = b.bounds.minX - a.bounds.maxX
+                    if gap > 0.000001 { gaps.append(gap) }
+                }
+            }
+            let gap = try XCTUnwrap(gaps.min())
+            XCTAssertGreaterThan(gap, 2 * RunSimulation.radius, "\(difficulty) 最小斷口")
+            // 隔離最窄缺口，避免其他樓層或終點使測試誤判。
+            let left = EditorObject(kind: .speed, position: CGPoint(x: 90, y: 150), size: 20)
+            let right = EditorObject(kind: .platform, position: CGPoint(x: 150 + gap, y: 150), size: 20)
+            let probe = LevelDocument(name: "斷口", objects: [left, right], canvasHeight: 300)
+            for gravity in [CGFloat(1), -1] {
+                var rules = GameParameters()
+                rules.playerSpeed = 300
+                let y = left.position.y - gravity * (10 + RunSimulation.radius)
+                let start = StartConfiguration(position: CGPoint(x: 90, y: y), gravity: gravity)
+                var run = try RunSimulation(level: probe, isPractice: true, start: start, parameters: rules)
+                for _ in 0..<45 where run.grounded && run.position.x < right.position.x {
+                    run.step(RunSimulation.tick)
+                }
+                XCTAssertFalse(run.grounded, "\(difficulty) 缺口 \(gap) 仍能平跑")
+            }
+        }
+    }
+
     func testSeed49GeneratesPhysicalHalfSizeSolids() throws {
         let view = CGSize(width: 874, height: 402)
         for (difficulty, limit) in [(MapRecipe.Difficulty.easy, 10), (.normal, 8), (.hard, 6)] {
@@ -1859,32 +1894,11 @@ final class GravityRunforgeTests: XCTestCase {
         let rails = outerRails(in: map, runwayEnd: lower)
         try assertGeneratedOuterLandings(in: map, rails: rails, viewport: viewport,
                                          playable: lower..<upper, context: context)
-        var crossedBreaks = 0
+        // #44 改為完整斷口，不再要求每張新圖都存在可平跑跨越的短縫。
         for (side, rail) in rails.enumerated() {
             let upperSide = side == 0
-            for (a, b) in zip(rail, rail.dropFirst()) where b.minX - a.maxX > 0.000001 && shortJoin(a.maxX, b.minX) {
-                let face = upperSide ? a.maxY : a.minY
-                guard abs(face - (upperSide ? b.maxY : b.minY)) < 0.000001 else { continue }
-                let radius = RunSimulation.radius
-                let x = a.maxX - 2 * radius
-                let target = b.minX + radius
-                let start = StartConfiguration(position: CGPoint(x: x, y: face + (upperSide ? radius : -radius)),
-                                               gravity: upperSide ? -1 : 1)
-                var local = map
-                local.objects = map.objects.filter {
-                    $0.kind.isSolid && $0.bounds.maxX > x - radius && $0.bounds.minX < target + radius
-                }
-                let corridor = CGRect(x: x - radius, y: upperSide ? face : face - 2 * radius,
-                                      width: target - x + 2 * radius, height: 2 * radius)
-                guard !local.objects.contains(where: { !$0.bounds.intersection(corridor).isEmpty }) else { continue }
-                var run = try RunSimulation(level: local, isPractice: true, start: start)
-                for _ in 0..<120 where run.position.x < target {
-                    XCTAssertTrue(run.grounded && !run.isBlocked && run.status == .running, context)
-                    run.step(RunSimulation.tick)
-                }
-                XCTAssertGreaterThanOrEqual(run.position.x, target, context)
-                XCTAssertTrue(run.grounded, context)
-                crossedBreaks += 1
+            for (a, b) in zip(rail, rail.dropFirst()) where b.minX > a.maxX + 0.000001 {
+                XCTAssertGreaterThan(b.minX - a.maxX, 2 * RunSimulation.radius, context)
             }
             let start = max(viewport.width / 2, try XCTUnwrap(rail.first).minX)
             let runway = rail.filter { $0.maxX > start && $0.minX < lower }
@@ -1902,7 +1916,6 @@ final class GravityRunforgeTests: XCTestCase {
                 abs($0.maxX - $1.minX) < 0.000001
             }, context)
         }
-        XCTAssertGreaterThan(crossedBreaks, 0, context)
         XCTAssertFalse(map.objects.contains { $0.kind == .hazard && $0.bounds.maxX > upper }, context)
         XCTAssertEqual(try map.startConfigurations(x: viewport.width / 2).count, recipe.players, context)
         guard recipe.difficulty != .easy else { return }
@@ -1926,7 +1939,8 @@ final class GravityRunforgeTests: XCTestCase {
             // 由成圖的外軌缺欄找浮台，包括危險物遮罩重鋪的支撐面。
             for (entry, exit) in zip(rail, rail.dropFirst()) where exit.minX - entry.maxX > 1.875001 {
                 let left = entry.maxX, right = exit.minX
-                // 外軌分組縫會累積位移，前軌可能蓋住一整格危險物。以回軌側回推完整 120 點支撐。
+                // #44 單格空欄是換線點；原有浮台缺口仍要驗證完整 120 點支撐。
+                if abs(right - left - 60) < 0.000001 { continue }
                 let rows = Dictionary(grouping: bearings.filter {
                     $0.maxX > right - 120 - 1.875001 && $0.minX < right &&
                         depth($0) < height / 2 && depth($0) - depth(exit) > 28
@@ -1949,36 +1963,16 @@ final class GravityRunforgeTests: XCTestCase {
                 landings.append(MapRecipe.OuterLanding(span: span, upper: upper))
             }
         }
-        // 內軌直接從未歸類的平台辨識，這裡不依賴地形覆蓋判定回傳的區段。
-        let trackColumns = Dictionary(grouping: tracks, by: \.midX)
-        let innerTracks = tracks.filter { track in
-            guard playable.contains(track.midX), !landings.contains(where: { landing in
-                // 缺口浮台靠內的背面在低圖可能跨過中線，仍屬於同一座浮台。
-                let back = landing.span.offsetBy(dx: 0, dy: landing.upper ? track.height : -track.height)
-                return landing.span.union(back).contains(track)
-            })
-            else { return false }
-            let upper = track.midY < height / 2
-            let column = trackColumns[track.midX, default: []].filter { $0.width == track.width }
-            // 內軌雙面鋪設，只選邊界方向的那層；單層外軌及背板不當成另一個浮台。
-            guard column.contains(where: { upper ? $0.minY == track.maxY : $0.maxY == track.minY }),
-                  !column.contains(where: { upper ? $0.maxY == track.minY : $0.minY == track.maxY })
-            else { return false }
-            return rails[upper ? 0 : 1].contains {
-                $0.minX - 1.875001 <= track.midX && track.midX <= $0.maxX + 1.875001 &&
-                    (upper ? track.minY - $0.maxY : $0.minY - track.maxY) >= 40
-            }
-        }
-        for level in Dictionary(grouping: innerTracks, by: \.minY).values {
-            var spans: [CGRect] = []
-            for track in level.sorted(by: { $0.minX < $1.minX }) {
-                if let previous = spans.last, shortJoin(previous.maxX, track.minX) {
-                    spans[spans.count - 1] = previous.union(track)
-                } else {
-                    spans.append(track)
-                }
-            }
-            landings += spans.map { MapRecipe.OuterLanding(span: $0, upper: $0.midY < height / 2) }
+        // 通道有完整的四格外面，困難只有尾端兩格加背板。從實體群組還原整個外面，
+        // 避免將被外軌缺口切開的投影或單獨背板誤認為另一個出口。
+        for group in referenceTrackComponents(map.objects) where group.count == 6 || group.count == 8 {
+            let pieces = group.map { map.objects[$0].bounds }
+            let span = pieces.reduce(CGRect.null) { $0.union($1) }
+            guard playable.contains(span.midX), span.width == 240, span.height == 40 else { continue }
+            let upper = span.midY < height / 2
+            let face = pieces.filter { upper ? $0.minY == span.minY : $0.maxY == span.maxY }
+            XCTAssertEqual(face.count, 4, context)
+            landings.append(MapRecipe.OuterLanding(span: span, upper: upper))
         }
         for landing in landings {
             let span = landing.span
@@ -2044,6 +2038,12 @@ final class GravityRunforgeTests: XCTestCase {
         let tall = CGSize(width: 874, height: 520)
         let samples: [(MapSizeOption, MapRecipe.Difficulty, CGSize, Int, UInt64)] = [
             (.xs, .easy, standard, 2, 7), (.xs, .normal, standard, 2, 19), (.xs, .hard, low, 2, 49),
+            // 斷口重新分組會改變可放末端危險物的位置，多取幾組短圖覆蓋混合平台。
+            (.xs, .easy, standard, 2, 1), (.xs, .normal, standard, 2, 2),
+            (.xs, .easy, standard, 2, 3), (.xs, .normal, standard, 2, 4),
+            (.xs, .easy, standard, 2, 5), (.xs, .normal, standard, 2, 6),
+            (.xs, .easy, standard, 2, 8), (.xs, .normal, standard, 2, 9),
+            (.small, .easy, standard, 2, 7), (.small, .normal, standard, 2, 19),
             (.small, .easy, standard, 2, 49), (.small, .normal, standard, 3, 56),
             (.small, .hard, standard, 4, 49), (.small, .normal, low, 1, 56),
             (.medium, .normal, standard, 2, 64), (.medium, .easy, tall, 2, 49),

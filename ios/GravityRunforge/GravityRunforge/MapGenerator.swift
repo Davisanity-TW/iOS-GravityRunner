@@ -222,6 +222,20 @@ enum TrackConnectivity {
         return result
     }
 
+    static func hasBridgeableSameRowGap(in objects: [EditorObject]) -> Bool {
+        let tracks = objects.filter { $0.kind == .platform || $0.kind == .speed }.map(\.bounds)
+        let rows = Dictionary(grouping: tracks, by: \.midY)
+        for row in rows.values {
+            var edge = -CGFloat.infinity
+            for bounds in row.sorted(by: { $0.minX < $1.minX }) {
+                let gap = bounds.minX - edge
+                if gap > tolerance && gap <= 2 * RunSimulation.radius + tolerance { return true }
+                edge = max(edge, bounds.maxX)
+            }
+        }
+        return false
+    }
+
     static func displayBounds(in objects: [EditorObject]) -> [UUID: CGRect] {
         displayBounds(in: objects, componentIDs: componentIDs(in: objects))
     }
@@ -746,8 +760,8 @@ struct MapRecipe: Sendable {
     private static let trackWidth: CGFloat = 60
     private static let edgeTolerance: CGFloat = 0.000001
     private static let sealedGapMargin: CGFloat = 0.01
-    // 1.875 點是真實空隙；跑面高度不變，28 點寬的角色可持續貼附。
-    private static let trackBreak: CGFloat = 1.875
+    // 保留舊圖的相鄰判讀；新生成的分組斷口直接留空一整欄。
+    private static let legacySeam: CGFloat = 1.875
     private static let channelClearance: CGFloat = 40
     private static let maximumTerrainStep: CGFloat = 60
 
@@ -756,11 +770,11 @@ struct MapRecipe: Sendable {
     }
 
     private struct Gap {
-        // nil：兩側同時向內的接縫，也需要一次局部換線。
-        let upper: Bool?
+        let upper: Bool
         let left: CGFloat
         var isSeam = false
         var landing: OuterLanding? = nil
+        var isTrackBreak = false
     }
 
     enum Terrain: Hashable {
@@ -832,7 +846,7 @@ struct MapRecipe: Sendable {
             guard edge >= span.maxX - MapRecipe.edgeTolerance else { return false }
 
             guard let exit = tracks.first(where: {
-                $0.bounds.minX <= span.maxX + MapRecipe.trackBreak + MapRecipe.edgeTolerance &&
+                $0.bounds.minX <= span.maxX + MapRecipe.legacySeam + MapRecipe.edgeTolerance &&
                     $0.bounds.maxX > span.maxX && far($0.bounds) <= band - Self.headroom + MapRecipe.edgeTolerance
             })?.bounds else { return false }
             let rise = band - far(exit)
@@ -843,7 +857,7 @@ struct MapRecipe: Sendable {
             let latestContactX = span.maxX + RunSimulation.radius + time * speed + maximumStep
             var exitEdge = exit.maxX
             for tile in tracks.map(\.bounds).sorted(by: { $0.minX < $1.minX }) where tile.maxX > exitEdge {
-                if tile.minX > exitEdge + MapRecipe.trackBreak + MapRecipe.edgeTolerance { break }
+                if tile.minX > exitEdge + MapRecipe.legacySeam + MapRecipe.edgeTolerance { break }
                 if abs(far(tile) - far(exit)) <= MapRecipe.edgeTolerance { exitEdge = tile.maxX }
             }
             guard latestContactX < exitEdge else { return false }
@@ -940,13 +954,15 @@ struct MapRecipe: Sendable {
     }
 
     private static func adjacent(_ left: CGFloat, _ right: CGFloat) -> Bool {
-        (left - edgeTolerance...left + trackBreak + edgeTolerance).contains(right)
+        (left - edgeTolerance...left + legacySeam + edgeTolerance).contains(right)
     }
 
-    private static func laidTrack(_ tile: EditorObject, upper: Bool, twoFaces: Bool) -> [EditorObject] {
+    private static func laidTrack(_ tile: EditorObject, upper: Bool, twoFaces: Bool,
+                                  keepOuterFaceOnly: Bool) -> [EditorObject] {
         // 外軌只鋪朝內的一排；浮台及中央起跑台保留完整的上下表面。
         let half = tileSize / 2
-        let offsets = twoFaces ? [-half, half] : [upper ? half : -half]
+        let innerOffset = upper ? half : -half
+        let offsets = keepOuterFaceOnly ? [-innerOffset] : (twoFaces ? [-half, half] : [innerOffset])
         return [-trackWidth / 2, trackWidth / 2].flatMap { dx in
             offsets.map { dy in
                 EditorObject(kind: tile.kind, position: CGPoint(x: tile.position.x + dx, y: tile.position.y + dy),
@@ -955,136 +971,136 @@ struct MapRecipe: Sendable {
         }
     }
 
-    private func groupedTracks(_ source: [EditorObject], upperIndices: Set<Int>, twoFaces: Set<Int>, outer: Range<Int>,
-                                start: CGFloat, runwayEnd: CGFloat, finishStart: CGFloat,
-                                landings: [OuterLanding], height: CGFloat,
-                                checkBudget: () throws -> Void) throws -> (tiles: [EditorObject], ranges: [Range<Int>]) {
+    private func groupedTracks(_ source: [EditorObject], upperIndices: Set<Int>, twoFaces: Set<Int>,
+                                 outerFaceOnly: Set<Int>, outer: Range<Int>,
+                                 start: CGFloat, runwayEnd: CGFloat, finishStart: CGFloat,
+                                 landings: [OuterLanding], height: CGFloat, parameters: GameParameters,
+                                 checkBudget: () throws -> Void
+    ) throws -> (tiles: [EditorObject], ranges: [Range<Int>], breaks: [Gap]) {
         var objects: [EditorObject] = []
         var upperPieces = Set<Int>()
         let ranges = source.indices.map { index in
             let first = objects.count
             let tile = source[index]
             let upper = upperIndices.contains(index)
-            objects += Self.isTrack(tile) ? Self.laidTrack(tile, upper: upper, twoFaces: twoFaces.contains(index))
+            objects += Self.isTrack(tile) ? Self.laidTrack(tile, upper: upper, twoFaces: twoFaces.contains(index),
+                                                         keepOuterFaceOnly: outerFaceOnly.contains(index))
                 : [tile]
             if upper { upperPieces.formUnion(first..<objects.count) }
             return first..<objects.count
         }
-        var tiles = objects
         let railPieces = ranges[outer.lowerBound].lowerBound..<ranges[outer.upperBound - 1].upperBound
-        var railCuts: [Bool: Set<CGFloat>] = [:]
+        let columnWidth = Self.trackWidth
+        func column(_ x: CGFloat) -> Int { Int(floor(x / columnWidth)) }
+        let grids = [true, false].map { upper in
+            railPieces.filter { upperPieces.contains($0) == upper }.map { objects[$0].bounds.minX }
+        }
+        let offsets = grids.map { ($0.min() ?? 0).truncatingRemainder(dividingBy: columnWidth) }
+        let railColumns = zip(grids, offsets).map { starts, offset in
+            Set(starts.map { Int((($0 - offset) / columnWidth).rounded()) })
+        }
+        var protected: [Bool: [Int: [Range<CGFloat>]]] = [:]
+        for landing in landings {
+            let span = landing.span
+            let outerFace = landing.upper ? span.minY : height - span.maxY
+            let exit = landing.exitClearance(outerFace: outerFace, railFace: 40, parameters: parameters)
+            // 只保護翻回外軌的落地區，浮台本身已提供起飛前的支撐。
+            let region = span.maxX..<(span.maxX + exit)
+            for bucket in column(region.lowerBound)...column(region.upperBound) {
+                protected[landing.upper, default: [:]][bucket, default: []].append(region)
+            }
+        }
+        // 保留通道與兩端各一格，避免將可通行的區段切成死角。
+        var landingColumns = [Bool: Set<Int>]()
+        for landing in landings where landing.span.width >= 240 {
+            let span = landing.span
+            for x in stride(from: span.minX - columnWidth, through: span.maxX, by: columnWidth) {
+                landingColumns[landing.upper, default: []].insert(column(x))
+            }
+        }
+        var removed = Set<Int>()
+        var breaks: [Gap] = []
+        var cutColumns: [Bool: Set<Int>] = [:]
         for group in TrackConnectivity.components(in: objects) {
             try checkBudget()
             guard group.count > difficulty.maximumTrackComponent else { continue }
-
+            guard railPieces.contains(group[0]) else {
+                throw LevelError.invalid("浮台的平台群組超過難度上限。")
+            }
             let columns = Dictionary(grouping: group, by: { objects[$0].bounds.minX })
             let starts = columns.keys.sorted()
             let upper = upperPieces.contains(group[0])
-            let right = starts.last! + Self.trackWidth
-            let isRail = railPieces.contains(group[0])
-            let anchorRight = !isRail && landings.contains { landing in
-                landing.upper == upper && abs(landing.span.maxX - right) <= Self.edgeTolerance &&
-                    group.allSatisfy { landing.span.contains(objects[$0].bounds) }
-            }
-            // 通道尾端固定；內軌的短縫往入口側預留。
-            func face(_ tile: EditorObject) -> CGFloat { upper ? tile.bounds.maxY : -tile.bounds.minY }
-            let rows = starts.map { x in
-                columns[x, default: []]
-            }
-            var cuts: [Int?] = Array(repeating: nil, count: rows.count)
-            for i in rows.indices.dropFirst() {
+            let rows = starts.map { columns[$0, default: []] }
+            var cuts = Array<Int?>(repeating: nil, count: rows.count)
+            for i in rows.indices {
                 let x = starts[i]
-                let a = rows[i - 1].map { objects[$0] }.max { face($0) < face($1) }!
-                let b = rows[i].map { objects[$0] }.max { face($0) < face($1) }!
-                guard x <= finishStart + Self.edgeTolerance,
-                      x - starts[i - 1] <= Self.trackWidth + Self.edgeTolerance else { continue }
-                let sameFace = abs(face(a) - face(b)) <= Self.edgeTolerance
-                guard x >= runwayEnd || sameFace else { continue }
-                // 起跑段只在同高跑面切短縫；無操作緩衝仍逐一重播。
-                cuts[i] = 10 + (sameFace ? 0 : 4) + (a.kind == .speed && b.kind == .speed ? 2 : 0)
-                    + (abs(x - start) < RunSimulation.radius + Self.trackBreak ? 3 : 0)
+                let span = x..<(x + columnWidth)
+                let bucket = column(x)
+                guard span.upperBound <= finishStart,
+                      !span.overlaps((start - RunSimulation.radius)..<runwayEnd),
+                      !(protected[upper]?[bucket]?.contains(where: { $0.overlaps(span) }) ?? false),
+                      !(protected[upper]?[bucket + 1]?.contains(where: { $0.overlaps(span) }) ?? false)
+                else { continue }
+
+                let side = upper ? 1 : 0
+                let opposite = railColumns[side]
+                let oppositeColumn = column(x - offsets[side] + Self.edgeTolerance)
+                let room = [-1, 0, 1, 2].allSatisfy { opposite.contains(oppositeColumn + $0) }
+                let oppositeCuts = cutColumns[!upper, default: []]
+                let conflicts = ((bucket - 3)...(bucket + 3)).contains { oppositeCuts.contains($0) }
+                // 先少挖欄，再優先保留對側的接應空間、完整的加速段與階梯肩部。
+                let boost = rows[i].contains { objects[$0].kind == .speed }
+                let edgeCost = i == 0 || i == rows.count - 1 ? 65 : (i == 1 || i == rows.count - 2 ? 8 : 0)
+                let channelCost = landingColumns[upper]?.contains(bucket) == true ? 600 : 0
+                let landingCost = i < 3 && starts[0] > runwayEnd ? (3 - i) * 75 : 0
+                cuts[i] = channelCost + landingCost + 100 * rows.count + (room ? 0 : 20) + (conflicts ? 40 : 0) +
+                    (boost ? 4 : 0) + edgeCost
             }
-            // 以實體欄的塊數分割，單塊不是合法狀態。
+            // 分組保留 2...上限塊；切掉的欄不算支撐，也不把位移傳到後續地形。
             var costs = Array(repeating: Int.max, count: rows.count + 1)
-            var ends = Array(repeating: rows.count, count: rows.count)
+            var ends = Array(repeating: rows.count, count: rows.count + 1)
             costs[rows.count] = 0
             for i in rows.indices.reversed() {
                 var count = 0
                 for j in (i + 1)...rows.count {
                     count += rows[j - 1].count
                     if count > difficulty.maximumTrackComponent { break }
-                    guard count >= 2, costs[j] < Int.max, j == rows.count || cuts[j] != nil else { continue }
-                    let cost = costs[j] + (j == rows.count ? 0 : cuts[j]!)
+                    guard count >= 2 else { continue }
+                    if j == rows.count {
+                        costs[i] = 0
+                        ends[i] = j
+                        break
+                    }
+                    guard let cut = cuts[j], costs[j + 1] < Int.max else { continue }
+                    let cost = costs[j + 1] + cut
                     if cost <= costs[i] { costs[i] = cost; ends[i] = j }
                 }
             }
-            guard costs[0] < Int.max else { throw LevelError.invalid("無法在保護帶外安排合法的平台群組。") }
-            var i = 0, sections: [Range<Int>] = []
-            while i < rows.count {
-                let j = ends[i]
-                sections.append(i..<j)
-                i = j
+            var first = 0
+            if let cut = cuts[0], costs[1] < Int.max, cut + costs[1] < costs[0] {
+                removed.formUnion(rows[0])
+                cutColumns[upper, default: []].insert(column(starts[0]))
+                first = 1
             }
-            if isRail {
-                railCuts[upper, default: []].formUnion(sections.dropFirst().map { starts[$0.lowerBound] })
-                continue
+            guard costs[first] < Int.max else { throw LevelError.invalid("無法在保護帶外安排合法的平台群組。") }
+            if first == 1 && starts[0] >= runwayEnd {
+                breaks.append(Gap(upper: upper, left: starts[0], isSeam: true, isTrackBreak: true))
             }
-            for (section, columns) in sections.enumerated() {
-                let displacement = CGFloat(section - (anchorRight ? sections.count - 1 : 0)) * Self.trackBreak
-                for column in columns {
-                    for index in rows[column] { tiles[index].position.x += displacement }
+            var next = ends[first]
+            while next < rows.count {
+                removed.formUnion(rows[next])
+                cutColumns[upper, default: []].insert(column(starts[next]))
+                if starts[next] >= runwayEnd {
+                    breaks.append(Gap(upper: upper, left: starts[next], isSeam: true, isTrackBreak: true))
                 }
+                next = ends[next + 1]
             }
         }
-        // 同段外軌的階差不插入額外縫隙。位移沿該段傳遞，直到原有缺口才重新對齊。
-        for upper in [true, false] {
-            let columns = Dictionary(grouping: railPieces.filter { upperPieces.contains($0) == upper },
-                                     by: { objects[$0].bounds.minX })
-            let starts = columns.keys.sorted()
-            let cuts = railCuts[upper, default: []]
-            var segmentStart = 0
-            while segmentStart < starts.count {
-                var end = segmentStart + 1
-                while end < starts.count, Self.adjacent(starts[end - 1] + Self.trackWidth, starts[end]) { end += 1 }
-                let segment = starts[segmentStart..<end]
-                let left = starts[segmentStart], right = starts[end - 1] + Self.trackWidth
-                let anchorRight = right > finishStart || (left >= runwayEnd &&
-                    !landings.contains { $0.upper == upper && abs($0.span.maxX - left) <= Self.edgeTolerance })
-                var offset = anchorRight ? -CGFloat(segment.filter { cuts.contains($0) }.count) * Self.trackBreak : 0
-                if left < runwayEnd && runwayEnd < right {
-                    // 起跑緩衝終點必須落在支撐面上；若正好跨縫，將縫推到終點之後。
-                    var placedOffset = offset
-                    for x in segment where cuts.contains(x) {
-                        let lip = x + placedOffset
-                        if lip < runwayEnd && runwayEnd < lip + Self.trackBreak {
-                            offset += runwayEnd - lip
-                            break
-                        }
-                        placedOffset += Self.trackBreak
-                    }
-                }
-                for x in segment {
-                    if cuts.contains(x) { offset += Self.trackBreak }
-                    for index in columns[x, default: []] { tiles[index].position.x += offset }
-                }
-                segmentStart = end
-            }
-        }
-        // 位移後上下軌可能與原先不同的欄重疊；淨空以定案的實體邊緣重驗。
-        let topRail = railPieces.filter { upperPieces.contains($0) }.map { tiles[$0].bounds }
-            .sorted { $0.minX < $1.minX }
-        let bottomRail = railPieces.filter { !upperPieces.contains($0) }.map { tiles[$0].bounds }
-            .sorted { $0.minX < $1.minX }
-        var firstBottom = 0
-        for top in topRail {
-            while firstBottom < bottomRail.count, bottomRail[firstBottom].maxX <= top.minX + Self.edgeTolerance {
-                firstBottom += 1
-            }
-            for bottom in bottomRail[firstBottom...].prefix(while: { $0.minX < top.maxX - Self.edgeTolerance }) {
-                guard bottom.minY - top.maxY >= Self.channelClearance - Self.edgeTolerance else {
-                    throw LevelError.invalid("平台群組位移後的上下跑道淨空不足。")
-                }
-            }
+        var tiles: [EditorObject] = []
+        let retained = ranges.map { range in
+            let first = tiles.count
+            tiles.append(contentsOf: range.lazy.filter { !removed.contains($0) }.map { objects[$0] })
+            return first..<tiles.count
         }
         let solids = tiles.filter(\.kind.isSolid).map(\.bounds).sorted { $0.minX < $1.minX }
         for (i, a) in solids.enumerated() {
@@ -1094,11 +1110,11 @@ struct MapRecipe: Sendable {
             for b in solids.dropFirst(i + 1) {
                 if b.minX >= a.maxX - Self.edgeTolerance { break }
                 guard min(a.maxY, b.maxY) - max(a.minY, b.minY) <= Self.edgeTolerance else {
-                    throw LevelError.invalid("平台群組位移後碰到其他實體。")
+                    throw LevelError.invalid("平台群組碰到其他實體。")
                 }
             }
         }
-        return (tiles, ranges)
+        return (tiles, retained, breaks)
     }
 
     private static func outerRail(in tracks: [EditorObject], height: CGFloat, upper: Bool) -> [EditorObject] {
@@ -1200,7 +1216,7 @@ struct MapRecipe: Sendable {
             var low = 0, high = gaps.count
             while low < high {
                 let mid = (low + high) / 2
-                if gaps[mid].lowerBound < start - trackBreak - edgeTolerance { low = mid + 1 } else { high = mid }
+                if gaps[mid].lowerBound < start - legacySeam - edgeTolerance { low = mid + 1 } else { high = mid }
             }
             for gap in gaps[low...] {
                 let stop = gap.lowerBound
@@ -1254,7 +1270,7 @@ struct MapRecipe: Sendable {
                 let left = max(a.minX, a.maxX - 120), right = min(c.maxX, c.minX + 120)
                 guard adjacent(a.maxX, b.minX), adjacent(b.maxX, c.minX),
                       isStep(db - da), isStep(dc - db), (db - da) * (dc - db) > 0,
-                      b.width <= 240 + trackBreak + edgeTolerance,
+                       b.width <= 240 + legacySeam + edgeTolerance,
                       clearRunningFace(a, left: left, right: a.maxX),
                       clearRunningFace(b, left: b.minX, right: b.maxX),
                       clearRunningFace(c, left: c.minX, right: right) else { continue }
@@ -1269,7 +1285,7 @@ struct MapRecipe: Sendable {
             }, by: { upper ? $0.minY : $0.maxY })
             for row in innerRows.values {
                 for inner in shelves(row.sorted(by: { $0.minX < $1.minX }), face: upper ? \.minY : \.maxY)
-                where inner.width >= 240 - trackBreak - edgeTolerance {
+                where inner.width >= 240 - legacySeam - edgeTolerance {
                     let approach = 2 * RunSimulation.radius
                     guard let outer = rail.first(where: {
                         $0.minX <= inner.minX - approach && $0.maxX >= inner.maxX + approach
@@ -1317,7 +1333,7 @@ struct MapRecipe: Sendable {
                 if touches(upperMove, lowerMove) { record(.shift, start, right) }
                 if upperMove > 0, lowerMove < 0 {
                     let end = min(b.maxX, d.maxX, b.minX + 240, d.minX + 240)
-                    guard b.width >= 240 - trackBreak - edgeTolerance, d.width >= 240 - trackBreak - edgeTolerance,
+                    guard b.width >= 240 - legacySeam - edgeTolerance, d.width >= 240 - legacySeam - edgeTolerance,
                           clear(right, end, b.maxY, d.minY) else { continue }
                     record(.narrowing, start, end)
                 }
@@ -1426,8 +1442,9 @@ struct MapRecipe: Sendable {
                 guard let primary = diversified.runs.first, let entry = primary.witnesses.first else {
                     throw LevelError.invalid("未能確認最終地形的單人通關路線。")
                 }
-                guard difficulty.acceptsTrackComponents(in: diversified.map.objects) else {
-                    throw LevelError.invalid("最終地圖的平台連通群組不符難度。")
+                guard difficulty.acceptsTrackComponents(in: diversified.map.objects),
+                      !TrackConnectivity.hasBridgeableSameRowGap(in: diversified.map.objects) else {
+                    throw LevelError.invalid("最終地圖的平台群組或斷口不符規格。")
                 }
                 // 存點不是實心物；兩條回傳路徑分別使用對應的地形驗證結果。
                 let finalScan = LowToleranceScan(map: diversified.map, startX: startX, parameters: parameters)
@@ -1564,7 +1581,9 @@ struct MapRecipe: Sendable {
                 next = first + (compactEnd - first) * gaps.count / (compactCount - 1)
             } else {
                 // 將相鄰缺口錯開，讓落地後仍有兩欄可接回平面。
-                let extraRoom = [2, 3, 1, 0][(attempt - 1 + spacingPhase) % 4]
+                // 困難另有整格斷口，部分候選拉開浮台，保留階梯及落地緩衝。
+                let intervals = difficulty == .hard ? [2, 3, 4, 5, 6, 3, 5, 4] : [2, 3, 1, 0]
+                let extraRoom = intervals[(attempt - 1 + spacingPhase) % intervals.count]
                 let interval = Int.random(in: spacing...(spacing + 1), using: &rng) + extraRoom
                 // 只拉開一組早期缺口，讓深階有進階、退階及對側進入的空間。
                 next += requiresDeepStair(height: height) && gaps.count == 4 ? 14 : interval
@@ -1727,21 +1746,21 @@ struct MapRecipe: Sendable {
             if cell.upper { upperTracks.insert(index) }
         }
         let firstChannel = tiles.count
+        var outerFaceOnly = Set<Int>()
         for (index, channel) in layout.channels.enumerated() where channel.position.y < height / 2 {
             upperTracks.insert(firstChannel + index)
+        }
+        if difficulty.maximumTrackComponent < 8 {
+            // 保留通道外側完整的 240 點落地面及原尾端。入口半段只少鋪內層兩塊。
+            for index in layout.channels.indices where index.isMultiple(of: 2) {
+                outerFaceOnly.insert(firstChannel + index)
+            }
         }
         tiles.append(contentsOf: layout.channels)
         twoFaces.formUnion(firstChannel..<tiles.count)
         outerLandings.append(contentsOf: layout.landings)
-        let seams = Dictionary(grouping: layout.seams, by: \.left).values.compactMap { matches -> Gap? in
-            guard let first = matches.first else { return nil }
-            return matches.count == 1 ? first : Gap(upper: nil, left: first.left, isSeam: true)
-        }
-        scheduledGaps = (scheduledGaps + seams).sorted {
-            $0.left == $1.left ? !$0.isSeam && $1.isSeam : $0.left < $1.left
-        }
         if players >= 3 {
-            // 中央起跑台的兩個面都可起跑。完整角色須能由兩面滑離台尾；
+            // 中央單層起跑台仍可由兩面起跑，整段六塊連接、不在起跑線上挖縫。
             // 離台後的 200 點緩衝及續跑仍由 verify 逐一起跑面重播。
             let diameter = 2 * RunSimulation.radius
             let tail = CGFloat((launch + 2) * 120)
@@ -1754,17 +1773,17 @@ struct MapRecipe: Sendable {
                 throw LevelError.invalid("中央起跑台的上下面沒有足夠的離台淨空。")
             }
             for column in max(0, launch - 1)...(launch + 1) {
-                twoFaces.insert(tiles.count)
-                tile(CGFloat(column * 120 + 60), centerY)
+                tile(CGFloat(column * 120 + 60), centerY + Self.tileSize / 2)
             }
         }
         tiles.append(EditorObject(kind: .finish, position: CGPoint(x: finishX, y: height / 2),
                                   spansMapHeight: true))
         let playable = runwayEnd..<finishRunway
         let grouped = try groupedTracks(tiles, upperIndices: upperTracks, twoFaces: twoFaces,
-                                        outer: firstRail..<firstChannel,
-                                        start: start, runwayEnd: runwayEnd, finishStart: finishRunway,
-                                        landings: outerLandings, height: height, checkBudget: checkBudget)
+                                         outerFaceOnly: outerFaceOnly, outer: firstRail..<firstChannel,
+                                         start: start, runwayEnd: runwayEnd, finishStart: finishRunway,
+                                         landings: outerLandings, height: height, parameters: parameters,
+                                         checkBudget: checkBudget)
         let hazardSites = gapTiles.map { site in
             let support = site.tiles.lowerBound
             let supports = grouped.ranges[support]
@@ -1791,8 +1810,9 @@ struct MapRecipe: Sendable {
                 tiles[index].spawnFace = side == 0 ? .bottom : .top
             }
         }
-        guard difficulty.acceptsTrackComponents(in: tiles) else {
-            throw LevelError.invalid("候選地圖的平台連通群組不符難度。")
+        guard difficulty.acceptsTrackComponents(in: tiles),
+              !TrackConnectivity.hasBridgeableSameRowGap(in: tiles) else {
+            throw LevelError.invalid("候選地圖的平台群組或斷口不符規格。")
         }
         let minimum: CGFloat = difficulty == .hard ? 0.8 : (difficulty == .normal ? 0.7 : 0)
         let sections = Self.terrainSections(in: tiles, height: height, playable: playable, parameters: parameters)
@@ -1804,20 +1824,25 @@ struct MapRecipe: Sendable {
         }
         var map = LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                                 objects: tiles, mapSize: size, canvasHeight: height, generatedDifficulty: difficulty)
-        if try extendShortLandings(in: &map, rails: formedRails, start: start, playable: playable,
-                                  minimumCoverage: minimum, landings: outerLandings,
-                                  parameters: parameters, checkBudget: checkBudget) {
-            // 微調在實體分組後進行，換線提示也使用微調後的實際接縫。
-            let joined = formedRails.enumerated().flatMap { side, rail in
-                zip(rail, rail.dropFirst()).compactMap { previous, current -> Gap? in
-                    let a = map.objects[previous].bounds, b = map.objects[current].bounds
-                    let upper = side == 0
-                    guard playable.contains(b.minX), Self.adjacent(a.maxX, b.minX),
-                          upper ? b.maxY > a.maxY : b.minY < a.minY else { return nil }
-                    return Gap(upper: upper, left: b.minX, isSeam: true)
+        try extendShortLandings(in: &map, rails: formedRails, start: start, playable: playable,
+                                minimumCoverage: minimum, landings: outerLandings,
+                                parameters: parameters, checkBudget: checkBudget)
+        // 缺欄使用實際挖除位置；階梯則依修補後的實體邊緣提示換線。
+        scheduledGaps += grouped.breaks
+        for (side, rail) in formedRails.enumerated() {
+            let upper = side == 0
+            for (previous, current) in zip(rail, rail.dropFirst()) {
+                let a = map.objects[previous].bounds, b = map.objects[current].bounds
+                if playable.contains(b.minX), Self.adjacent(a.maxX, b.minX),
+                   upper ? b.maxY > a.maxY : b.minY < a.minY {
+                    scheduledGaps.append(Gap(upper: upper, left: b.minX, isSeam: true))
                 }
             }
-            scheduledGaps = (scheduledGaps.filter { !$0.isSeam } + joined).sorted { $0.left < $1.left }
+        }
+        scheduledGaps.sort {
+            if $0.left != $1.left { return $0.left < $1.left }
+            if $0.isSeam != $1.isSeam { return !$0.isSeam }
+            return $0.upper && !$1.upper
         }
         func stopped() -> Bool { (try? checkBudget()) == nil }
         guard Self.validatesOuterLandings(outerLandings, in: map, parameters: parameters, stopped: stopped),
@@ -1829,12 +1854,11 @@ struct MapRecipe: Sendable {
     }
 
     private func extendShortLandings(in map: inout LevelDocument, rails: [[Int]], start: CGFloat,
-                                     playable: Range<CGFloat>, minimumCoverage: CGFloat, landings: [OuterLanding],
-                                     parameters: GameParameters, checkBudget: () throws -> Void) throws -> Bool {
+                                      playable: Range<CGFloat>, minimumCoverage: CGFloat, landings: [OuterLanding],
+                                      parameters: GameParameters, checkBudget: () throws -> Void) throws {
         let policy = LowTolerancePolicy(size: size, difficulty: difficulty)
         var scan = LowToleranceScan(map: map, startX: start, parameters: parameters)
-        guard !policy.permits(scan.sections, startX: start) else { return false }
-        var changed = false
+        guard !policy.permits(scan.sections, startX: start) else { return }
         let anchors = Set(scan.landingAndPassageFindings.map(\.lowerBound)).sorted()
         let threshold = start + LowTolerancePolicy.minimumDistance
         // 翻轉後階梯的背面也能落腳。在前一階的高度續鋪兩塊，
@@ -1875,7 +1899,6 @@ struct MapRecipe: Sendable {
                                                   stopped: { (try? checkBudget()) == nil }) else { continue }
                 map = candidate
                 scan = trial
-                changed = true
             }
         }
         for x in anchors {
@@ -1969,14 +1992,12 @@ struct MapRecipe: Sendable {
                                                           stopped: { (try? checkBudget()) == nil }) else { continue }
                         map = trial
                         scan = trialScan
-                        changed = true
                         break moves
                     }
                 }
-                if policy.permits(scan.sections, startX: start) { return true }
+                if policy.permits(scan.sections, startX: start) { return }
             }
         }
-        return changed
     }
 
     private struct RailCell {
@@ -1987,7 +2008,6 @@ struct MapRecipe: Sendable {
 
     private struct TerrainLayout {
         var cells: [RailCell] = []
-        var seams: [Gap] = []
         var channels: [EditorObject] = []
         var landings: [OuterLanding] = []
     }
@@ -2188,10 +2208,7 @@ struct MapRecipe: Sendable {
                                       position: CGPoint(x: $0.midX, y: $0.midY), size: $0.height)
                     }
                     let landing = OuterLanding(span: inner[0].bounds.union(inner[1].bounds), upper: upper)
-                    // Hard 的雙面內軌有 8 塊，分組時保留右端並向左開一條短縫。
-                    let seam = difficulty.maximumTrackComponent < 8 ? Self.trackBreak : 0
-                    let swept = landing.span.union(landing.span.offsetBy(dx: -seam, dy: 0))
-                    guard !nearby.contains(where: { !$0.bounds.intersection(swept).isEmpty }),
+                    guard !nearby.contains(where: { !$0.bounds.intersection(landing.span).isEmpty }),
                           landing.hasExit(in: inner + [exit] + nearby, height: height, parameters: parameters) else { continue }
                     channelStarts[column] = upper
                     break
@@ -2370,7 +2387,6 @@ struct MapRecipe: Sendable {
                         if channelStarts[column - 1] != nil || channelStarts[column - 2] != nil { covered |= 1 }
                         let gained = covered & ~before
                         var score = plan.score
-                        // 換線有一段飛行時間，優先讓對側台尾及浮台出口後的落點多續平一欄。
                         if size != .xs {
                             if cutsExitShort(t, b.top, 0, column) || cutsExitShort(d, b.bottom, 1, column) {
                                 score -= 4
@@ -2441,11 +2457,9 @@ struct MapRecipe: Sendable {
             var path = plan.path
             for column in (firstColumn...lastColumn).reversed() {
                 guard let node = path else { break }
-                for (upper, level, prior) in [(true, node.levels.top, node.previous?.levels.top ?? -1),
-                                               (false, node.levels.bottom, node.previous?.levels.bottom ?? -1)] where level >= 0 {
+                for (upper, level) in [(true, node.levels.top), (false, node.levels.bottom)] where level >= 0 {
                     let x = left(column, upper: upper)
                     result.cells.append(RailCell(left: x, upper: upper, depth: CGFloat(level) * step))
-                    if prior >= 0 && level > prior { result.seams.append(Gap(upper: upper, left: x, isSeam: true)) }
                 }
                 path = node.previous
             }
@@ -2499,7 +2513,7 @@ struct MapRecipe: Sendable {
                 .sorted { $0.bounds.minX < $1.bounds.minX }
             var end = left
             for tile in track {
-                guard tile.bounds.minX <= end + MapRecipe.trackBreak + MapRecipe.edgeTolerance else { return nil }
+                guard tile.bounds.minX <= end + MapRecipe.legacySeam + MapRecipe.edgeTolerance else { return nil }
                 end = max(end, tile.bounds.maxX)
             }
             return end >= right - MapRecipe.edgeTolerance ? track : nil
@@ -3265,7 +3279,7 @@ struct MapRecipe: Sendable {
                         let rail = Self.outerRail(in: tracks, height: height, upper: upper)
                         var edge = span.minX
                         for tile in rail where tile.bounds.maxX > edge {
-                            guard tile.bounds.minX <= edge + Self.trackBreak + Self.edgeTolerance else { break }
+                            guard tile.bounds.minX <= edge + Self.legacySeam + Self.edgeTolerance else { break }
                             edge = tile.bounds.maxX
                         }
                         guard edge >= span.maxX - Self.edgeTolerance else { return false }
@@ -3527,7 +3541,7 @@ struct MapRecipe: Sendable {
                     let fromUpper = state.run.gravity < 0
                     guard let next = gaps.indices.dropFirst(state.nextGap).first(where: {
                         let gap = gaps[$0]
-                        return (gap.upper == nil || gap.upper == fromUpper)
+                        return gap.upper == fromUpper
                             && gap.left + (gap.isSeam ? RunSimulation.radius : 120) > state.run.position.x
                     }) else {
                         while running(state, before: tickLimit) { state.step() }
@@ -3535,7 +3549,9 @@ struct MapRecipe: Sendable {
                         continue
                     }
                     let gap = gaps[next]
-                    var leads = gap.isSeam
+                    var leads = gap.isTrackBreak
+                        ? [60, 90, 120, 145, 35, 165, 20, 195, 5]
+                        : gap.isSeam
                         ? [80, 110, 55, 135, 35, 160, 20, 190]
                         : [preferredLead, 105, 130, 180, 215, 255, 285, 75, 45, 20, 0]
                     let speedBound = initial.maximumMovementSpeed(through: gap.left)
