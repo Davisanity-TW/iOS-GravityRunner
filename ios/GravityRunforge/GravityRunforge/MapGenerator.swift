@@ -765,6 +765,10 @@ struct MapRecipe: Sendable {
     private static let channelClearance: CGFloat = 40
     private static let maximumTerrainStep: CGFloat = 60
 
+    static func shouldFillMiddle(clearance: CGFloat, roll: UInt64) -> Bool {
+        clearance > 300 && roll.multipliedFullWidth(by: 5).high < 4
+    }
+
     private static func minimumTerrainStep(height: CGFloat) -> CGFloat {
         min(40, 30 + max(0, height - 300) / 10)
     }
@@ -3214,7 +3218,8 @@ struct MapRecipe: Sendable {
             ($0.left - 300 - radius)...($0.left + 80 + radius)
         }
         typealias MiddleRow = (span: CGRect, ids: Set<UUID>)
-        func placeMiddleRow(at x: CGFloat, count: Int, pairedWith pair: MiddleRow?, using rng: inout R) -> MiddleRow? {
+        func placeMiddleRow(at x: CGFloat, count: Int, pairedWith pair: MiddleRow?,
+                            within gap: CGRect? = nil, using rng: inout R) -> MiddleRow? {
             let partner = pair != nil
             let width = CGFloat(count) * Self.trackWidth
             guard !placementStopped(), x >= playable.lowerBound + 2 * radius,
@@ -3234,6 +3239,9 @@ struct MapRecipe: Sendable {
                                   width: width, height: Self.tileSize)
                 let stopBounds = CGRect(x: span.maxX - Self.tileSize, y: span.minY + stopOffset,
                                         width: Self.tileSize, height: Self.tileSize)
+                if let gap {
+                    guard gap.contains(span), !hasStop || gap.contains(stopBounds) else { return nil }
+                }
                 guard !touchesWitness(span), !hasStop || !touchesWitness(stopBounds) else { return nil }
                 let room = span.insetBy(dx: -2 * radius, dy: -Self.channelClearance)
                 let stopRoom = hasStop ? stopBounds.insetBy(dx: -2 * radius, dy: -Self.channelClearance) : room
@@ -3388,6 +3396,45 @@ struct MapRecipe: Sendable {
                     if let row = placeMiddleRow(at: x, count: count, pairedWith: nil, using: &rng) { bases.append(row) }
                 }
             }
+        }
+        // 原中排安排完才取新樣本；補位不受舊排數上限限制，每個不重疊窗只抽一次。
+        let windowWidth: CGFloat = 120
+        // 每個候選窗互不重疊，補位不會伸入下一窗。索引既有地形避免 XL 反覆掃全圖。
+        var windows: [Int: [EditorObject]] = [:]
+        for object in map.objects where object.kind.isSolid {
+            if placementStopped() { break }
+            let bounds = object.bounds
+            for index in Int(floor(bounds.minX / windowWidth))..<Int(ceil(bounds.maxX / windowWidth)) {
+                windows[index, default: []].append(object)
+            }
+        }
+        let firstWindow = ceil((playable.lowerBound + 2 * radius) / windowWidth) * windowWidth
+        for x in stride(from: firstWindow, through: playable.upperBound - 2 * radius - windowWidth,
+                        by: windowWidth) {
+            if placementStopped() { break }
+            let solids = windows[Int(x / windowWidth), default: []]
+            let tracks = solids.filter(Self.isTrack)
+            func coversWindow(_ tiles: [EditorObject]) -> Bool {
+                var edge = x
+                for tile in tiles.sorted(by: { $0.bounds.minX < $1.bounds.minX }) {
+                    let bounds = tile.bounds
+                    guard bounds.minX <= edge else { return false }
+                    edge = max(edge, bounds.maxX)
+                    if edge >= x + windowWidth { return true }
+                }
+                return false
+            }
+            // 以朝內實際面求淨空；整窗必須有上下跑面，不能跨過 #44 真缺口。
+            let gap = Set(tracks.map { $0.bounds.maxY }).sorted().compactMap { top -> CGRect? in
+                guard let bottom = tracks.map({ $0.bounds.minY }).filter({ $0 > top }).min(),
+                      bottom - top > 300,
+                      coversWindow(tracks.filter { $0.bounds.maxY <= top }),
+                      coversWindow(tracks.filter { $0.bounds.minY >= bottom }) else { return nil }
+                let room = CGRect(x: x, y: top, width: windowWidth, height: bottom - top)
+                return solids.contains(where: { !$0.bounds.intersection(room).isEmpty }) ? nil : room
+            }.first
+            guard let gap, Self.shouldFillMiddle(clearance: gap.height, roll: rng.next()) else { continue }
+            _ = placeMiddleRow(at: x, count: 2, pairedWith: nil, within: gap, using: &rng)
         }
         // 單一浮台可能遮掉既有通道。先用幾何檢查拆出衝突，避免反覆整圖重播耗盡第四排的驗證時間。
         if fillsLongMap, !pending.isEmpty, !preservesTerrain(map.objects) {

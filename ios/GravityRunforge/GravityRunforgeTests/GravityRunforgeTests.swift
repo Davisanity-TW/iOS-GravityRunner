@@ -2032,6 +2032,15 @@ final class GravityRunforgeTests: XCTestCase {
         }
     }
 
+    func testWideMiddleRollUsesStrictClearanceAndFourOfFiveBuckets() {
+        let rolls = (0..<100).map { UInt64.max / 200 * UInt64(2 * $0 + 1) }
+        for clearance in [CGFloat(299), 300] {
+            XCTAssertFalse(rolls.contains { MapRecipe.shouldFillMiddle(clearance: clearance, roll: $0) })
+        }
+        XCTAssertEqual(rolls.filter { MapRecipe.shouldFillMiddle(clearance: 300.01, roll: $0) }.count, 80)
+        XCTAssertFalse(MapRecipe.shouldFillMiddle(clearance: 500, roll: .max))
+    }
+
     func testGeneratedInteriorRowsVaryAndKeepPhysicsAndCheckpoints() throws {
         let standard = CGSize(width: 874, height: 402)
         let low = CGSize(width: 667, height: 300)
@@ -2054,6 +2063,7 @@ final class GravityRunforgeTests: XCTestCase {
         var lengths = Set<Int>()
         var signatures = Set<[EditorObjectKind]>()
         var compactRows = 0, lowRows = 0, longRows = 0
+        var sawExtraRows = false
         var switchedRows = false
         for (size, difficulty, viewport, players, seed) in samples {
             let context = "\(size) \(difficulty) \(viewport) \(players)人 seed=\(seed)"
@@ -2098,14 +2108,26 @@ final class GravityRunforgeTests: XCTestCase {
             if size == .xs { compactRows += rows.count }
             if viewport == low { lowRows += rows.count }
             if size == .extraLarge { longRows += rows.count }
+            // #45 額外地形只能是兩格短排，且每排都必須位在淨空超過 300 的上下跑面之間。
+            let railsForFill = outerRails(in: map, runwayEnd: x + 200)
+            let extraCandidates = rows.filter { row in
+                guard row.tracks.count == 2 else { return false }
+                let bounds = row.tracks.reduce(CGRect.null) { $0.union($1.bounds) }
+                let above = railsForFill[0].filter { $0.maxX > bounds.minX && $0.minX < bounds.maxX }.map(\.maxY).max()
+                let below = railsForFill[1].filter { $0.maxX > bounds.minX && $0.minX < bounds.maxX }.map(\.minY).min()
+                guard let above, let below else { return false }
+                return below - above > 300 && bounds.minY > above && bounds.maxY < below
+            }.count
             if size == .large || size == .extraLarge {
                 let sections = Int(ceil(map.dimensions.width / 1440))
-                XCTAssertLessThanOrEqual(rows.count, sections * 2, context)
+                XCTAssertLessThanOrEqual(rows.count - extraCandidates, sections * 2, context)
+                if rows.count > sections * 2 { sawExtraRows = true }
                 XCTAssertTrue(rows.allSatisfy { (2...4).contains($0.tracks.count) }, context)
             } else {
                 let baseLimit = size == .xs ? 1 : size == .medium ? 3 : 2
                 let extra = size == .xs || viewport == low ? 0 : 2
-                XCTAssertLessThanOrEqual(rows.count, baseLimit + extra, context)
+                XCTAssertLessThanOrEqual(rows.count - extraCandidates, baseLimit + extra, context)
+                if rows.count > baseLimit + extra { sawExtraRows = true }
             }
             // 從成圖辨識上下外軌間的兩排，在重疊區實際翻轉並落到另一排。
             let spans = rows.map { row in
@@ -2196,6 +2218,7 @@ final class GravityRunforgeTests: XCTestCase {
                 }
             }
         }
+        XCTAssertTrue(sawExtraRows, "寬敞區應能超過原本的中排配額")
         XCTAssertTrue(switchedRows, "生成圖須能在兩條中排之間翻轉落地")
         XCTAssertGreaterThan(compactRows, 0, "短圖需確實保留中間排")
         XCTAssertGreaterThan(lowRows, 0, "矮圖需確實保留中間排")
