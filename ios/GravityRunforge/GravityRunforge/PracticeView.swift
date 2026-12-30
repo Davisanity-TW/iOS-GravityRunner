@@ -121,9 +121,11 @@ struct PracticeView: View {
                             Text(map.name)
                                 .font(.headline)
                                 .lineLimit(1)
-                            Text(map.mapSize.label)
+                            Text(map.mapDetailsLabel)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.72))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                             if let capacityLabel {
                                 Text(capacityLabel)
                                     .font(.caption)
@@ -136,7 +138,7 @@ struct PracticeView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(map.name)
-                    .accessibilityValue(capacityLabel ?? "")
+                    .accessibilityValue([map.mapDetailsLabel, capacityLabel].compactMap { $0 }.joined(separator: "，"))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
@@ -426,7 +428,7 @@ struct RunMapPicker: View {
                                     Button {
                                         selection = entry
                                     } label: {
-                                        mapCard(title: entry.map.name, subtitle: entry.map.mapSize.label) {
+                                        mapCard(title: entry.map.name, subtitle: entry.map.mapDetailsLabel) {
                                             MapThumbnail(level: entry.map)
                                         }
                                     }
@@ -473,6 +475,7 @@ struct RunMapPicker: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.72))
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .padding(12)
         .frame(width: 198, alignment: .leading)

@@ -229,6 +229,31 @@ final class DistanceSpeedTests: XCTestCase {
 }
 
 final class GravityRunforgeTests: XCTestCase {
+    func testMapDifficultySurvivesDraftAndNamedSaveAndDefaultsForLegacyMaps() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let draft = LevelDocument(name: "草稿", objects: [], mapSize: .xs, canvasHeight: 402,
+                                  generatedDifficulty: .hard)
+        try store.saveDraft(draft)
+        var named = try XCTUnwrap(store.loadDraft())
+        XCTAssertEqual(named.mapDetailsLabel, "難度 困難 · XS（2000）")
+        named.name = "另存地圖"
+        named.mapSize = .small
+        let manual = LevelDocument(name: "手繪", objects: [], mapSize: .xs, canvasHeight: 402)
+        try store.save([named, manual])
+        let reopened = try store.load()
+        XCTAssertEqual(reopened.first { $0.id == draft.id }?.mapDetailsLabel, "難度 困難 · S（10000）")
+        XCTAssertEqual(reopened.first { $0.id == manual.id }?.mapDetailsLabel, "難度 未設定 · XS（2000）")
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as? [String: Any])
+        json.removeValue(forKey: "generatedDifficulty")
+        let legacy = try JSONDecoder().decode(LevelDocument.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(legacy.generatedDifficulty)
+        XCTAssertEqual(legacy.dimensions, draft.dimensions)
+        XCTAssertEqual(legacy.mapDetailsLabel, "難度 未設定 · XS（2000）")
+    }
+
     func testRunBackdropPersistsPerMapAndDefaultsForOlderMaps() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -413,6 +438,7 @@ final class GravityRunforgeTests: XCTestCase {
             var rng = MapRNG(state: 49)
             let recipe = MapRecipe(name: "半尺寸", players: 2, size: .xs, difficulty: difficulty)
             let map = try recipe.generate(viewport: view, parameters: .init(), using: &rng)
+            XCTAssertEqual(map.generatedDifficulty, difficulty)
             let solids = map.objects.filter(\.kind.isSolid)
             XCTAssertEqual(Set(solids.map(\.kind)), [.platform, .speed, .hazard])
             XCTAssertTrue(solids.allSatisfy {
@@ -4336,7 +4362,8 @@ final class MapGenerationHandoffTests: XCTestCase {
 
     @MainActor
     private func context(_ map: SavedMap) -> MapGeneration.EditorHandoff.Context {
-        .init(mapID: map.id, name: map.name, objects: map.objects, size: map.mapSize, height: map.canvasHeight)
+        .init(mapID: map.id, name: map.name, objects: map.objects, size: map.mapSize, height: map.canvasHeight,
+              backdrop: map.backdrop, generatedDifficulty: map.generatedDifficulty)
     }
 
     @MainActor
@@ -4611,6 +4638,7 @@ final class MapGenerationHandoffTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: directory) }
             let store = LocalMapStore(directory: directory)
             var original = map("原稿")
+            original.generatedDifficulty = .easy
             let other = map("其他圖")
             try store.save(isDraft ? [other] : [original, other])
             original.name = "編輯後名稱"
@@ -4641,6 +4669,7 @@ final class MapGenerationHandoffTests: XCTestCase {
             else { preserved = try store.load().first { $0.id == original.id } }
             XCTAssertEqual(preserved?.name, original.name)
             XCTAssertEqual(preserved?.objects, original.objects)
+            XCTAssertEqual(preserved?.generatedDifficulty, .easy)
             XCTAssertEqual(try store.load().filter { $0.id == original.id }.count, isDraft ? 0 : 1)
             gate.finish()
             await fulfillment(of: [delivered], timeout: 5)
@@ -4949,6 +4978,7 @@ final class GeneratedEditorViewportTests: XCTestCase {
         XCTAssertTrue(try service.openGenerated(generated.id, context: draft, currentMapID: nil,
                                                 storageReady: true, onPreserved: { _ in }, load: { opened = $0 }))
         let reopened = try XCTUnwrap(opened)
+        XCTAssertEqual(reopened.generatedDifficulty, recipe.difficulty)
         let objects = reopened.editorObjects(at: gameViewport.height)
         XCTAssertTrue(objects == generated.objects)
         XCTAssertEqual(reopened.dimensions.width, 46_000)

@@ -69,6 +69,18 @@ enum MapSizeOption: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+enum MapDifficulty: String, CaseIterable, Codable, Sendable {
+    case easy, normal, hard
+
+    var title: String {
+        switch self {
+        case .easy: "簡單"
+        case .normal: "普通"
+        case .hard: "困難"
+        }
+    }
+}
+
 struct CheckpointAnchor: Codable, Equatable, Sendable {
     let supportID: UUID
     let x: CGFloat
@@ -259,19 +271,34 @@ struct LevelDocument: Identifiable, Codable {
     var mapSize: MapSizeOption
     var canvasHeight: CGFloat
     var backdrop: RunBackdrop
+    // 記錄生成時的選項；後續編輯不重新推算難度。
+    var generatedDifficulty: MapDifficulty?
     var updatedAt: Date
 
-    init(id: UUID = UUID(), name: String, objects: [EditorObject], mapSize: MapSizeOption = .small, canvasHeight: CGFloat, backdrop: RunBackdrop = .random, updatedAt: Date = Date()) {
+    init(id: UUID = UUID(), name: String, objects: [EditorObject], mapSize: MapSizeOption = .small,
+         canvasHeight: CGFloat, backdrop: RunBackdrop = .random, generatedDifficulty: MapDifficulty? = nil,
+         updatedAt: Date = Date()) {
         self.id = id
         self.name = name
         self.objects = objects
         self.mapSize = mapSize
         self.canvasHeight = canvasHeight
         self.backdrop = backdrop
+        self.generatedDifficulty = generatedDifficulty
         self.updatedAt = updatedAt
     }
 
-    private enum CodingKeys: String, CodingKey { case formatVersion, id, name, objects, mapSize, canvasHeight, backdrop, updatedAt }
+    var mapDetailsLabel: String {
+        Self.mapDetailsLabel(size: mapSize, difficulty: generatedDifficulty)
+    }
+
+    static func mapDetailsLabel(size: MapSizeOption, difficulty: MapDifficulty?) -> String {
+        "難度 \(difficulty?.title ?? "未設定") · \(size.label)"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion, id, name, objects, mapSize, canvasHeight, backdrop, generatedDifficulty, updatedAt
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -286,6 +313,8 @@ struct LevelDocument: Identifiable, Codable {
         // 舊地圖及未知的新版主題均可沿用隨機背景。
         let choice = try container.decodeIfPresent(String.self, forKey: .backdrop)
         backdrop = choice.flatMap(RunBackdrop.init(rawValue:)) ?? .random
+        let difficulty = try container.decodeIfPresent(String.self, forKey: .generatedDifficulty)
+        generatedDifficulty = difficulty.flatMap(MapDifficulty.init(rawValue:))
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 }

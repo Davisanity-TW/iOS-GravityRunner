@@ -913,6 +913,7 @@ private struct EditorView: View {
     @State private var offset: CGSize = .zero
     @State private var mapSizeOption: MapSizeOption = .small
     @State private var backdrop: RunBackdrop = .random
+    @State private var generatedDifficulty: MapDifficulty?
     @GestureState private var pinchZoom: CGFloat = 1
     private let scrollBarThickness: CGFloat = 28
     private let scrollBarGap: CGFloat = 6
@@ -942,6 +943,11 @@ private struct EditorView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("重新命名地圖：\(mapName)")
+
+                    Text(LevelDocument.mapDetailsLabel(size: mapSizeOption, difficulty: generatedDifficulty))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
 
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
@@ -1609,6 +1615,7 @@ private struct EditorView: View {
         maps[index].mapSize = mapSizeOption
         maps[index].canvasHeight = mapHeight
         maps[index].backdrop = backdrop
+        maps[index].generatedDifficulty = generatedDifficulty
         maps[index].updatedAt = Date()
         if persist(maps) { recordSavedContents() }
     }
@@ -1621,10 +1628,8 @@ private struct EditorView: View {
             saveCurrentMap(at: index)
         } else {
             // 草稿獨立於地圖清單保存，手動儲存時仍可自行命名。
-            let draft = SavedMap(id: unnamedMapID, name: mapName, objects: objects,
-                                 mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
             do {
-                try LocalMapStore.shared.saveDraft(draft)
+                try LocalMapStore.shared.saveDraft(unnamedMap(named: mapName))
                 recordSavedContents()
             } catch { editorError = error.localizedDescription }
         }
@@ -1636,10 +1641,15 @@ private struct EditorView: View {
         lastSavedBackdrop = backdrop
     }
 
+    private func unnamedMap(named name: String) -> SavedMap {
+        SavedMap(id: unnamedMapID, name: name, objects: objects, mapSize: mapSizeOption,
+                 canvasHeight: mapHeight, backdrop: backdrop, generatedDifficulty: generatedDifficulty)
+    }
+
     private func saveNewMap() {
         let name = draftMapName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, savedMaps.count < LocalMapStore.maxMapCount else { return }
-        let map = SavedMap(id: unnamedMapID, name: name, objects: objects, mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop)
+        let map = unnamedMap(named: name)
         guard persist(savedMaps + [map]) else { return }
         currentMapID = map.id
         mapName = map.name
@@ -1667,6 +1677,7 @@ private struct EditorView: View {
         mapName = map.name
         mapSizeOption = map.mapSize
         backdrop = map.backdrop
+        generatedDifficulty = map.generatedDifficulty
         generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
@@ -1692,6 +1703,7 @@ private struct EditorView: View {
         mapName = "未命名地圖"
         mapSizeOption = .small
         backdrop = .random
+        generatedDifficulty = nil
         generationHandoff.contentChanged(from: oldContext, to: generationContext)
         recordSavedContents()
         paintKind = nil
@@ -1719,7 +1731,7 @@ private struct EditorView: View {
 
     private var generationContext: MapGeneration.EditorHandoff.Context {
         .init(mapID: currentMapID ?? unnamedMapID, name: mapName, objects: objects,
-              size: mapSizeOption, height: mapHeight, backdrop: backdrop)
+              size: mapSizeOption, height: mapHeight, backdrop: backdrop, generatedDifficulty: generatedDifficulty)
     }
 
     private func startGeneration(_ recipe: MapRecipe) -> Bool {
@@ -1758,9 +1770,7 @@ private struct EditorView: View {
             renameMap(map, to: name)
         } else {
             do {
-                try LocalMapStore.shared.saveDraft(
-                    SavedMap(id: unnamedMapID, name: name, objects: objects,
-                             mapSize: mapSizeOption, canvasHeight: mapHeight, backdrop: backdrop))
+                try LocalMapStore.shared.saveDraft(unnamedMap(named: name))
                 mapName = name
                 recordSavedContents()
             } catch { editorError = error.localizedDescription }
@@ -1879,6 +1889,9 @@ private struct MapLibraryView: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(map.name)
                                             .foregroundStyle(.primary)
+                                        Text(map.mapDetailsLabel)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                         Text("更新於 \(map.updatedAt.formatted(date: .abbreviated, time: .shortened)) · \(map.objects.count) 個方塊")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)

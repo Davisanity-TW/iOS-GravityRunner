@@ -722,24 +722,24 @@ struct LowToleranceScan {
     }
 }
 
-struct MapRecipe: Sendable {
-    enum Difficulty: String, CaseIterable {
-        case easy = "簡單", normal = "普通", hard = "困難"
-
-        var spacing: Int {
-            switch self {
-            case .easy: 5
-            case .normal: 4
-            case .hard: 3
-            }
-        }
-
-        var maximumTrackComponent: Int { 2 * spacing }
-
-        func acceptsTrackComponents(in objects: [EditorObject]) -> Bool {
-            TrackConnectivity.components(in: objects).allSatisfy { (2...maximumTrackComponent).contains($0.count) }
+extension MapDifficulty {
+    var spacing: Int {
+        switch self {
+        case .easy: 5
+        case .normal: 4
+        case .hard: 3
         }
     }
+
+    var maximumTrackComponent: Int { 2 * spacing }
+
+    func acceptsTrackComponents(in objects: [EditorObject]) -> Bool {
+        TrackConnectivity.components(in: objects).allSatisfy { (2...maximumTrackComponent).contains($0.count) }
+    }
+}
+
+struct MapRecipe: Sendable {
+    typealias Difficulty = MapDifficulty
 
     private static let finishRunway: CGFloat = 120
     private static let tileSize: CGFloat = 20
@@ -1803,7 +1803,7 @@ struct MapRecipe: Sendable {
             throw LevelError.invalid("上下邊界的地形變化覆蓋不足。")
         }
         var map = LevelDocument(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                objects: tiles, mapSize: size, canvasHeight: height)
+                                objects: tiles, mapSize: size, canvasHeight: height, generatedDifficulty: difficulty)
         if try extendShortLandings(in: &map, rails: formedRails, start: start, playable: playable,
                                   minimumCoverage: minimum, landings: outerLandings,
                                   parameters: parameters, checkBudget: checkBudget) {
@@ -4014,16 +4014,18 @@ final class MapGeneration: ObservableObject {
             let size: MapSizeOption
             let height: CGFloat
             let backdrop: RunBackdrop
+            let generatedDifficulty: MapDifficulty?
 
             // 舊呼叫未指定背景時，維持隨機背景。
             init(mapID: UUID, name: String, objects: [EditorObject], size: MapSizeOption,
-                 height: CGFloat, backdrop: RunBackdrop = .random) {
+                 height: CGFloat, backdrop: RunBackdrop = .random, generatedDifficulty: MapDifficulty? = nil) {
                 self.mapID = mapID
                 self.name = name
                 self.objects = objects
                 self.size = size
                 self.height = height
                 self.backdrop = backdrop
+                self.generatedDifficulty = generatedDifficulty
             }
         }
 
@@ -4134,7 +4136,8 @@ final class MapGeneration: ObservableObject {
         }
         try store.preserveForGeneration(
             SavedMap(id: context.mapID, name: context.name, objects: context.objects,
-                     mapSize: context.size, canvasHeight: context.height, backdrop: context.backdrop),
+                     mapSize: context.size, canvasHeight: context.height, backdrop: context.backdrop,
+                     generatedDifficulty: context.generatedDifficulty),
              currentMapID: currentMapID)
         return try store.load()
     }
@@ -4220,7 +4223,7 @@ struct MapGeneratorForm: View {
                     }
                     choices("遊玩人數", Array(1...4), $recipe.players) { "\($0) 人" }
                     choices("地圖尺寸", MapSizeOption.allCases, $recipe.size) { $0.rawValue }
-                    choices("地圖難度", MapRecipe.Difficulty.allCases, $recipe.difficulty) { $0.rawValue }
+                    choices("地圖難度", MapRecipe.Difficulty.allCases, $recipe.difficulty) { $0.title }
                     Text("難度越高，缺口與加速帶越密集。翻轉重力可踩上危險物。")
                         .font(.caption).foregroundStyle(.cyan)
                 }
