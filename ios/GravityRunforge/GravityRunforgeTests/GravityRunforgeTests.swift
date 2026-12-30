@@ -1980,6 +1980,7 @@ final class GravityRunforgeTests: XCTestCase {
             (.small, .easy, standard, 2, 49), (.small, .normal, standard, 3, 56),
             (.small, .hard, standard, 4, 49), (.small, .normal, low, 1, 56),
             (.medium, .normal, standard, 2, 64), (.medium, .easy, tall, 2, 49),
+            (.large, .normal, standard, 4, 49), (.large, .hard, standard, 2, 56),
             (.extraLarge, .hard, standard, 4, 49), (.extraLarge, .normal, tall, 2, 56)
         ]
         var kinds = Set<Set<EditorObjectKind>>()
@@ -2030,13 +2031,30 @@ final class GravityRunforgeTests: XCTestCase {
             if size == .xs { compactRows += rows.count }
             if viewport == low { lowRows += rows.count }
             if size == .extraLarge { longRows += rows.count }
-            let baseLimit = size == .xs ? 1 : size == .extraLarge ? 5 : size == .medium ? 3 : 2
-            let extra = size == .xs || viewport == low ? 0 : 2
-            XCTAssertLessThanOrEqual(rows.count, baseLimit + extra, context)
+            if size == .large || size == .extraLarge {
+                let sections = Int(ceil(map.dimensions.width / 1440))
+                XCTAssertLessThanOrEqual(rows.count, sections * 2, context)
+                XCTAssertTrue(rows.allSatisfy { (2...4).contains($0.tracks.count) }, context)
+            } else {
+                let baseLimit = size == .xs ? 1 : size == .medium ? 3 : 2
+                let extra = size == .xs || viewport == low ? 0 : 2
+                XCTAssertLessThanOrEqual(rows.count, baseLimit + extra, context)
+            }
             // 從成圖辨識上下外軌間的兩排，在重疊區實際翻轉並落到另一排。
             let spans = rows.map { row in
                 row.tracks.reduce(CGRect.null) { $0.union($1.bounds) }
             }
+            if size == .large || size == .extraLarge {
+                // 用成圖的實際平台檢查密度，避免新增的中排全部集中在頭尾。
+                let positions = spans.map { $0.midX / map.dimensions.width }
+                let occupied = Set(positions.map { Int($0 * 5) })
+                let detail = "\(context) 中排位置 \(positions.map { Int($0 * 100) })%"
+                print("MAP41 \(context) 中排 \(positions.count) 排，覆蓋 \(occupied.count)/5 區")
+                XCTAssertGreaterThanOrEqual(positions.count, size == .large ? 8 : 10, detail)
+                XCTAssertTrue(positions.contains { (0.4...0.6).contains($0) }, detail)
+                XCTAssertGreaterThanOrEqual(occupied.count, 4, detail)
+            }
+            var verifiedPair = false
             for top in spans {
                 let partners = spans.filter { other in
                     other != top && min(top.maxX, other.maxX) > max(top.minX, other.minX)
@@ -2072,6 +2090,10 @@ final class GravityRunforgeTests: XCTestCase {
                                    fromTop ? bottom.minY : top.maxY, accuracy: 0.000001, context)
                 }
                 switchedRows = true
+                verifiedPair = true
+            }
+            if size == .large || size == .extraLarge {
+                XCTAssertTrue(verifiedPair, "\(context) 須實際驗證錯位第四排雙向翻轉")
             }
             for (row, stop) in rows {
                 let last = try XCTUnwrap(row.last, context)
