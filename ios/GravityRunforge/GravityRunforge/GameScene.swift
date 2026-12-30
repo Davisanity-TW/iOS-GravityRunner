@@ -360,8 +360,9 @@ extension SKScene {
     private static let levelGeometryTextures = connectedEditorTiles.mapValues { SKTexture(image: $0) }
 
     func addLevelGeometry(_ level: LevelDocument) {
+        let displayBounds = TrackConnectivity.displayBounds(in: level.objects)
         for object in level.objects where object.kind != .spawn {
-            let bounds = object.bounds(inMapHeight: level.canvasHeight)
+            let bounds = displayBounds[object.id] ?? object.bounds(inMapHeight: level.canvasHeight)
             let center = CGPoint(x: bounds.midX, y: level.canvasHeight - bounds.midY)
             if object.isFullHeightMarker {
                 let beam = SKNode()

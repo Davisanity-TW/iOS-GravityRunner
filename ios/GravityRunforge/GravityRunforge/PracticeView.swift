@@ -237,6 +237,7 @@ struct MapThumbnail: View {
     var theme = MapPreviewTheme()
 
     var body: some View {
+        let displayBounds = TrackConnectivity.displayBounds(in: level.objects)
         GeometryReader { viewport in
             let scale = viewport.size.height / level.canvasHeight
             ZStack {
@@ -245,7 +246,7 @@ struct MapThumbnail: View {
                     .scaledToFill()
                     .frame(width: viewport.size.width, height: viewport.size.height)
                     .overlay(.black.opacity(0.32))
-                MapPreviewTiles(level: level, scale: scale, theme: theme)
+                MapPreviewTiles(level: level, scale: scale, displayBounds: displayBounds, theme: theme)
             }
             .clipped()
         }
@@ -256,6 +257,7 @@ struct MapThumbnail: View {
 private struct MapPreviewTiles: View {
     let level: LevelDocument
     let scale: CGFloat
+    let displayBounds: [UUID: CGRect]
     var shift: CGFloat = 0
     var theme = MapPreviewTheme()
 
@@ -267,7 +269,7 @@ private struct MapPreviewTiles: View {
             drawing.translateBy(x: -shift, y: 0)
             drawing.scaleBy(x: scale, y: scale)
             for object in level.objects where object.kind != .spawn {
-                let bounds = object.bounds(inMapHeight: level.canvasHeight)
+                let bounds = displayBounds[object.id] ?? object.bounds(inMapHeight: level.canvasHeight)
                 guard visible.intersects(bounds) else { continue }
                 if object.isFullHeightMarker {
                     object.kind.drawBeam(in: bounds, context: drawing)
@@ -285,10 +287,12 @@ private struct PracticePreview: View {
     @State private var progress: Double = 0
     let level: LevelDocument
     private let startPosition: CGPoint?
+    private let displayBounds: [UUID: CGRect]
 
     init(level: LevelDocument, viewportWidth: CGFloat) {
         self.level = level
         startPosition = try? level.startConfiguration(x: LevelDocument.centeredStartX(viewportWidth: viewportWidth)).position
+        displayBounds = TrackConnectivity.displayBounds(in: level.objects)
     }
 
     var body: some View {
@@ -331,7 +335,7 @@ private struct PracticePreview: View {
                         MapGrid(mapSize: level.dimensions, startPosition: startPosition)
                             .scaleEffect(scale, anchor: .topLeading)
                             .offset(x: -shift)
-                        MapPreviewTiles(level: level, scale: scale, shift: shift)
+                        MapPreviewTiles(level: level, scale: scale, displayBounds: displayBounds, shift: shift)
                     }
                     .frame(width: viewport.size.width, height: canvasHeight, alignment: .topLeading)
                     .clipped()

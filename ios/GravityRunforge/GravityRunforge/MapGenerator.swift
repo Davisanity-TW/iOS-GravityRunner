@@ -172,8 +172,10 @@ enum DeadBranchAnalyzer {
 }
 
 enum TrackConnectivity {
+    static let displayGap: CGFloat = 14
+    private static let tolerance: CGFloat = 0.000001
+
     static func components(in objects: [EditorObject]) -> [[Int]] {
-        let tolerance: CGFloat = 0.000001
         let indices = objects.indices.filter {
             objects[$0].kind == .platform || objects[$0].kind == .speed
         }
@@ -208,6 +210,64 @@ enum TrackConnectivity {
             groups[root(index), default: []].append(indices[index])
         }
         return groups.values.sorted { $0[0] < $1[0] }
+    }
+
+    static func componentIDs(in objects: [EditorObject]) -> [UUID: Int] {
+        var result: [UUID: Int] = [:]
+        for group in components(in: objects) {
+            for index in group {
+                result[objects[index].id] = group[0]
+            }
+        }
+        return result
+    }
+
+    static func displayBounds(in objects: [EditorObject]) -> [UUID: CGRect] {
+        displayBounds(in: objects, componentIDs: componentIDs(in: objects))
+    }
+
+    // 編輯器可只傳入視窗附近的物件，仍用全圖分組判斷是否在視窗外相連。
+    static func displayBounds(in objects: [EditorObject], componentIDs: [UUID: Int]) -> [UUID: CGRect] {
+        let tiles = objects.filter { componentIDs[$0.id] != nil }
+            .map { (id: $0.id, bounds: $0.bounds) }.sorted { $0.bounds.minX < $1.bounds.minX }
+        var active: [(id: UUID, bounds: CGRect)] = []
+        var leading: [UUID: CGFloat] = [:], trailing: [UUID: CGFloat] = [:]
+        var joinedLeft = Set<UUID>(), joinedRight = Set<UUID>()
+        for right in tiles {
+            active.removeAll { $0.bounds.maxX + displayGap <= right.bounds.minX }
+            for left in active {
+                let gap = right.bounds.minX - left.bounds.maxX
+                let overlap = min(left.bounds.maxY, right.bounds.maxY) - max(left.bounds.minY, right.bounds.minY)
+                // 上下錯位堆疊時，也不能裁掉只剩一小段的水平共邊。
+                if abs(overlap) <= tolerance && gap < -tolerance && -gap <= displayGap {
+                    joinedRight.insert(left.id)
+                    joinedLeft.insert(right.id)
+                }
+                guard overlap > tolerance else { continue }
+                if gap <= tolerance {
+                    // 局部共邊也要保護，避免另一排的鄰居把共邊裁斷。
+                    if right.bounds.maxX >= left.bounds.maxX - tolerance { joinedRight.insert(left.id) }
+                    if right.bounds.minX >= left.bounds.minX + tolerance { joinedLeft.insert(right.id) }
+                    continue
+                }
+                guard componentIDs[left.id] != componentIDs[right.id] else { continue }
+                let inset = min((displayGap - gap) / 2, min(left.bounds.width, right.bounds.width) / 4)
+                trailing[left.id] = max(trailing[left.id] ?? 0, inset)
+                leading[right.id] = max(leading[right.id] ?? 0, inset)
+            }
+            active.append(right)
+        }
+        var result: [UUID: CGRect] = [:]
+        for tile in tiles {
+            let left = joinedLeft.contains(tile.id) ? 0 : leading[tile.id] ?? 0
+            let right = joinedRight.contains(tile.id) ? 0 : trailing[tile.id] ?? 0
+            guard left + right > 0 else { continue }
+            var frame = tile.bounds
+            frame.origin.x += left
+            frame.size.width -= left + right
+            result[tile.id] = frame
+        }
+        return result
     }
 }
 

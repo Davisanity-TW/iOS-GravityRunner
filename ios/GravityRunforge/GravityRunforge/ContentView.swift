@@ -2208,9 +2208,13 @@ struct EditorGrid: View {
     let startLineX: CGFloat?
     let selectionScale: CGFloat
     let onEditStart: () -> Void
+    @State private var connectivity: (objects: [EditorObject], componentIDs: [UUID: Int])? = nil
 
     var visibleHandles: [Handle] {
-        let bounds = viewport.mapBounds
+        handles(in: viewport.mapBounds)
+    }
+
+    private func handles(in bounds: CGRect) -> [Handle] {
         let selection = selectedObjectID
         return objects.enumerated().compactMap { index, object in
             // 拖曳一開始就選取物件，拖出視窗時也保留它的手勢與 @State。
@@ -2220,20 +2224,32 @@ struct EditorGrid: View {
     }
 
     var body: some View {
+        let visible = viewport.mapBounds
+        let nearby = handles(in: visible.insetBy(dx: -TrackConnectivity.displayGap, dy: 0))
+        let displayBounds: [UUID: CGRect] = connectivity.flatMap { snapshot in
+            guard snapshot.objects == objects else { return nil }
+            return TrackConnectivity.displayBounds(in: nearby.map(\.object), componentIDs: snapshot.componentIDs)
+        } ?? [:]
+
         ZStack(alignment: .topLeading) {
             MapGrid(mapSize: mapSize, startPosition: startPosition, viewport: viewport)
 
-            ForEach(visibleHandles) { handle in
+            ForEach(nearby.filter {
+                $0.id == selectedObjectID || visible.intersects($0.object.bounds(inMapHeight: mapSize.height))
+            }) { handle in
                 let object = handle.object
                 let isSelected = selectedObjectID == object.id
                 let preview = isSelected ? object.resizedInEditor(by: selectionScale, mapSize: mapSize) : object
                 let bounds = preview.bounds(inMapHeight: mapSize.height)
+                let artwork = preview == object ? (displayBounds[object.id] ?? bounds) : bounds
                 let origin = viewport.viewPoint(for: bounds.origin)
                 EditorObjectHandle(
                     object: binding(for: handle),
                     zoom: viewport.scale,
                     isSelected: isSelected,
                     displayFootprint: bounds.size,
+                    artworkWidth: artwork.width,
+                    artworkOffsetX: artwork.midX - bounds.midX,
                     mapSize: mapSize,
                     onSelect: {
                         guard liveIndex(for: handle) != nil else { return }
@@ -2257,6 +2273,12 @@ struct EditorGrid: View {
             }
         }
         .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+        .task(id: objects) { [snapshot = objects] in
+            // 捲動、縮放不重建分組；拖曳停頓後才重算變更的地圖。
+            if connectivity != nil { try? await Task.sleep(for: .milliseconds(80)) }
+            guard !Task.isCancelled else { return }
+            connectivity = (snapshot, TrackConnectivity.componentIDs(in: snapshot))
+        }
     }
 
     func binding(for handle: Handle) -> Binding<EditorObject> {
@@ -2281,6 +2303,8 @@ private struct EditorObjectHandle: View {
     let zoom: CGFloat
     let isSelected: Bool
     let displayFootprint: CGSize
+    let artworkWidth: CGFloat
+    let artworkOffsetX: CGFloat
     let mapSize: CGSize
     let onSelect: () -> Void
     let onEditStart: () -> Void
@@ -2297,6 +2321,8 @@ private struct EditorObjectHandle: View {
                     object.kind.editorImage
                         .resizable()
                         .aspectRatio(object.kind == .hazard ? 1 : nil, contentMode: .fit)
+                        .frame(width: artworkWidth, height: displayFootprint.height)
+                        .offset(x: artworkOffsetX)
                 }
 
                 if isSelected {

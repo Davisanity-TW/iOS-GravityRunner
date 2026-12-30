@@ -316,6 +316,46 @@ final class GravityRunforgeTests: XCTestCase {
         return components.sorted { $0[0] < $1[0] }
     }
 
+    func testStarRail778ASeparatesMixedGroupsAtEditorZoom() throws {
+        // 還原星軌 778A 綠圈的 4 個加速接 8 個平台，切在第六格。
+        let row = (0..<12).map { i -> EditorObject in
+            let x = 4470 + CGFloat(i) * 60 + (i < 6 ? 0 : 1.875)
+            return EditorObject(kind: i < 4 ? .speed : .platform, position: CGPoint(x: x, y: 370), size: 20)
+        }
+        XCTAssertEqual(TrackConnectivity.components(in: row).map(\.count), [6, 6])
+        let frames = TrackConnectivity.displayBounds(in: row)
+        XCTAssertEqual(Set(frames.keys), [row[5].id, row[6].id])
+        let left = try XCTUnwrap(frames[row[5].id])
+        let right = try XCTUnwrap(frames[row[6].id])
+        XCTAssertGreaterThanOrEqual((right.minX - left.maxX) * 0.48, 6)
+        XCTAssertEqual(left.minX, row[5].bounds.minX)
+        XCTAssertEqual(right.maxX, row[6].bounds.maxX)
+        XCTAssertEqual(left.height, row[5].bounds.height)
+        XCTAssertEqual(row[6].bounds.minX - row[5].bounds.maxX, 1.875)
+        XCTAssertEqual(TrackConnectivity.displayBounds(in: Array(row.reversed())), frames)
+    }
+
+    func testTrackDisplayPreservesCornersHazardsAndConnectedBridge() {
+        func tile(_ x: CGFloat, _ y: CGFloat, _ kind: EditorObjectKind = .platform) -> EditorObject {
+            EditorObject(kind: kind, position: CGPoint(x: x, y: y), size: 20)
+        }
+        let pair = [tile(30, 10), tile(91.875, 10, .speed)]
+        XCTAssertTrue(TrackConnectivity.displayBounds(in: pair + [tile(60, 30)]).isEmpty)
+        let offset = [pair[0], tile(91.875, 10.5), tile(91.875, -9.5)]
+        let frames = TrackConnectivity.displayBounds(in: offset)
+        XCTAssertEqual(frames[pair[0].id]?.width, 53.9375)
+        XCTAssertEqual(frames[offset[1].id]?.minX, 67.9375)
+        let staggered = [tile(30, 30), tile(90, 20), tile(91.875, 41), tile(28.125, 9)]
+        let staggeredFrames = TrackConnectivity.displayBounds(in: staggered)
+        XCTAssertNil(staggeredFrames[staggered[0].id])
+        XCTAssertNil(staggeredFrames[staggered[1].id])
+        let stack = [tile(30, 30), tile(85, 50), tile(91.875, 20)]
+        XCTAssertNil(TrackConnectivity.displayBounds(in: stack)[stack[0].id])
+        XCTAssertTrue(TrackConnectivity.displayBounds(in: [tile(30, 10), tile(91, 30)]).isEmpty)
+        XCTAssertTrue(TrackConnectivity.displayBounds(in: [tile(30, 10), tile(71, 10, .hazard)]).isEmpty)
+        XCTAssertTrue(TrackConnectivity.displayBounds(in: [tile(30, 10), tile(150, 10)]).isEmpty)
+    }
+
     func testTrackComponentsJoinEdgesAcrossMaterialsButExcludeCorners() {
         let a = EditorObject(kind: .platform, position: CGPoint(x: 60, y: 20))
         let b = EditorObject(kind: .speed, position: CGPoint(x: 180, y: 60))
@@ -2715,6 +2755,8 @@ final class GravityRunforgeTests: XCTestCase {
         defer { window.isHidden = true }
 
         print("MAP35 map width=\(map.dimensions.width) objects=\(map.objects.count) sprites=\(objects.count)")
+        let artwork = TrackConnectivity.displayBounds(in: map.objects)
+        XCTAssertFalse(artwork.isEmpty)
         for entry in 1...3 {
             let before = sceneEntryFootprintMiB()
             var scene: GameScene? = GameScene(level: map)
@@ -2728,7 +2770,10 @@ final class GravityRunforgeTests: XCTestCase {
                 XCTAssertEqual(sprites.count, objects.count)
                 var textureIDs: [String: Set<ObjectIdentifier>] = [:]
                 for (object, sprite) in zip(objects, sprites) {
-                    let bounds = object.bounds(inMapHeight: map.canvasHeight)
+                    let physical = object.bounds(inMapHeight: map.canvasHeight)
+                    let bounds = artwork[object.id] ?? physical
+                    XCTAssertTrue(physical.contains(bounds))
+                    XCTAssertEqual(physical.height, bounds.height)
                     XCTAssertEqual(sprite.size, bounds.size)
                     XCTAssertEqual(sprite.position, CGPoint(x: bounds.midX, y: map.canvasHeight - bounds.midY))
                     guard let texture = sprite.texture else {
