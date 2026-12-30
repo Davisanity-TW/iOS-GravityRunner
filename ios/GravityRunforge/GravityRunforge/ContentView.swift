@@ -867,6 +867,48 @@ struct GameView: View {
     }
 }
 
+struct EditorGenerationLock: ViewModifier {
+    @ObservedObject var generation: MapGeneration
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(generation.running)
+            .allowsHitTesting(!generation.running)
+            .accessibilityHidden(generation.running)
+            .overlay {
+                if generation.running { generationOverlay }
+            }
+            .navigationBarBackButtonHidden(generation.running)
+    }
+
+    private var generationOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.7)
+                .ignoresSafeArea()
+                .accessibilityHidden(true)
+
+            VStack(spacing: 16) {
+                ProgressView("生成中…")
+                    .tint(.cyan)
+                    .font(.headline)
+                    .accessibilityIdentifier("editor-generation-progress")
+                Button(action: { generation.cancel() }) {
+                    MainMenuButtonLabel("取消生成")
+                }
+                .buttonStyle(PressFeedbackStyle(showGlow: false))
+                .accessibilityIdentifier("editor-generation-cancel")
+            }
+            .foregroundStyle(.white)
+            .padding(20)
+            .frame(maxWidth: 250)
+            .modifier(MapPickerCardSurface(isSelected: true))
+            .padding(.horizontal, 16)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+    }
+}
+
 private struct EditorView: View {
     @ObservedObject private var generation = MapGeneration.shared
     @State private var showGenerator = false
@@ -926,6 +968,7 @@ private struct EditorView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     BackButton {
+                        guard !generation.running else { return }
                         generationHandoff.leave()
                         editorPresent = false
                         dismiss()
@@ -955,17 +998,15 @@ private struct EditorView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Button {
-                                if generation.running {
-                                    generation.cancel()
-                                } else if savedMaps.count >= LocalMapStore.maxMapCount {
+                                if savedMaps.count >= LocalMapStore.maxMapCount {
                                     showGeneratorLimit = true
                                 } else {
                                     showGenerator = true
                                 }
                             } label: {
-                                EditorToolbarLabel(generation.running ? "取消生成" : "自動生成", icon: "wand.and.stars")
+                                EditorToolbarLabel("自動生成", icon: "wand.and.stars")
                             }
-                            .disabled(!storageReady && !generation.running)
+                            .disabled(!storageReady)
                             Button {
                                 isEraseMode.toggle()
                                 paintKind = nil
@@ -1275,6 +1316,7 @@ private struct EditorView: View {
         }
         .background(Color.black)
         .foregroundStyle(.white)
+        .modifier(EditorGenerationLock(generation: generation))
         .onChange(of: objects, initial: true) { _, _ in
             recordChangedEdit()
             updateDisplayedStart()
@@ -1328,7 +1370,7 @@ private struct EditorView: View {
             }
         }
         .alert("可玩性檢查", isPresented: Binding(
-            get: { analysisMessage != nil }, set: { if !$0 { analysisMessage = nil } }
+            get: { !generation.running && analysisMessage != nil }, set: { if !$0 { analysisMessage = nil } }
         )) {
             if let analysisTarget {
                 Button("前往問題位置") { focusAnalysisTarget(analysisTarget) }
@@ -1347,16 +1389,16 @@ private struct EditorView: View {
             resumeGeneration()
         }
         .onReceive(generation.failed) { failure in
-            guard editorPresent, generationHandoff.owns(failure.requestID) else { return }
+            guard editorPresent, generationHandoff.discardFailedRequest(failure.requestID) else { return }
             failure.claim()
-            editorError = failure.message
+            if !failure.isCancellation { editorError = failure.message }
         }
         .fullScreenCover(isPresented: $showGenerator, onDismiss: resumeGeneration) {
             MapGeneratorForm(recipe: MapRecipe(name: "星軌 " + String(UUID().uuidString.prefix(4))),
                              viewport: gameViewportSize, onGenerate: startGeneration)
         }
         .overlay(alignment: .bottom) {
-            if let result = generationHandoff.toast {
+            if !generation.running, let result = generationHandoff.toast {
                 Text(result.message)
                     .font(.caption.bold())
                     .padding(12)
@@ -1364,7 +1406,7 @@ private struct EditorView: View {
                     .padding(.bottom, 16)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("editor-generation-saved")
-            } else if let result = generationHandoff.openable {
+            } else if !generation.running, let result = generationHandoff.openable {
                 // 內容變更後不強迫切換；玩家明確選擇才沿用 loadMap 開啟原 ID。
                 Button("「\(savedMaps.first(where: { $0.id == result.map.id })?.name ?? result.map.name)」已儲存 · 開啟新圖") {
                     do {
@@ -1621,7 +1663,7 @@ private struct EditorView: View {
     }
 
     private func autoSaveIfNeeded() {
-        guard storageReady, mapHeight >= 80,
+        guard !generation.running, storageReady, mapHeight >= 80,
               objects != lastSavedObjects || mapSizeOption != lastSavedMapSize || backdrop != lastSavedBackdrop else { return }
         if let currentMapID {
             guard let index = savedMaps.firstIndex(where: { $0.id == currentMapID }) else { return }
@@ -1750,7 +1792,7 @@ private struct EditorView: View {
     }
 
     private var generationAvailable: Bool {
-        editorPresent && scenePhase == .active && !showGenerator
+        editorPresent && scenePhase == .active && !showGenerator && !generation.running
             && playtestMap == nil && !showMapLibrary && !showSavePrompt && !showRenamePrompt
             && !showResetConfirmation && !showLimitAlert && !showGeneratorLimit
             && editorError == nil && analysisMessage == nil && analysisTask == nil

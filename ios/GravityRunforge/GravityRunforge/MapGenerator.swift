@@ -3996,11 +3996,13 @@ final class MapGeneration: ObservableObject {
     final class Failure {
         let requestID: UUID
         let message: String
+        let isCancellation: Bool
         private(set) var handled = false
 
-        init(requestID: UUID, message: String) {
+        init(requestID: UUID, message: String, isCancellation: Bool = false) {
             self.requestID = requestID
             self.message = message
+            self.isCancellation = isCancellation
         }
 
         func claim() { handled = true }
@@ -4054,6 +4056,13 @@ final class MapGeneration: ObservableObject {
         }
         func owns(_ id: UUID) -> Bool { request?.id == id }
 
+        mutating func discardFailedRequest(_ id: UUID) -> Bool {
+            guard owns(id) else { return false }
+            request = nil
+            pending = nil
+            return true
+        }
+
         mutating func receive(_ result: Success) {
             // 非原工作階段的結果仍可從地圖庫開啟，但不得自動切換。
             openable = result
@@ -4106,7 +4115,7 @@ final class MapGeneration: ObservableObject {
     let failed = PassthroughSubject<Failure, Never>()
     private let store: LocalMapStore
     private let produce: @Sendable (MapRecipe, CGSize, GameParameters) throws -> SavedMap
-    private var task: Task<Void, Never>?
+    private var active: (token: UUID, requestID: UUID, task: Task<Void, Never>)?
 
     init(store: LocalMapStore = .shared,
          produce: @escaping @Sendable (MapRecipe, CGSize, GameParameters) throws -> SavedMap = {
@@ -4158,35 +4167,58 @@ final class MapGeneration: ObservableObject {
     @discardableResult
     func start(_ recipe: MapRecipe, viewport: CGSize, requestID: UUID = UUID()) -> Bool {
         guard !running else { return false }
-        running = true
+        let token = UUID()
         let rules = GameParameters.load()
         let produce = produce
-        task = Task {
-            defer { running = false; task = nil }
+        let task = Task {
             do {
+                try Task.checkCancellation()
                 let generation = Task.detached(priority: .utility) {
                     try produce(recipe, viewport, rules)
                 }
                 let map = try await withTaskCancellationHandler {
                     try await generation.value
                 } onCancel: { generation.cancel() }
-                try Task.checkCancellation()
-                // 生成期間玩家可能修改或刪除地圖。重新讀取後在主執行緒一次完成寫入。
+                // 舊 producer 即使忽略取消，也不能落盤或清掉重試。核對與寫入之間不讓出主執行緒。
+                guard active?.token == token else { return }
                 let maps = try Self.append(map, to: store)
+                clearActiveRequest()
                 saved.send(Success(requestID: requestID, map: map, maps: maps,
                                    players: recipe.players, size: recipe.size))
                 MapMetadataCache.shared.preload(ratio: viewport.width / viewport.height, savedMaps: maps)
             } catch {
-                let failure = Failure(requestID: requestID, message: error is CancellationError || Task.isCancelled
-                                      ? "已取消生成。" : "生成失敗 · " + error.localizedDescription)
-                failed.send(failure)
-                if !failure.handled { notices.append(failure.message) }
+                guard active?.token == token else { return }
+                clearActiveRequest()
+                reportFailure(requestID: requestID, error: error)
             }
         }
+        active = (token, requestID, task)
+        running = true
         return true
     }
 
-    func cancel() { task?.cancel() }
+    @discardableResult
+    func cancel() -> Task<Void, Never>? {
+        guard let active else { return nil }
+        clearActiveRequest()
+        active.task.cancel()
+        reportFailure(requestID: active.requestID, error: CancellationError())
+        return active.task
+    }
+
+    private func clearActiveRequest() {
+        active = nil
+        running = false
+    }
+
+    private func reportFailure(requestID: UUID, error: Error) {
+        let isCancellation = error is CancellationError
+        let failure = Failure(requestID: requestID,
+                              message: isCancellation ? "已取消生成。" : "生成失敗 · " + error.localizedDescription,
+                              isCancellation: isCancellation)
+        failed.send(failure)
+        if !failure.handled { notices.append(failure.message) }
+    }
 
     static func append(_ map: SavedMap, to store: LocalMapStore) throws -> [SavedMap] {
         let maps = try store.load()

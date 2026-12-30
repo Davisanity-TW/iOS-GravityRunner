@@ -4584,10 +4584,106 @@ final class MapGenerationHandoffTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 5)
         XCTAssertTrue(service.running)
         service.cancel()
+        XCTAssertFalse(service.running, "取消應立即解鎖，不等待背景運算結束")
         gate.finish()
         await fulfillment(of: [returned, failed], timeout: 5)
         XCTAssertFalse(service.running)
         XCTAssertEqual(try store.load().map(\.id), [original.id])
+        XCTAssertEqual(service.notices, ["已取消生成。"])
+    }
+
+    private struct EditorProbe: UIViewRepresentable {
+        let control: UIControl
+
+        func makeUIView(context: Context) -> UIControl { control }
+        func updateUIView(_ view: UIControl, context: Context) {
+            view.isEnabled = context.environment.isEnabled
+        }
+    }
+
+    @MainActor
+    func testGenerationLockBlocksEditorTouchesUntilCancel() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let gate = ProducerGate()
+        let service = MapGeneration { _, _, _ in
+            gate.wait()
+            throw CancellationError()
+        }
+        defer { service.cancel(); gate.finish(); window.isHidden = true }
+        let control = UIControl()
+        let host = UIHostingController(rootView: EditorProbe(control: control)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(EditorGenerationLock(generation: service)))
+        window.rootViewController = host
+        window.isHidden = false
+        func editorReceivesTouch() -> Bool {
+            window.layoutIfNeeded()
+            let bounds = host.view.bounds
+            _ = UIGraphicsImageRenderer(size: bounds.size).image { _ in
+                host.view.drawHierarchy(in: bounds, afterScreenUpdates: true)
+            }
+            let point = control.convert(CGPoint(x: 30, y: 30), to: window)
+            return window.hitTest(point, with: nil) === control
+        }
+        XCTAssertTrue(editorReceivesTouch())
+        XCTAssertTrue(control.isEnabled)
+        XCTAssertTrue(service.start(MapRecipe(name: "鎖定"), viewport: CGSize(width: 874, height: 402)))
+        await Task.yield()
+        XCTAssertFalse(editorReceivesTouch())
+        XCTAssertFalse(control.isEnabled)
+        service.cancel()
+        await Task.yield()
+        XCTAssertTrue(editorReceivesTouch())
+        XCTAssertTrue(control.isEnabled)
+    }
+
+    @MainActor
+    func testCancelledProducerCannotUnlockOrOverwriteImmediateRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalMapStore(directory: directory)
+        let original = map("原圖"), stale = map("已取消"), fresh = map("重試")
+        try store.save([original])
+        let first = ProducerGate(), second = ProducerGate()
+        defer { first.finish(); second.finish() }
+        let entered = expectation(description: "第一次生成")
+        let retrying = expectation(description: "不等舊運算結束便可重試")
+        let returned = expectation(description: "舊運算延遲返回")
+        let saved = expectation(description: "僅保存重試結果")
+        let service = MapGeneration(store: store) { recipe, _, _ in
+            if recipe.name == stale.name {
+                entered.fulfill()
+                first.wait()
+                returned.fulfill()
+                return stale
+            }
+            retrying.fulfill()
+            second.wait()
+            return fresh
+        }
+        let success = service.saved.sink { event in
+            XCTAssertEqual(event.map.id, fresh.id)
+            saved.fulfill()
+        }
+        defer { success.cancel() }
+        let viewport = CGSize(width: 874, height: 402)
+        XCTAssertTrue(service.start(MapRecipe(name: stale.name), viewport: viewport))
+        await fulfillment(of: [entered], timeout: 5)
+        let cancelled = try XCTUnwrap(service.cancel())
+        XCTAssertNil(service.cancel())
+        XCTAssertTrue(service.start(MapRecipe(name: fresh.name), viewport: viewport))
+        await fulfillment(of: [retrying], timeout: 5)
+        first.finish()
+        await fulfillment(of: [returned], timeout: 5)
+        await cancelled.value
+        XCTAssertEqual(try store.load().map(\.id), [original.id])
+        XCTAssertTrue(service.running)
+        XCTAssertFalse(service.start(MapRecipe(name: "重複點擊"), viewport: viewport))
+        second.finish()
+        await fulfillment(of: [saved], timeout: 5)
+        XCTAssertFalse(service.running)
+        XCTAssertEqual(try store.load().map(\.id), [fresh.id, original.id])
         XCTAssertEqual(service.notices, ["已取消生成。"])
     }
 
